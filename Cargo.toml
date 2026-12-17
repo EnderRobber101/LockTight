@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/locktight-core", "crates/locktight-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 1

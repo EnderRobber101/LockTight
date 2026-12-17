@@ -1,0 +1,19 @@
+[package]
+name = "locktight-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LockTight command-line client (Phase 1-2: core engine without the Finder mount)"
+
+[[bin]]
+name = "locktight"
+path = "src/main.rs"
+
+[dependencies]
+locktight-core = { path = "../locktight-core" }
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+libc = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,48 @@
+[package]
+name = "locktight-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Post-quantum + classical crypto (CNSA 2.0 Category 5 + hybrid)
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+hmac = "0.13"
+argon2 = "0.6"
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.4"
+bip39 = "3"
+
+# Storage, compression, runtime
+zstd = "0.14"
+rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "query", "form"] }
+futures = "0.3"
+bytes = "1"
+async-trait = "0.1"
+rayon = "1"
+uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+hex = "0.4"
+base64 = "0.22"
+libc = "0.2"
+tracing = "0.1"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"
+rand = "0.10"
+axum = "0.8"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

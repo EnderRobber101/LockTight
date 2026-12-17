@@ -1,0 +1,599 @@
+//! Randomized chaos test.
+//!
+//! Random operations (add, overwrite, delete, undelete, move, GC, defrag, reopen) run against a
+//! fault-injecting mock Drive. A model of the expected vault contents is checked bit-for-bit
+//! after every step. Simulated crashes (every backend call failing from a random point on) must
+//! leave the vault in exactly the before- or the after-state, never anything in between, and the
+//! next operation must recover cleanly. At the end, GC must leave no orphaned blobs and a fresh
+//! Mac must recover everything from the 24 words alone.
+//!
+//! Reproduce a failure with:
+//!   CHAOS_SEED=<seed> CHAOS_OPS=<n> cargo test -p locktight-core --test chaos -- --nocapture
+
+use locktight_core::backend::faulty::FaultyBackend;
+use locktight_core::backend::local::LocalBackend;
+use locktight_core::backend::{BackendSpec, DynBackend, ObjectKind, RetryPolicy};
+use locktight_core::catalog::{BlobState, NodeType, ROOT_ID};
+use locktight_core::crypto::KdfParams;
+use locktight_core::format::Geometry;
+use locktight_core::home::Home;
+use locktight_core::vault::{Settings, Vault, new_vault_id};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Vault path of every live regular file -> expected content.
+type Model = BTreeMap<String, Vec<u8>>;
+
+const PW: &[u8] = b"chaos passphrase";
+
+fn settings() -> Settings {
+    Settings {
+        retry: RetryPolicy::fast(),
+        lease_settle: Duration::ZERO,
+        upload_chunk: 256 * 1024,
+        slice_size: 256 * 1024,
+        upload_concurrency: 3,
+        download_concurrency: 4,
+        ..Default::default()
+    }
+}
+
+fn under(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &path[..i],
+    }
+}
+
+/// All regular files below `root`, keyed by `/`-joined path relative to it.
+fn walk_files(root: &Path, rel: &str, out: &mut Model) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd {
+        let e = e.unwrap();
+        let name = e.file_name().into_string().unwrap();
+        let p = e.path();
+        let r = format!("{rel}/{name}");
+        let ft = std::fs::symlink_metadata(&p).unwrap().file_type();
+        if ft.is_dir() {
+            walk_files(&p, &r, out);
+        } else if ft.is_file() {
+            out.insert(r, std::fs::read(&p).unwrap());
+        }
+    }
+}
+
+struct World {
+    seed: u64,
+    rng: StdRng,
+    tmp: PathBuf,
+    home: Home,
+    drive: PathBuf,
+    id: [u8; 16],
+    faulty: Arc<FaultyBackend>,
+    backend: DynBackend,
+    words: String,
+    vault: Option<Vault>,
+    /// Local working tree: `src/<path>` mirrors the vault path `/<path>` we intend to upload.
+    src: PathBuf,
+    model: Model,
+    /// Undo stack of `rm` batches: (vault path removed, files it took with it).
+    deleted: Vec<(String, Model)>,
+    counter: u64,
+    may_have_orphans: bool,
+    log: Vec<String>,
+    crashes: u32,
+    crash_before: u32,
+    crash_after: u32,
+    // Bookkeeping applied only once we know whether the op took effect.
+    pending_undo: Option<(String, Model)>,
+    pending_undelete: bool,
+    pending_mv: Option<(String, String)>,
+}
+
+impl World {
+    async fn new(seed: u64, tmp: &Path) -> World {
+        let drive = tmp.join("drive");
+        let home = Home::new(tmp.join("home")).unwrap();
+        let id = new_vault_id();
+        let local: DynBackend = Arc::new(LocalBackend::new(&drive, &id));
+        let faulty = Arc::new(FaultyBackend::new(local, 0.0, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1));
+        let backend: DynBackend = faulty.clone();
+        let (vault, words) = Vault::create(
+            &home,
+            BackendSpec::Local { path: drive.clone() },
+            backend.clone(),
+            id,
+            PW,
+            Geometry::new(1024 * 1024).unwrap(),
+            KdfParams::INSECURE_FAST,
+            settings(),
+        )
+        .await
+        .unwrap();
+        faulty.set_transient_rate(0.03);
+        let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        World {
+            seed,
+            rng: StdRng::seed_from_u64(seed),
+            tmp: tmp.to_path_buf(),
+            home,
+            drive,
+            id,
+            faulty,
+            backend,
+            words: words.to_words().to_string(),
+            vault: Some(vault),
+            src,
+            model: Model::new(),
+            deleted: vec![],
+            counter: 0,
+            may_have_orphans: false,
+            log: vec![],
+            crashes: 0,
+            crash_before: 0,
+            crash_after: 0,
+            pending_undo: None,
+            pending_undelete: false,
+            pending_mv: None,
+        }
+    }
+
+    fn v(&mut self) -> &mut Vault {
+        self.vault.as_mut().unwrap()
+    }
+
+    fn next(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}{}", self.counter)
+    }
+
+    fn src_path(&self, vault_path: &str) -> PathBuf {
+        self.src.join(vault_path.trim_start_matches('/'))
+    }
+
+    fn content(&mut self) -> Vec<u8> {
+        let roll = self.rng.random_range(0..100);
+        let len = match roll {
+            0..5 => 0,
+            5..60 => self.rng.random_range(1..20_000),
+            60..88 => self.rng.random_range(20_000..300_000),
+            _ => self.rng.random_range(800_000..2_600_000),
+        };
+        if self.rng.random_bool(0.5) {
+            // Compressible: repeated text with a random twist.
+            let word = format!("line {} of chaos seed {} ", self.rng.random_range(0..1000), self.seed);
+            word.as_bytes().iter().copied().cycle().take(len).collect()
+        } else {
+            let mut b = vec![0u8; len];
+            self.rng.fill(&mut b[..]);
+            b
+        }
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        if items.is_empty() { None } else { Some(&items[self.rng.random_range(0..items.len())]) }
+    }
+
+    /// Model after uploading `src/<top>`: every local file there replaces the vault copy.
+    fn model_after_put(&self, top: &str) -> Model {
+        let mut m = self.model.clone();
+        let mut local = Model::new();
+        let p = self.src_path(top);
+        if p.is_file() {
+            local.insert(top.to_string(), std::fs::read(&p).unwrap());
+        } else {
+            walk_files(&p, top, &mut local);
+        }
+        m.extend(local);
+        m
+    }
+
+    async fn put_top(&mut self, top: &str) -> locktight_core::Result<Model> {
+        let after = self.model_after_put(top);
+        let src = self.src_path(top);
+        let dest = parent(top).to_string();
+        let v = self.v();
+        let plan = v.plan_put(&[src], &dest)?;
+        v.execute_put(plan).await?;
+        Ok(after)
+    }
+
+    // ------------------------------------------------------------------------------ operations
+
+    /// Returns (description, expected model if the op succeeds, the op's result).
+    async fn op_put_new(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let tops: Vec<String> = self.top_dirs();
+        let top = match self.rng.random_bool(0.6) {
+            true => self.pick(&tops).cloned(),
+            false => None,
+        }
+        .unwrap_or_else(|| format!("/{}", self.next("t")));
+        let n = self.rng.random_range(1..10);
+        let mut dirs = vec![top.clone()];
+        for _ in 0..n {
+            let d = if self.rng.random_bool(0.3) {
+                let base = self.pick(&dirs).unwrap().clone();
+                let nd = format!("{base}/{}", self.next("d"));
+                dirs.push(nd.clone());
+                nd
+            } else {
+                self.pick(&dirs).unwrap().clone()
+            };
+            let f = format!("{d}/{}.{}", self.next("f"), ["txt", "bin", "jpg", "log"][self.rng.random_range(0..4)]);
+            let data = self.content();
+            let p = self.src_path(&f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &data).unwrap();
+        }
+        let r = self.put_top(&top).await;
+        let desc = format!("put {n} new files into {top}");
+        match r {
+            Ok(m) => (desc, Some(m), Ok(())),
+            Err(e) => {
+                let m = self.model_after_put(&top);
+                (desc, Some(m), Err(e))
+            }
+        }
+    }
+
+    async fn op_modify(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let files: Vec<String> = self.model.keys().cloned().collect();
+        let Some(f) = self.pick(&files).cloned() else { return self.op_put_new().await };
+        let top = format!("/{}", f.trim_start_matches('/').split('/').next().unwrap());
+        let k = self.rng.random_range(1..4);
+        for _ in 0..k {
+            let target = if self.rng.random_bool(0.7) {
+                f.clone()
+            } else {
+                self.pick(&files).cloned().unwrap()
+            };
+            if !under(&target, &top) {
+                continue;
+            }
+            let data = self.content();
+            let p = self.src_path(&target);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &data).unwrap();
+        }
+        let after = self.model_after_put(&top);
+        let r = self.put_top(&top).await.map(|_| ());
+        (format!("modify files under {top}"), Some(after), r)
+    }
+
+    async fn op_rm(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let files: Vec<String> = self.model.keys().cloned().collect();
+        let Some(f) = self.pick(&files).cloned() else { return self.op_put_new().await };
+        // The file itself or one of its ancestor folders.
+        let mut target = f.clone();
+        while self.rng.random_bool(0.35) && parent(&target) != "/" {
+            target = parent(&target).to_string();
+        }
+        let removed: Model = self.model.iter().filter(|(k, _)| under(k, &target)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut after = self.model.clone();
+        after.retain(|k, _| !under(k, &target));
+        let v = self.v();
+        let r = async {
+            let plan = v.plan_rm(&[target.clone()], true)?;
+            v.execute_rm(plan).await.map(|_| ())
+        }
+        .await;
+        self.pending_undo = Some((target.clone(), removed));
+        (format!("rm -r {target}"), Some(after), r)
+    }
+
+    async fn op_undelete(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let Some((path, files)) = self.deleted.last().cloned() else { return self.op_rm().await };
+        if self.model.keys().any(|k| under(k, &path)) || self.v().catalog().resolve(&path).unwrap().is_some() {
+            self.deleted.clear();
+            return self.op_rm().await;
+        }
+        let mut after = self.model.clone();
+        after.extend(files.clone());
+        let r = self.v().undelete(&path).await.map(|_| ());
+        self.pending_undelete = true;
+        (format!("undelete {path}"), Some(after), r)
+    }
+
+    async fn op_mv(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let files: Vec<String> = self.model.keys().cloned().collect();
+        let Some(f) = self.pick(&files).cloned() else { return self.op_put_new().await };
+        let mut srcp = f.clone();
+        while self.rng.random_bool(0.4) && parent(&srcp) != "/" {
+            srcp = parent(&srcp).to_string();
+        }
+        let name = self.next("m");
+        let dst = if self.rng.random_bool(0.3) {
+            format!("/{name}")
+        } else {
+            let p = parent(&srcp);
+            if p == "/" { format!("/{name}") } else { format!("{p}/{name}") }
+        };
+        let after: Model = self
+            .model
+            .iter()
+            .map(|(k, v)| if under(k, &srcp) { (format!("{dst}{}", &k[srcp.len()..]), v.clone()) } else { (k.clone(), v.clone()) })
+            .collect();
+        let r = self.v().mv(&srcp, &dst).await.map(|_| ());
+        self.pending_mv = Some((srcp.clone(), dst.clone()));
+        (format!("mv {srcp} {dst}"), Some(after), r)
+    }
+
+    async fn op_gc(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let v = self.v();
+        let r = async {
+            let plan = v.plan_gc(None).await?;
+            v.execute_gc(plan).await.map(|_| ())
+        }
+        .await;
+        ("gc".into(), None, r)
+    }
+
+    async fn op_defrag(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
+        let threshold = self.rng.random_range(0.0..0.5);
+        let tops = self.top_dirs();
+        let path = if self.rng.random_bool(0.3) { self.pick(&tops).cloned() } else { None };
+        let v = self.v();
+        let r = async {
+            let plan = v.plan_defrag(threshold, path.as_deref())?;
+            v.execute_defrag(plan).await.map(|_| ())
+        }
+        .await;
+        (format!("defrag threshold={threshold:.2} path={path:?}"), None, r)
+    }
+
+    fn top_dirs(&self) -> Vec<String> {
+        let mut t: Vec<String> =
+            self.model.keys().map(|k| format!("/{}", k.trim_start_matches('/').split('/').next().unwrap())).collect();
+        t.dedup();
+        t.retain(|p| self.model.keys().any(|k| k != p && under(k, p)));
+        t
+    }
+
+    async fn reopen(&mut self) {
+        self.vault = None;
+        self.vault = Some(Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings()).await.unwrap());
+    }
+
+    // ------------------------------------------------------------------------------ checks
+
+    /// Read every live file back through the streaming reader.
+    async fn vault_contents(&mut self) -> Model {
+        let out = self.tmp.join("out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let v = self.vault.as_mut().unwrap();
+        let mut got = Model::new();
+        for n in v.list("/", false).unwrap() {
+            let p = format!("/{}", n.name);
+            if n.node_type == NodeType::File {
+                got.insert(p.clone(), v.read_to_memory(&p).await.unwrap());
+            } else if n.node_type == NodeType::Dir {
+                v.get(&p, &out, false).await.unwrap();
+            }
+        }
+        walk_files(&out, "", &mut got);
+        // Cross-check the catalog's own idea of the live file set.
+        let cat: Vec<String> = v
+            .catalog()
+            .subtree(ROOT_ID, false)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, n)| n.node_type == NodeType::File)
+            .map(|(p, _)| p)
+            .collect();
+        let got_keys: Vec<String> = got.keys().cloned().collect();
+        let mut cat_sorted = cat.clone();
+        cat_sorted.sort();
+        assert_eq!(cat_sorted, got_keys, "catalog file list differs from what was read back");
+        got
+    }
+
+    async fn check_invariants(&mut self, full: bool) {
+        let may_orphan = self.may_have_orphans;
+        let v = self.vault.as_mut().unwrap();
+        let tails = v.catalog().blobs_in_state(BlobState::ActiveTail).unwrap();
+        assert!(tails.len() <= 1, "more than one active tail: {}", tails.len());
+        let rep = v.verify(full).await.unwrap();
+        assert!(rep.missing_blobs.is_empty(), "missing blobs {:?}", rep.missing_blobs);
+        assert!(rep.wrong_size_blobs.is_empty(), "wrong-size blobs {:?}", rep.wrong_size_blobs);
+        assert!(rep.catalog_errors.is_empty(), "catalog errors {:?}", rep.catalog_errors);
+        assert!(rep.files_corrupt.is_empty(), "corrupt files {:?}", rep.files_corrupt);
+        if !may_orphan {
+            assert!(rep.orphan_blobs.is_empty(), "orphans without a crash: {:?}", rep.orphan_blobs);
+        }
+    }
+
+    fn describe_failure(&self, msg: &str) -> String {
+        let tail: Vec<&String> = self.log.iter().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect();
+        format!(
+            "{msg}\nseed {} — reproduce with CHAOS_SEED={} CHAOS_OPS={}\nlast ops:\n  {}",
+            self.seed,
+            self.seed,
+            self.log.len(),
+            tail.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")
+        )
+    }
+}
+
+impl World {
+    fn reset_pending(&mut self) {
+        self.pending_undo = None;
+        self.pending_undelete = false;
+        self.pending_mv = None;
+    }
+}
+
+impl World {
+    fn apply_bookkeeping(&mut self, took_effect: bool, desc: &str) {
+        if took_effect {
+            if let Some((path, files)) = self.pending_undo.take() {
+                self.deleted.push((path.clone(), files));
+                let p = self.src_path(&path);
+                if p.is_dir() {
+                    std::fs::remove_dir_all(&p).unwrap();
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            if self.pending_undelete
+                && let Some((_, files)) = self.deleted.pop() {
+                    for (k, v) in files {
+                        let p = self.src_path(&k);
+                        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                        std::fs::write(p, v).unwrap();
+                    }
+                }
+            if let Some((from, to)) = self.pending_mv.take() {
+                let (a, b) = (self.src_path(&from), self.src_path(&to));
+                if a.exists() {
+                    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+                    std::fs::rename(a, b).unwrap();
+                }
+                self.deleted.clear();
+            }
+            if desc.starts_with("put") || desc.starts_with("modify") || desc == "gc" {
+                // Overwrites create deletions of their own and GC purges: the stack is stale.
+                self.deleted.clear();
+            }
+        }
+        self.reset_pending();
+    }
+}
+
+async fn run_chaos(seed: u64, ops: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = World::new(seed, tmp.path()).await;
+    for step in 0..ops {
+        let crash = w.rng.random_bool(0.15);
+        if crash {
+            let n = w.rng.random_range(0..80);
+            w.faulty.set_crash_after(Some(n));
+        }
+        let before = w.model.clone();
+        let which = w.rng.random_range(0..100);
+        let (desc, expected, result) = match which {
+            0..30 => w.op_put_new().await,
+            30..45 => w.op_modify().await,
+            45..60 => w.op_rm().await,
+            60..70 => w.op_undelete().await,
+            70..80 => w.op_mv().await,
+            80..86 => w.op_gc().await,
+            86..95 => w.op_defrag().await,
+            _ => {
+                w.reopen().await;
+                ("reopen".into(), None, Ok(()))
+            }
+        };
+        let expected = expected.unwrap_or_else(|| before.clone());
+        w.log.push(format!("#{step} {desc}{}", if crash { " [crash armed]" } else { "" }));
+        w.faulty.set_crash_after(None);
+        if let Err(e) = &result {
+            if !crash {
+                panic!("{}", w.describe_failure(&format!("operation failed without an injected crash: {e}")));
+            }
+            // Simulate a restart: a fresh process opens the vault from disk.
+            w.crashes += 1;
+            w.may_have_orphans = true;
+            w.log.push(format!("   crashed: {e}"));
+            w.reopen().await;
+        }
+        let got = w.vault_contents().await;
+        let took_effect = if got == expected {
+            true
+        } else if result.is_err() && got == before {
+            false
+        } else {
+            let missing: Vec<&String> = expected.keys().filter(|k| !got.contains_key(*k)).take(5).collect();
+            let extra: Vec<&String> = got.keys().filter(|k| !expected.contains_key(*k)).take(5).collect();
+            let differ: Vec<&String> =
+                expected.iter().filter(|(k, v)| got.get(*k).is_some_and(|g| g != *v)).map(|(k, _)| k).take(5).collect();
+            panic!(
+                "{}",
+                w.describe_failure(&format!(
+                    "vault contents match neither the expected after-state nor the before-state\n missing {missing:?}\n extra {extra:?}\n content differs {differ:?}"
+                ))
+            );
+        };
+        if result.is_err() {
+            if took_effect { w.crash_after += 1 } else { w.crash_before += 1 }
+        }
+        w.model = if took_effect { expected } else { before };
+        w.apply_bookkeeping(took_effect, &desc);
+        if desc == "gc" && result.is_ok() {
+            w.may_have_orphans = false;
+        }
+        w.check_invariants(step % 10 == 9).await;
+    }
+
+    // Final: GC everything, then there must be no orphans and nothing pending.
+    w.faulty.set_transient_rate(0.0);
+    let v = w.v();
+    let plan = v.plan_gc(None).await.unwrap();
+    v.execute_gc(plan).await.unwrap();
+    w.may_have_orphans = false;
+    w.check_invariants(true).await;
+    let catalog_blobs = w.v().catalog().blobs().unwrap();
+    assert!(catalog_blobs.iter().all(|b| b.state != BlobState::PendingGc), "blobs left pending deletion");
+    let on_drive = w.backend.list(ObjectKind::Blob).await.unwrap();
+    assert_eq!(on_drive.len(), catalog_blobs.len(), "Drive holds blobs the catalog does not know");
+    let got = w.vault_contents().await;
+    assert!(got == w.model, "{}", w.describe_failure("final contents differ"));
+
+    // A brand-new Mac recovers everything from the 24 words.
+    w.vault = None;
+    let home2 = Home::new(w.tmp.join("home2")).unwrap();
+    let mut v2 = Vault::recover(
+        &home2,
+        BackendSpec::Local { path: w.drive.clone() },
+        w.backend.clone(),
+        w.id,
+        &w.words,
+        b"other mac",
+        KdfParams::INSECURE_FAST,
+        settings(),
+    )
+    .await
+    .unwrap();
+    for (k, data) in &w.model {
+        assert_eq!(&v2.read_to_memory(k).await.unwrap(), data, "recovered {k} differs");
+    }
+    assert!(v2.verify(true).await.unwrap().is_clean());
+    eprintln!(
+        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {} transient faults absorbed",
+        w.model.len(),
+        w.model.values().map(|v| v.len()).sum::<usize>(),
+        w.crashes,
+        w.crash_before,
+        w.crash_after,
+        w.faulty.injected()
+    );
+}
+
+fn ops() -> usize {
+    std::env::var("CHAOS_OPS").ok().and_then(|s| s.parse().ok()).unwrap_or(120)
+}
+
+macro_rules! chaos_seeds {
+    ($($name:ident = $seed:expr),*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            if let Ok(s) = std::env::var("CHAOS_SEED") {
+                if stringify!($name) != "chaos_seed_1" { return; }
+                run_chaos(s.parse().unwrap(), ops()).await;
+            } else {
+                run_chaos($seed, ops()).await;
+            }
+        }
+    )*};
+}
+
+chaos_seeds!(chaos_seed_1 = 1, chaos_seed_2 = 0xC0FFEE, chaos_seed_3 = 20261216, chaos_seed_4 = 7_777_777);
