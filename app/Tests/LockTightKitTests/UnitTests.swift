@@ -1,0 +1,686 @@
+import CryptoKit
+import XCTest
+@testable import LockTightKit
+
+final class ModelTests: XCTestCase {
+    func testTokensKeepAll64Bits() throws {
+        // Plan tokens are the first 8 bytes of a SHA-512: they use the full u64 range, which a
+        // Double would round. Commit/upload compare them exactly.
+        let json = #"{"ok":true,"data":{"token":18446744073709551557,"empty":false,"summary":"s","diff":"d","changes":{"operation":"put","added":[{"path":"/a","size":3,"sha512":null}]}}}"#
+        let env = try LT.decoder.decode(Envelope<PlanReply>.self, from: Data(json.utf8))
+        XCTAssertEqual(env.data?.token, 18_446_744_073_709_551_557)
+        XCTAssertEqual(env.data?.changes.added.first?.path, "/a")
+        XCTAssertEqual(env.data?.changes.renamed, [], "missing lists decode as empty")
+
+        let req = String(decoding: try ControlRequest.upload(token: 18_446_744_073_709_551_557).json(),
+                         as: UTF8.self)
+        XCTAssertEqual(req, #"{"cmd":"upload","token":18446744073709551557}"#)
+    }
+
+    func testRequestsUseSnakeCaseAndOmitUnsetFields() throws {
+        func s(_ r: ControlRequest) throws -> String { String(decoding: try r.json(), as: UTF8.self) }
+        XCTAssertEqual(try s(.status), #"{"cmd":"status"}"#)
+        XCTAssertEqual(try s(.checkStart(sample: 0.05, maxRate: 1_000_000)),
+                       #"{"cmd":"check_start","max_rate":1000000,"restart":false,"sample":0.05}"#)
+        XCTAssertEqual(try s(.cache(ssdCap: 1 << 30)), #"{"clear":false,"cmd":"cache","ssd_cap":1073741824}"#)
+        XCTAssertEqual(try s(.commit(token: 7)), #"{"background":true,"cmd":"commit","token":7}"#)
+        XCTAssertEqual(try s(.commit(token: 7, maxReplacedOrDeleted: 50)),
+                       #"{"background":true,"cmd":"commit","max_replaced_or_deleted":50,"token":7}"#)
+        XCTAssertEqual(try s(.takeOver(token: 9, otherMacStopped: true)),
+                       #"{"cmd":"take_over","other_mac_stopped":true,"token":9}"#)
+        XCTAssertEqual(try s(.resume(token: 3)), #"{"cmd":"resume","token":3}"#)
+        XCTAssertEqual(try s(.resumePlan), #"{"cmd":"resume_plan"}"#)
+        XCTAssertEqual(try s(.catalogRecovery(token: 4)), #"{"cmd":"catalog_recovery","token":4}"#)
+        XCTAssertEqual(try s(.discard()), #"{"cmd":"discard"}"#)
+    }
+
+    func testStatusAndJobResultDecode() throws {
+        let json = """
+        {"mountpoint":"/Users/x/LockTight","mode":"slow","zip_folders":true,"vault_version":12,
+         "staged_items":3,"staged_bytes":4096,"local_only_items":1,"committing":false,
+         "job":{"kind":"check","started":1,"phase":"checking","bytes_read":0,"bytes_uploaded":0,
+                "bytes_downloaded":50,"total_bytes":200,"files_done":0,"total_files":0,"pausing":false},
+         "last_job":{"kind":"upload","ok":true,"message":"done","finished":5,
+                     "data":{"files":2,"bytes_in":10,"bytes_stored":8,"blobs_written":1,"version":12}},
+         "ram":{"bytes":1,"cap":2,"entries":3,"hits":4,"misses":5},
+         "ssd":{"bytes":1,"cap":2,"pages":3,"pinned_pages":4,"pinned_bytes":5,"hits":6,"misses":7},
+         "transfer":{"bytes_downloaded":1,"requests":2,"prefetched_pages":3}}
+        """
+        let st = try LT.decoder.decode(MountStatus.self, from: Data(json.utf8))
+        XCTAssertTrue(st.isSlow)
+        XCTAssertEqual(st.job?.fraction, 0.25)
+        XCTAssertEqual(st.lastJob?.data.decode(UploadJobData.self)?.files, 2)
+        XCTAssertEqual(st.ssd.pinnedBytes, 5)
+        XCTAssertNil(st.ssd.diskFree)
+        XCTAssertEqual(st.internetMode, .slow)
+        // An older mount sends neither field: no banner, and the Mac counts as the writer.
+        XCTAssertFalse(st.hasPending)
+        XCTAssertFalse(st.readOnly)
+    }
+
+    func testPausedAndStoppedUploadsDecode() throws {
+        func job(_ extra: String) throws -> TransferState {
+            let json = #"{"kind":"commit","started":1,"phase":"uploading","bytes_read":0,"bytes_uploaded":0,"bytes_downloaded":0,"total_bytes":0,"files_done":0,"total_files":0"# + extra + "}"
+            return try LT.decoder.decode(JobView.self, from: Data(json.utf8)).transferState
+        }
+        // An older mount sends no pause fields: no buttons.
+        XCTAssertEqual(try job(#","pausing":false"#), .fixed)
+        XCTAssertEqual(try job(#","pausing":true"#), .pausing)
+        XCTAssertEqual(try job(#","pausing":false,"can_pause":true,"paused":false,"stopping":false"#), .running)
+        XCTAssertEqual(try job(#","pausing":true,"can_pause":true,"paused":false,"stopping":false"#), .pausing)
+        XCTAssertEqual(try job(#","pausing":true,"can_pause":true,"paused":true,"stopping":false"#), .paused)
+        XCTAssertEqual(try job(#","pausing":false,"can_pause":true,"paused":false,"stopping":true"#), .stopping)
+
+        let r = try LT.decoder.decode(JobResult.self, from: Data(
+            #"{"kind":"commit","ok":false,"stopped":true,"message":"Stopped.","finished":5,"data":null}"#.utf8))
+        XCTAssertEqual(r.stopped, true)
+        let up = try LT.decoder.decode(UploadJobData.self, from: Data(
+            #"{"files":1,"bytes_in":1,"bytes_stored":1,"blobs_written":1,"version":2,"left_out":[{"path":"/a/b.txt","reason":"permission denied"},{"path":"/a/c","reason":"x"}]}"#.utf8))
+        XCTAssertEqual(LeftOut.summary(up.leftOut ?? []), "b.txt (permission denied) and 1 more")
+        XCTAssertNil(LeftOut.summary([]))
+    }
+
+    func testTagChangesCountAndLeftOutFilesDoNot() throws {
+        let tags = try LT.decoder.decode(ChangeSet.self, from: Data(#"{"attrs_changed":["/a.txt"]}"#.utf8))
+        XCTAssertFalse(tags.isEmpty)
+        XCTAssertEqual(tags.destructiveCount, 0)
+        let left = try LT.decoder.decode(ChangeSet.self, from: Data(#"{"left_out":[{"path":"/a","reason":"r"}]}"#.utf8))
+        XCTAssertTrue(left.isEmpty)
+        XCTAssertEqual(left.leftOut.count, 1)
+    }
+
+    func testInternetModes() throws {
+        // The older name of Normal, and the three new names.
+        XCTAssertEqual(InternetMode(status: "standard"), .normal)
+        XCTAssertEqual(InternetMode(status: "fast"), .fast)
+        XCTAssertEqual(InternetMode(status: "something new"), .normal)
+        // Fast is the one meant for 1 Gbps, Slow the gentlest.
+        XCTAssertEqual(InternetMode.fast.downloads, 16)
+        XCTAssertEqual(InternetMode.fast.uploads, 8)
+        XCTAssertLessThan(InternetMode.slow.downloads, InternetMode.normal.downloads)
+        XCTAssertEqual(InternetMode.slow.uploads, 1)
+        for m in InternetMode.allCases { XCTAssertFalse(m.details.isEmpty) }
+        // The request carries the mode's name, and the mount gets it as a flag.
+        let req = try JSONSerialization.jsonObject(with: LT.encoder.encode(ControlRequest.mode(.fast))) as! [String: Any]
+        XCTAssertEqual(req["cmd"] as? String, "mode")
+        XCTAssertEqual(req["mode"] as? String, "fast")
+        XCTAssertNil(req["slow"])
+        let args = MountOptions(mode: .slow).arguments(mountpoint: URL(fileURLWithPath: "/m"))
+        XCTAssertEqual(Array(args.drop { $0 != "--mode" }.prefix(2)), ["--mode", "slow"])
+        // A newer mount reports what the mode allows, and free disk space.
+        let json = """
+        {"mountpoint":"/m","mode":"fast","downloads_at_once":16,"uploads_at_once":8,
+         "zip_folders":true,"vault_version":5,
+         "staged_items":0,"staged_bytes":0,"local_only_items":0,"committing":false,
+         "ram":{"bytes":1,"cap":2,"entries":3,"hits":4,"misses":5},
+         "ssd":{"bytes":1,"cap":2,"pages":3,"pinned_pages":4,"pinned_bytes":5,"hits":6,"misses":7,
+                "disk_free":123},
+         "transfer":{"bytes_downloaded":1,"requests":2,"prefetched_pages":3}}
+        """
+        let st = try LT.decoder.decode(MountStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(st.internetMode, .fast)
+        XCTAssertEqual(st.downloadsAtOnce, 16)
+        XCTAssertEqual(st.ssd.diskFree, 123)
+    }
+
+    func testPendingWorkAndWriterDecode() throws {
+        let json = """
+        {"mountpoint":"/m","mode":"standard","zip_folders":true,"vault_version":5,
+         "staged_items":0,"staged_bytes":0,"local_only_items":0,"committing":false,
+         "ram":{"bytes":1,"cap":2,"entries":3,"hits":4,"misses":5},
+         "ssd":{"bytes":1,"cap":2,"pages":3,"pinned_pages":4,"pinned_bytes":5,"hits":6,"misses":7},
+         "transfer":{"bytes_downloaded":1,"requests":2,"prefetched_pages":3},
+         "pending":{"publish_version":6,"cleanup_objects":2,"repair_interrupted":false},
+         "this_mac_writes":false}
+        """
+        let st = try LT.decoder.decode(MountStatus.self, from: Data(json.utf8))
+        XCTAssertTrue(st.hasPending)
+        XCTAssertTrue(st.readOnly)
+        XCTAssertEqual(st.pending?.publishVersion, 6)
+        XCTAssertTrue(st.pending?.resumable ?? false)
+        XCTAssertEqual(st.pending?.summary, "an upload was not published, 2 old objects still to remove")
+        let repairOnly = PendingWork(publishVersion: nil, cleanupObjects: 0, repairInterrupted: true)
+        XCTAssertFalse(repairOnly.isEmpty)
+        XCTAssertFalse(repairOnly.resumable, "an interrupted repair is finished from Repair")
+
+        let plan = #"{"token":18446744073709551557,"empty":false,"publish_version":6,"remote_version":5,"removals":1,"removal_bytes":1048576,"summary":"1 added","diff":"+ /a","changes":{"operation":"resume","added":[{"path":"/a","size":3,"sha512":null}]}}"#
+        let r = try LT.decoder.decode(ResumePlanReply.self, from: Data(plan.utf8))
+        XCTAssertEqual(r.token, 18_446_744_073_709_551_557)
+        XCTAssertEqual(r.changes.added.first?.path, "/a")
+        let take = #"{"this_mac_writes":false,"writer_recorded":true,"other_busy_until":1767000000,"version":9,"token":1}"#
+        let t = try LT.decoder.decode(TakeoverPlanReply.self, from: Data(take.utf8))
+        XCTAssertEqual(t.otherBusyUntil, 1_767_000_000)
+    }
+
+    /// What Google Sees with another vault's file in the folder: an older mount sent `what: null`,
+    /// which once made the whole page fail to load.
+    func testInspectReplyWithAnotherVaultsFile() throws {
+        let old = #"{"service":"Google Drive","items":[{"name":"a","size":1048576,"what":"lease"},{"name":"b","size":1048576,"what":null}]}"#
+        let r = try LT.decoder.decode(InspectReply.self, from: Data(old.utf8))
+        XCTAssertTrue(r.items[0].isOurs)
+        XCTAssertEqual(r.items[0].label, "lease")
+        XCTAssertFalse(r.items[1].isOurs)
+        XCTAssertTrue(r.items[1].label.hasPrefix("Another vault"))
+        let new = #"{"service":"Google Drive","items":[{"name":"b","size":1048576,"what":"not this vault's","ours":false}]}"#
+        let n = try LT.decoder.decode(InspectReply.self, from: Data(new.utf8))
+        XCTAssertFalse(n.items[0].isOurs)
+    }
+
+    func testVaultListDecodes() throws {
+        let json = #"{"vaults":[{"id":"0b9e92e583e069b9","backend":"drive","created_at":1,"default":true,"dir":"/x","quick_unlock":false,"mounted":null}]}"#
+        let r = try LT.decoder.decode(VaultsReply.self, from: Data(json.utf8))
+        XCTAssertEqual(r.vaults.first?.isDefault, true)
+        XCTAssertEqual(r.vaults.first?.shortId, "0b9e92e5")
+        XCTAssertEqual(r.vaults.first?.backendLabel, "Google Drive")
+    }
+
+    func testMountEvents() {
+        XCTAssertEqual(MountEvent.parse(#"{"event":"mounted","mountpoint":"/m","socket":"/s","pid":42}"#),
+                       .mounted(mountpoint: "/m", socket: "/s", pid: 42))
+        XCTAssertEqual(MountEvent.parse(#"{"event":"unmounted","reason":"app closed","staged_items":2}"#),
+                       .unmounted(reason: "app closed", stagedItems: 2))
+        XCTAssertNil(MountEvent.parse("not json"))
+    }
+
+    func testCLIErrorMessage() {
+        XCTAssertEqual(CLIResult.errorMessage(stderr: "noise\nerror: wrong passphrase\n  hint: try again\n", status: 1),
+                       "wrong passphrase\nhint: try again")
+        XCTAssertEqual(CLIResult.errorMessage(stderr: "", status: 3), "locktight exited with status 3")
+    }
+
+    func testSecretsCannotSmuggleExtraLines() throws {
+        XCTAssertThrowsError(try CLI.secretBlock(["PASSPHRASE": "a\nQUICK_KEY=00"]))
+        XCTAssertEqual(String(decoding: try CLI.secretBlock(["PASSPHRASE": "p w"]), as: UTF8.self),
+                       "PASSPHRASE=p w\n\n")
+    }
+
+    func testFormatting() {
+        XCTAssertEqual(Fmt.bytes(512), "512 B")
+        XCTAssertEqual(Fmt.bytes(5_001_000), "4.77 MiB")
+        XCTAssertEqual(Fmt.duration(20), "under a minute")
+        XCTAssertEqual(Fmt.duration(7800), "about 2 h 10 min")
+        XCTAssertEqual(CacheChoices.cliSize(512 << 20), "512MiB")
+        XCTAssertEqual(CacheChoices.cliSize(10 << 30), "10GiB")
+    }
+}
+
+final class PolicyTests: XCTestCase {
+    func testMeteredNetworksPauseAndResumeTheCheck() {
+        let hotspot = NetworkState(expensive: true)
+        let lowData = NetworkState(constrained: true)
+        let home = NetworkState()
+        typealias P = MeteredCheckPolicy
+        XCTAssertEqual(P.action(network: hotspot, allowMetered: false, checkRunning: true,
+                                waiting: false, otherJob: false), .pause)
+        XCTAssertEqual(P.action(network: lowData, allowMetered: false, checkRunning: true,
+                                waiting: false, otherJob: false), .pause)
+        XCTAssertEqual(P.action(network: hotspot, allowMetered: true, checkRunning: true,
+                                waiting: false, otherJob: false), .none, "the user allowed it")
+        XCTAssertEqual(P.action(network: home, allowMetered: false, checkRunning: true,
+                                waiting: false, otherJob: false), .none)
+        XCTAssertEqual(P.action(network: home, allowMetered: false, checkRunning: false,
+                                waiting: true, otherJob: false), .resume)
+        XCTAssertEqual(P.action(network: home, allowMetered: false, checkRunning: false,
+                                waiting: true, otherJob: true), .none, "waits for the other job")
+        XCTAssertEqual(P.action(network: NetworkState(online: false), allowMetered: false,
+                                checkRunning: false, waiting: true, otherJob: false), .none)
+        XCTAssertEqual(P.action(network: hotspot, allowMetered: false, checkRunning: false,
+                                waiting: true, otherJob: false), .none, "still metered")
+        XCTAssertEqual(P.action(network: home, allowMetered: false, checkRunning: false,
+                                waiting: false, otherJob: false), .none, "nothing was paused")
+        XCTAssertTrue(hotspot.metered && lowData.metered && !home.metered)
+    }
+
+    func testAutoLockRunsFromUnlockAndWaitsForJobs() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let p = AutoLockPolicy(minutes: 15)
+        XCTAssertFalse(p.shouldLock(now: t0.addingTimeInterval(14 * 60), unlockedAt: t0, jobRunning: false))
+        XCTAssertTrue(p.shouldLock(now: t0.addingTimeInterval(15 * 60), unlockedAt: t0, jobRunning: false))
+        XCTAssertFalse(p.shouldLock(now: t0.addingTimeInterval(16 * 60), unlockedAt: t0, jobRunning: true),
+                       "a running upload postpones the lock")
+        XCTAssertFalse(AutoLockPolicy(minutes: nil).shouldLock(now: .distantFuture, unlockedAt: t0, jobRunning: false))
+        XCTAssertEqual(AutoLockPolicy.label(240), "4 hours")
+    }
+
+    func testRecoveryWordConfirmation() {
+        let words = (1...24).map { "w\($0)" }
+        let pos = RecoveryKit.confirmationPositions()
+        XCTAssertEqual(pos.count, 3)
+        XCTAssertEqual(Set(pos).count, 3)
+        XCTAssertTrue(RecoveryKit.confirm(words: words, positions: pos, answers: pos.map { " W\($0 + 1) " }))
+        XCTAssertFalse(RecoveryKit.confirm(words: words, positions: pos, answers: ["x", "y", "z"]))
+        XCTAssertEqual(RecoveryKit.cleanWords("1. Apple\n2) banana  3 cherry"), ["apple", "banana", "cherry"])
+        XCTAssertNotNil(RecoveryKit.qrImage(words.joined(separator: " ")))
+    }
+}
+
+final class QuickUnlockTests: XCTestCase {
+    var dir: URL!
+
+    override func setUp() {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("lt-quick-\(UUID().uuidString)")
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    func testRoundTripAndBinding() throws {
+        let store = QuickUnlockStore(folder: dir, keys: SoftwareKeys())
+        let key = String(repeating: "ab", count: 32)
+        try store.save(vaultId: "v1", quickKey: key)
+        XCTAssertTrue(store.exists(vaultId: "v1"))
+        XCTAssertEqual(try store.load(vaultId: "v1", reason: "test"), key)
+
+        // The file is private and holds neither the key nor its hex.
+        let path = dir.appendingPathComponent("quick-v1.json").path
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let raw = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertNil(String(decoding: raw, as: UTF8.self).range(of: key))
+
+        // A file copied to another vault's name does not open there.
+        try FileManager.default.copyItem(atPath: path, toPath: dir.appendingPathComponent("quick-v2.json").path)
+        XCTAssertThrowsError(try store.load(vaultId: "v2", reason: "test"))
+
+        store.remove(vaultId: "v1")
+        XCTAssertFalse(store.exists(vaultId: "v1"))
+    }
+
+    func testTamperedBoxIsRefused() throws {
+        let store = QuickUnlockStore(folder: dir, keys: SoftwareKeys())
+        try store.save(vaultId: "v1", quickKey: String(repeating: "01", count: 32))
+        let url = dir.appendingPathComponent("quick-v1.json")
+        var s = try JSONDecoder().decode(QuickUnlockStore.Sealed.self, from: Data(contentsOf: url))
+        s.box[s.box.count - 1] ^= 1
+        try JSONEncoder().encode(s).write(to: url)
+        XCTAssertThrowsError(try store.load(vaultId: "v1", reason: "test"))
+    }
+
+    func testRejectsMalformedKeys() {
+        let store = QuickUnlockStore(folder: dir, keys: SoftwareKeys())
+        XCTAssertThrowsError(try store.save(vaultId: "v", quickKey: "abc"))
+        XCTAssertThrowsError(try store.save(vaultId: "v", quickKey: String(repeating: "zz", count: 32)))
+    }
+}
+
+final class BackupScheduleTests: XCTestCase {
+    var cal: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "America/New_York")!
+        return c
+    }()
+
+    func date(_ s: String) -> Date {
+        let f = DateFormatter()
+        f.calendar = cal
+        f.timeZone = cal.timeZone
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.date(from: s)!
+    }
+
+    func testSlots() {
+        // 2026-12-19 is a Saturday.
+        XCTAssertEqual(BackupSchedule.lastSlot("daily", now: date("2026-12-19 10:00"), calendar: cal), date("2026-12-19 03:00"))
+        XCTAssertEqual(BackupSchedule.lastSlot("daily", now: date("2026-12-19 02:59"), calendar: cal), date("2026-12-18 03:00"))
+        XCTAssertEqual(BackupSchedule.lastSlot("weekly", now: date("2026-12-19 10:00"), calendar: cal), date("2026-12-13 03:00"))
+        XCTAssertEqual(BackupSchedule.lastSlot("weekly", now: date("2026-12-20 03:00"), calendar: cal), date("2026-12-20 03:00"))
+        XCTAssertEqual(BackupSchedule.nextSlot("weekly", after: date("2026-12-19 10:00"), calendar: cal), date("2026-12-20 03:00"))
+        XCTAssertEqual(BackupSchedule.nextSlot("daily", after: date("2026-12-19 10:00"), calendar: cal), date("2026-12-20 03:00"))
+        // Across the clocks going forward (2027-03-14 in New York): still 03:00 local time.
+        XCTAssertEqual(BackupSchedule.lastSlot("daily", now: date("2027-03-14 12:00"), calendar: cal), date("2027-03-14 03:00"))
+    }
+
+    func testDue() {
+        let now = date("2026-12-19 10:00")
+        XCTAssertTrue(BackupSchedule.isDue("weekly", lastSuccess: nil, lastAttempt: nil, now: now, calendar: cal))
+        XCTAssertFalse(BackupSchedule.isDue("weekly", lastSuccess: date("2026-12-14 09:00"), lastAttempt: nil, now: now, calendar: cal))
+        XCTAssertTrue(BackupSchedule.isDue("weekly", lastSuccess: date("2026-12-12 09:00"), lastAttempt: nil, now: now, calendar: cal),
+                      "Sunday's slot was missed (the Mac was asleep): run now")
+        XCTAssertTrue(BackupSchedule.isDue("daily", lastSuccess: date("2026-12-18 22:00"), lastAttempt: nil, now: now, calendar: cal))
+        // A failed attempt 10 minutes ago waits an hour before trying again.
+        XCTAssertFalse(BackupSchedule.isDue("daily", lastSuccess: date("2026-12-18 03:00"), lastAttempt: date("2026-12-19 09:50"), now: now, calendar: cal))
+        XCTAssertTrue(BackupSchedule.isDue("daily", lastSuccess: date("2026-12-18 03:00"), lastAttempt: date("2026-12-19 08:50"), now: now, calendar: cal))
+    }
+
+    func testPolicy() {
+        let ok = NetworkState()
+        XCTAssertEqual(BackupRunPolicy.scheduled(network: ok, onACPower: true, driveTarget: true, targetAvailable: true), .run)
+        if case .run = BackupRunPolicy.scheduled(network: NetworkState(expensive: true), onACPower: true, driveTarget: true, targetAvailable: true) {
+            XCTFail("a hotspot must wait")
+        }
+        if case .run = BackupRunPolicy.scheduled(network: ok, onACPower: false, driveTarget: true, targetAvailable: true) {
+            XCTFail("battery must wait")
+        }
+        // A backup disk doesn't care about the network, but must be connected.
+        XCTAssertEqual(BackupRunPolicy.scheduled(network: NetworkState(online: false), onACPower: true, driveTarget: false, targetAvailable: true), .run)
+        XCTAssertEqual(BackupRunPolicy.scheduled(network: ok, onACPower: true, driveTarget: false, targetAvailable: false),
+                       .wait("the backup disk isn't connected"))
+    }
+
+    func testAStoppedBackupWaitsForItsNextTime() throws {
+        func status(_ last: String, success: String) throws -> BackupStatus {
+            try LT.decoder.decode(BackupStatus.self, from: Data(#"""
+                {"set":"main","backup_id":"X","target":"drive","folders":[],"excludes":[],"schedule":"daily",
+                 "versions":[],"blobs":0,"stored_bytes":0,"last_run":\#(last),"last_success_at":\#(success),
+                 "key_saved_path":null,"key_verified_at":1,"needs_key_check":false,"key_check_due":false,
+                 "key_copy_in_downloads":null}
+                """#.utf8))
+        }
+        let stopped = #"{"started_at":500,"finished_at":510,"ok":false,"message":"stopped","version":null,"stopped":true}"#
+        let failed = #"{"started_at":500,"finished_at":510,"ok":false,"message":"offline","version":null}"#
+        XCTAssertEqual(try status(stopped, success: "100").handledAt, Date(timeIntervalSince1970: 500))
+        XCTAssertEqual(try status(stopped, success: "null").handledAt, Date(timeIntervalSince1970: 500))
+        XCTAssertEqual(try status(failed, success: "100").handledAt, Date(timeIntervalSince1970: 100))
+        XCTAssertNil(try status(failed, success: "null").handledAt)
+    }
+
+    func testProgressLines() throws {
+        let p = BackupProgress.parse(#"{"event":"progress","phase":"uploading","bytes_read":50,"total_bytes":200,"bytes_uploaded":10,"bytes_downloaded":0,"files_done":1,"total_files":4}"#)
+        XCTAssertEqual(p?.fraction, 0.25)
+        XCTAssertEqual(p?.detail.contains("1/4 files"), true)
+        XCTAssertNil(BackupProgress.parse(#"{"version":1}"#))
+        // As the CLI really prints it: fields sorted by name.
+        let q = BackupProgress.parse(#"{"bytes_downloaded":0,"bytes_read":50,"bytes_uploaded":0,"can_pause":true,"event":"progress","files_done":0,"paused":true,"pausing":true,"phase":"uploading","stopping":false,"total_bytes":100,"total_files":1}"#)
+        XCTAssertEqual(q?.fraction, 0.5)
+        XCTAssertEqual(q?.transferState, .paused)
+        let r = CLIResult(status: 0, stdout: Data("""
+            {"event":"progress","phase":"x","bytes_read":0,"total_bytes":0,"bytes_uploaded":0,"bytes_downloaded":0,"files_done":0,"total_files":0}
+            {"sets":["main"]}
+
+            """.utf8), stderr: "")
+        XCTAssertEqual(try r.lastJSON(BackupSets.self).sets, ["main"])
+    }
+}
+
+final class PassphraseRuleTests: XCTestCase {
+    /// The same cases as the Rust rule's test (`locktight_core::passphrase`), so both agree.
+    func testRule() {
+        XCTAssertEqual(PassphraseRule.problem("Ab!4567"), "Use at least 8 characters.")
+        XCTAssertEqual(PassphraseRule.problem("abcdefg!"), "Add a capital letter.")
+        XCTAssertEqual(PassphraseRule.problem("Abcdefgh"), "Add a symbol, such as ! ? # or -.")
+        XCTAssertEqual(PassphraseRule.problem("Abc defgh"), "Add a symbol, such as ! ? # or -.")
+        XCTAssertNil(PassphraseRule.problem("Abcdefg!"))
+        XCTAssertNil(PassphraseRule.problem("Correct-Horse"))
+        XCTAssertNil(PassphraseRule.problem("Éééééé-é"))
+        XCTAssertEqual(PassphraseRule.problem("Éé-é"), "Use at least 8 characters.")
+        XCTAssertEqual(PassphraseRule.checks("abc").map(\.met), [false, false, false])
+        XCTAssertEqual(PassphraseRule.checks("Abcdefg!").map(\.met), [true, true, true])
+    }
+}
+
+final class KitFileTests: XCTestCase {
+    static let words = (1...24).map { "w\(String(repeating: "a", count: 2))\(Character(UnicodeScalar(96 + ($0 % 26 == 0 ? 26 : $0 % 26))!))" }
+
+    func testReadsTheKitFileLayout() throws {
+        // The layout the CLI writes: three columns of "N. word", row by row.
+        var text = "LockTight Recovery Kit\nCreated 2026-12-19 · Vault 01234567\n\nThe 24 words:\n"
+        for row in 0..<8 {
+            text += (0..<3).map { col in
+                let i = row + col * 8
+                return "  \(String(format: "%2d", i + 1)). \(Self.words[i])"
+            }.joined() + "\n"
+        }
+        text += "\nTo recover on a new Mac:\n  - Install LockTight.\n"
+        XCTAssertEqual(try RecoveryKit.wordsFromKitText(text), Self.words)
+    }
+
+    func testReadsPlainWords() throws {
+        XCTAssertEqual(try RecoveryKit.wordsFromKitText(Self.words.joined(separator: "\n")), Self.words)
+    }
+
+    func testRefusesBadFiles() {
+        let numbered = Self.words.enumerated().map { "\($0.offset + 1). \($0.element)" }
+        XCTAssertThrowsError(try RecoveryKit.wordsFromKitText(numbered.dropLast().joined(separator: " "))) {
+            XCTAssertEqual($0 as? KitFileError, .missing(found: 23))
+        }
+        XCTAssertThrowsError(try RecoveryKit.wordsFromKitText(numbered.joined(separator: " ") + " 3. other")) {
+            XCTAssertEqual($0 as? KitFileError, .conflict(3))
+        }
+        XCTAssertThrowsError(try RecoveryKit.wordsFromKitText("LockTight Backup Key\nabc")) {
+            XCTAssertEqual($0 as? KitFileError, .backupKey)
+        }
+        XCTAssertThrowsError(try RecoveryKit.wordsFromKitText("Hello, nothing to see.")) {
+            XCTAssertEqual($0 as? KitFileError, .notFound)
+        }
+    }
+
+    func testSyncedFolders() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        XCTAssertEqual(SyncedFolder.service(for: home.appending(path: "Library/Mobile Documents/com~apple~CloudDocs")), "iCloud Drive")
+        XCTAssertEqual(SyncedFolder.service(for: home.appending(path: "Library/CloudStorage/GoogleDrive-x/My Drive")), "Google Drive")
+        XCTAssertNil(SyncedFolder.service(for: URL(fileURLWithPath: "/Volumes/USB")))
+    }
+}
+
+final class StorageReplyTests: XCTestCase {
+    /// The JSON `locktight --json storage` prints (copied from a run on a local test vault).
+    func testDecodesTheCLIReply() throws {
+        let json = """
+        {"blob_bytes":4194304,"deleted_bytes":0,"deleted_files":0,"file_bytes":3000000,"files":1,
+         "last_check":{"at":1797757200,"clean":true,"finished":true,"sample":null},"other_bytes":4194304,
+         "parity_bytes":0,"pending_upload_bytes":0,
+         "space":{"free":87131111424,"service":"The disk","total":994614288384,"trash":null,"used":907483176960},
+         "space_error":null,"vault_bytes":8388608,"warning":null,"wasted_bytes":0}
+        """
+        let r = try LT.decoder.decode(StorageReply.self, from: Data(json.utf8))
+        XCTAssertEqual(r.vaultBytes, 8_388_608)
+        XCTAssertEqual(r.space?.service, "The disk")
+        XCTAssertNil(r.space?.trash)
+        XCTAssertEqual(r.lastCheck?.clean, true)
+        XCTAssertNil(r.warning)
+        let w = try LT.decoder.decode(SpaceWarning.self, from: Data(#"{"level":"critical","message":"x"}"#.utf8))
+        XCTAssertTrue(w.isCritical)
+    }
+}
+
+final class AutoUploadScheduleTests: XCTestCase {
+    var cal: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "America/New_York")!
+        return c
+    }()
+
+    func date(_ s: String) -> Date {
+        let f = DateFormatter()
+        f.calendar = cal
+        f.timeZone = cal.timeZone
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.date(from: s)!
+    }
+
+    func sched(_ every: Int, _ unit: AutoUploadSchedule.Unit, _ h: Int, _ m: Int = 0,
+               anchor: String = "2026-12-01 09:00") -> AutoUploadSchedule
+    {
+        AutoUploadSchedule(every: every, unit: unit, hour: h, minute: m, anchorDay: date(anchor))
+    }
+
+    func testDailyDefault() {
+        let s = AutoUploadSchedule(anchorDay: date("2026-12-01 09:00"))
+        XCTAssertEqual(s.every, 1)
+        XCTAssertEqual(s.unit, .days)
+        XCTAssertEqual(s.hour, 12)
+        XCTAssertEqual(s.lastSlot(atOrBefore: date("2026-12-19 11:59"), calendar: cal), date("2026-12-18 12:00"))
+        XCTAssertEqual(s.lastSlot(atOrBefore: date("2026-12-19 12:00"), calendar: cal), date("2026-12-19 12:00"))
+        XCTAssertEqual(s.nextSlot(after: date("2026-12-19 12:00"), calendar: cal), date("2026-12-20 12:00"))
+    }
+
+    func testEveryHoursFromAStartTime() {
+        // 12 PM, then every 6 hours: 12 AM, 6 AM, 12 PM, 6 PM each day.
+        let s = sched(6, .hours, 12)
+        let day = s.times(on: date("2026-12-19 15:00"), calendar: cal)
+        XCTAssertEqual(day, ["00:00", "06:00", "12:00", "18:00"].map { date("2026-12-19 \($0)") })
+        XCTAssertEqual(s.nextSlot(after: date("2026-12-19 18:00"), calendar: cal), date("2026-12-20 00:00"))
+        XCTAssertEqual(s.lastSlot(atOrBefore: date("2026-12-19 05:59"), calendar: cal), date("2026-12-19 00:00"))
+        // A start time off the hour keeps its minutes.
+        let t = sched(8, .hours, 9, 30)
+        XCTAssertEqual(t.times(on: date("2026-12-19 15:00"), calendar: cal),
+                       ["01:30", "09:30", "17:30"].map { date("2026-12-19 \($0)") })
+    }
+
+    func testEveryMinutes() {
+        let s = sched(15, .minutes, 12, 5)
+        let day = s.times(on: date("2026-12-19 15:00"), calendar: cal)
+        XCTAssertEqual(day.count, 96)
+        XCTAssertEqual(day.first, date("2026-12-19 00:05"))
+        XCTAssertEqual(s.nextSlot(after: date("2026-12-19 15:06"), calendar: cal), date("2026-12-19 15:20"))
+    }
+
+    func testEveryFewDaysCountsFromTheAnchorDay() {
+        let s = sched(3, .days, 12, anchor: "2026-12-01 20:00")
+        XCTAssertEqual(s.times(on: date("2026-12-02 08:00"), calendar: cal), [])
+        XCTAssertEqual(s.times(on: date("2026-12-04 08:00"), calendar: cal), [date("2026-12-04 12:00")])
+        XCTAssertEqual(s.nextSlot(after: date("2026-12-04 12:00"), calendar: cal), date("2026-12-07 12:00"))
+        XCTAssertEqual(s.lastSlot(atOrBefore: date("2026-12-06 23:00"), calendar: cal), date("2026-12-04 12:00"))
+        // Weekly.
+        let w = sched(7, .days, 12, anchor: "2026-12-01 20:00")
+        XCTAssertEqual(w.nextSlot(after: date("2026-12-02 08:00"), calendar: cal), date("2026-12-08 12:00"))
+    }
+
+    func testStaysOnTheClockAcrossDaylightSaving() {
+        // US clocks go back on 2026-11-01 and forward on 2027-03-14.
+        let s = sched(12, .hours, 12)
+        XCTAssertEqual(s.times(on: date("2026-11-01 15:00"), calendar: cal),
+                       [date("2026-11-01 00:00"), date("2026-11-01 12:00")])
+        let d = sched(1, .days, 12)
+        XCTAssertEqual(d.nextSlot(after: date("2027-03-13 13:00"), calendar: cal), date("2027-03-14 12:00"))
+        // 2:30 AM doesn't exist on 2027-03-14: it moves later, once.
+        let gap = sched(1, .days, 2, 30)
+        let t = gap.times(on: date("2027-03-14 12:00"), calendar: cal)
+        XCTAssertEqual(t.count, 1)
+        XCTAssertEqual(cal.component(.hour, from: t[0]), 3)
+    }
+
+    func testDueOnlyAfterAPassedTimeAndNotRightAfterChangingIt() {
+        let s = sched(1, .days, 12)
+        let changed = date("2026-12-19 13:00")
+        // Changed after today's 12 PM: the first upload is tomorrow at 12 PM.
+        XCTAssertFalse(s.isDue(handledThrough: nil, configuredAt: changed, lastAttempt: nil,
+                               now: date("2026-12-19 18:00"), calendar: cal))
+        XCTAssertTrue(s.isDue(handledThrough: nil, configuredAt: changed, lastAttempt: nil,
+                              now: date("2026-12-20 12:00"), calendar: cal))
+        // Handled at 12:00: not due again until the next day.
+        XCTAssertFalse(s.isDue(handledThrough: date("2026-12-20 12:00"), configuredAt: changed, lastAttempt: nil,
+                               now: date("2026-12-20 23:00"), calendar: cal))
+        // Missed while asleep or locked: due at the next chance, still the same slot.
+        XCTAssertTrue(s.isDue(handledThrough: date("2026-12-20 12:00"), configuredAt: changed, lastAttempt: nil,
+                              now: date("2026-12-22 08:00"), calendar: cal))
+        // After a failed try: waits 15 minutes.
+        XCTAssertFalse(s.isDue(handledThrough: date("2026-12-20 12:00"), configuredAt: changed,
+                               lastAttempt: date("2026-12-21 12:00"), now: date("2026-12-21 12:10"), calendar: cal))
+        XCTAssertTrue(s.isDue(handledThrough: date("2026-12-20 12:00"), configuredAt: changed,
+                              lastAttempt: date("2026-12-21 12:00"), now: date("2026-12-21 12:16"), calendar: cal))
+        // Off: never due.
+        var off = s
+        off.enabled = false
+        XCTAssertFalse(off.isDue(handledThrough: nil, configuredAt: changed, lastAttempt: nil,
+                                 now: date("2026-12-25 12:00"), calendar: cal))
+    }
+
+    func testChoicesDivideADay() {
+        for c in AutoUploadSchedule.choices where c.unit != .days {
+            let minutes = c.unit == .minutes ? c.every : c.every * 60
+            XCTAssertEqual(1440 % minutes, 0, c.label)
+        }
+        XCTAssertTrue(AutoUploadSchedule.choices.contains(AutoUploadSchedule.Choice(every: 1, unit: .days)))
+    }
+
+    func testWording() {
+        let en = Locale(identifier: "en_US")
+        // macOS puts a narrow no-break space before AM/PM.
+        func plain(_ t: String) -> String { t.replacingOccurrences(of: "\u{202F}", with: " ") }
+        XCTAssertEqual(plain(sched(1, .days, 12).summary(calendar: cal, locale: en)), "every day at 12:00 PM")
+        XCTAssertEqual(plain(sched(6, .hours, 12).summary(calendar: cal, locale: en)), "every 6 hours from 12:00 PM")
+        XCTAssertEqual(plain(sched(30, .minutes, 12).summary(calendar: cal, locale: en)), "every 30 minutes")
+        XCTAssertEqual(plain(sched(7, .days, 9).summary(calendar: cal, locale: en)), "every week at 9:00 AM")
+        let now = date("2026-12-19 10:00")
+        XCTAssertEqual(plain(AutoUploadSchedule.whenText(date("2026-12-19 12:00"), now: now, calendar: cal, locale: en)),
+                       "today at 12:00 PM")
+        XCTAssertEqual(plain(AutoUploadSchedule.whenText(date("2026-12-20 06:00"), now: now, calendar: cal, locale: en)),
+                       "tomorrow at 6:00 AM")
+    }
+
+    func testPolicy() {
+        let wifi = NetworkState()
+        let hotspot = NetworkState(expensive: true)
+        XCTAssertEqual(AutoUploadPolicy.decide(unlocked: true, staged: 3, jobRunning: false, network: wifi,
+                                               allowMetered: false), .run)
+        XCTAssertEqual(AutoUploadPolicy.decide(unlocked: true, staged: 0, jobRunning: false, network: wifi,
+                                               allowMetered: false), .nothingToDo)
+        if case .wait = AutoUploadPolicy.decide(unlocked: false, staged: 3, jobRunning: false, network: wifi,
+                                                allowMetered: false) {} else { XCTFail("locked should wait") }
+        if case .wait = AutoUploadPolicy.decide(unlocked: true, staged: 3, jobRunning: true, network: wifi,
+                                                allowMetered: false) {} else { XCTFail("busy should wait") }
+        if case .wait = AutoUploadPolicy.decide(unlocked: true, staged: 3, jobRunning: false, network: hotspot,
+                                                allowMetered: false) {} else { XCTFail("hotspot should wait") }
+        XCTAssertEqual(AutoUploadPolicy.decide(unlocked: true, staged: 3, jobRunning: false, network: hotspot,
+                                               allowMetered: true), .run)
+        // An unfinished upload, or a Mac that can only read, holds the scheduled upload.
+        if case .wait(let why) = AutoUploadPolicy.decide(unlocked: true, staged: 3, jobRunning: false, network: wifi,
+                                                         allowMetered: false, pendingResume: true) {
+            XCTAssertTrue(why.contains("Resume Upload"), why)
+        } else { XCTFail("pending work should wait") }
+        if case .wait = AutoUploadPolicy.decide(unlocked: true, staged: 3, jobRunning: false, network: wifi,
+                                                allowMetered: false, readOnly: true) {} else { XCTFail("read-only should wait") }
+        XCTAssertEqual(AutoUploadPolicy.decide(unlocked: true, staged: 0, jobRunning: false, network: wifi,
+                                               allowMetered: false, pendingResume: true), .nothingToDo)
+    }
+
+    func testABreakInAutomaticUploads() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York")!
+        let us = Locale(identifier: "en_US")
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 23, minute: 50))!
+        XCTAssertEqual(AutoUploadPause.hour.end(from: now, calendar: cal).timeIntervalSince(now), 3600)
+        let morning = AutoUploadPause.tomorrow.end(from: now, calendar: cal)
+        XCTAssertEqual(cal.dateComponents([.day, .hour, .minute], from: morning),
+                       DateComponents(day: 22, hour: 6, minute: 0))
+        let text = AutoUploadPause.untilText(morning, now: now, calendar: cal, locale: us)
+            .replacingOccurrences(of: "\u{202F}", with: " ")
+        XCTAssertEqual(text, "until tomorrow at 6:00 AM")
+        // "Until I resume" survives being kept as a number in the preferences.
+        let kept = Date(timeIntervalSince1970: AutoUploadPause.untilResumed.end(from: now).timeIntervalSince1970)
+        XCTAssertEqual(AutoUploadPause.untilText(kept, now: now), "until you resume them")
+        XCTAssertGreaterThan(kept, now)
+    }
+
+    func testHelperEnvironmentAndTrust() throws {
+        let env = CLI.childEnvironment(["HOME": "/Users/x", "TMPDIR": "/tmp/x/", "PATH": "/evil/bin",
+                                        "DYLD_INSERT_LIBRARIES": "/evil.dylib",
+                                        "LOCKTIGHT_DRIVE_API_BASE": "http://127.0.0.1:1",
+                                        "LOCKTIGHT_HOME": "/tmp/x/home"])
+        XCTAssertEqual(env["LOCKTIGHT_HOME"], "/tmp/x/home", "the data folder passes in every build")
+        XCTAssertEqual(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+        XCTAssertEqual(env["HOME"], "/Users/x")
+        XCTAssertNil(env["DYLD_INSERT_LIBRARIES"])
+        #if DEBUG
+        XCTAssertEqual(env["LOCKTIGHT_DRIVE_API_BASE"], "http://127.0.0.1:1", "test overrides pass only in development builds")
+        #else
+        XCTAssertNil(env["LOCKTIGHT_DRIVE_API_BASE"])
+        #endif
+
+        // A helper that is a link, or in an unsigned bundle, is not trusted.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lt-trust-\(UUID().uuidString)")
+        let bundle = dir.appendingPathComponent("Fake.app")
+        let helpers = bundle.appendingPathComponent("Contents/Helpers")
+        try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let elsewhere = dir.appendingPathComponent("other-tool")
+        try Data("#!/bin/sh\n".utf8).write(to: elsewhere)
+        try FileManager.default.createSymbolicLink(at: helpers.appendingPathComponent("locktight"),
+                                                   withDestinationURL: elsewhere)
+        XCTAssertFalse(CLI.trustedHelper(helpers.appendingPathComponent("locktight"), in: bundle))
+        try FileManager.default.removeItem(at: helpers.appendingPathComponent("locktight"))
+        try Data("#!/bin/sh\n".utf8).write(to: helpers.appendingPathComponent("locktight"))
+        XCTAssertFalse(CLI.trustedHelper(helpers.appendingPathComponent("locktight"), in: bundle))
+    }
+
+    func testReviewThreshold() {
+        func changes(_ n: Int) -> ChangeSet {
+            ChangeSet(deleted: (0..<n).map { FileChange(path: "/f\($0)", size: 1, sha512: "x") })
+        }
+        XCTAssertFalse(AutoUploadPolicy.needsReview(changes(50), askAbove: 50))
+        XCTAssertTrue(AutoUploadPolicy.needsReview(changes(51), askAbove: 50))
+        XCTAssertFalse(AutoUploadPolicy.needsReview(changes(500), askAbove: nil))
+    }
+}

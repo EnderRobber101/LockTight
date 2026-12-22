@@ -12,7 +12,7 @@
 
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
-use locktight_core::backend::{BackendSpec, DynBackend, ObjectKind, RetryPolicy};
+use locktight_core::backend::{BackendSpec, DynBackend, RetryPolicy};
 use locktight_core::catalog::{BlobState, NodeType, ROOT_ID};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
@@ -55,7 +55,9 @@ fn parent(path: &str) -> &str {
 
 /// All regular files below `root`, keyed by `/`-joined path relative to it.
 fn walk_files(root: &Path, rel: &str, out: &mut Model) {
-    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
     for e in rd {
         let e = e.unwrap();
         let name = e.file_name().into_string().unwrap();
@@ -103,12 +105,18 @@ impl World {
         let drive = tmp.join("drive");
         let home = Home::new(tmp.join("home")).unwrap();
         let id = new_vault_id();
-        let local: DynBackend = Arc::new(LocalBackend::new(&drive, &id));
-        let faulty = Arc::new(FaultyBackend::new(local, 0.0, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1));
+        let local: DynBackend = Arc::new(LocalBackend::new(&drive));
+        let faulty = Arc::new(FaultyBackend::new(
+            local,
+            0.0,
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+        ));
         let backend: DynBackend = faulty.clone();
         let (vault, words) = Vault::create(
             &home,
-            BackendSpec::Local { path: drive.clone() },
+            BackendSpec::Local {
+                path: drive.clone(),
+            },
             backend.clone(),
             id,
             PW,
@@ -118,6 +126,15 @@ impl World {
         )
         .await
         .unwrap();
+        // Narrow stripes in most runs so stripes fill, close and roll over often.
+        let (k, m) = match seed % 4 {
+            0 => (3, 2),
+            1 => (4, 1),
+            2 => (40, 2),
+            _ => (3, 1),
+        };
+        let mut vault = vault;
+        vault.set_parity(k, m).await.unwrap();
         faulty.set_transient_rate(0.03);
         let src = tmp.join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -170,7 +187,11 @@ impl World {
         };
         if self.rng.random_bool(0.5) {
             // Compressible: repeated text with a random twist.
-            let word = format!("line {} of chaos seed {} ", self.rng.random_range(0..1000), self.seed);
+            let word = format!(
+                "line {} of chaos seed {} ",
+                self.rng.random_range(0..1000),
+                self.seed
+            );
             word.as_bytes().iter().copied().cycle().take(len).collect()
         } else {
             let mut b = vec![0u8; len];
@@ -180,7 +201,11 @@ impl World {
     }
 
     fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
-        if items.is_empty() { None } else { Some(&items[self.rng.random_range(0..items.len())]) }
+        if items.is_empty() {
+            None
+        } else {
+            Some(&items[self.rng.random_range(0..items.len())])
+        }
     }
 
     /// Model after uploading `src/<top>`: every local file there replaces the vault copy.
@@ -228,7 +253,11 @@ impl World {
             } else {
                 self.pick(&dirs).unwrap().clone()
             };
-            let f = format!("{d}/{}.{}", self.next("f"), ["txt", "bin", "jpg", "log"][self.rng.random_range(0..4)]);
+            let f = format!(
+                "{d}/{}.{}",
+                self.next("f"),
+                ["txt", "bin", "jpg", "log"][self.rng.random_range(0..4)]
+            );
             let data = self.content();
             let p = self.src_path(&f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -247,7 +276,9 @@ impl World {
 
     async fn op_modify(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
         let files: Vec<String> = self.model.keys().cloned().collect();
-        let Some(f) = self.pick(&files).cloned() else { return self.op_put_new().await };
+        let Some(f) = self.pick(&files).cloned() else {
+            return self.op_put_new().await;
+        };
         let top = format!("/{}", f.trim_start_matches('/').split('/').next().unwrap());
         let k = self.rng.random_range(1..4);
         for _ in 0..k {
@@ -271,13 +302,20 @@ impl World {
 
     async fn op_rm(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
         let files: Vec<String> = self.model.keys().cloned().collect();
-        let Some(f) = self.pick(&files).cloned() else { return self.op_put_new().await };
+        let Some(f) = self.pick(&files).cloned() else {
+            return self.op_put_new().await;
+        };
         // The file itself or one of its ancestor folders.
         let mut target = f.clone();
         while self.rng.random_bool(0.35) && parent(&target) != "/" {
             target = parent(&target).to_string();
         }
-        let removed: Model = self.model.iter().filter(|(k, _)| under(k, &target)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let removed: Model = self
+            .model
+            .iter()
+            .filter(|(k, _)| under(k, &target))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let mut after = self.model.clone();
         after.retain(|k, _| !under(k, &target));
         let v = self.v();
@@ -291,8 +329,12 @@ impl World {
     }
 
     async fn op_undelete(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
-        let Some((path, files)) = self.deleted.last().cloned() else { return self.op_rm().await };
-        if self.model.keys().any(|k| under(k, &path)) || self.v().catalog().resolve(&path).unwrap().is_some() {
+        let Some((path, files)) = self.deleted.last().cloned() else {
+            return self.op_rm().await;
+        };
+        if self.model.keys().any(|k| under(k, &path))
+            || self.v().catalog().resolve(&path).unwrap().is_some()
+        {
             self.deleted.clear();
             return self.op_rm().await;
         }
@@ -305,7 +347,9 @@ impl World {
 
     async fn op_mv(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
         let files: Vec<String> = self.model.keys().cloned().collect();
-        let Some(f) = self.pick(&files).cloned() else { return self.op_put_new().await };
+        let Some(f) = self.pick(&files).cloned() else {
+            return self.op_put_new().await;
+        };
         let mut srcp = f.clone();
         while self.rng.random_bool(0.4) && parent(&srcp) != "/" {
             srcp = parent(&srcp).to_string();
@@ -315,12 +359,22 @@ impl World {
             format!("/{name}")
         } else {
             let p = parent(&srcp);
-            if p == "/" { format!("/{name}") } else { format!("{p}/{name}") }
+            if p == "/" {
+                format!("/{name}")
+            } else {
+                format!("{p}/{name}")
+            }
         };
         let after: Model = self
             .model
             .iter()
-            .map(|(k, v)| if under(k, &srcp) { (format!("{dst}{}", &k[srcp.len()..]), v.clone()) } else { (k.clone(), v.clone()) })
+            .map(|(k, v)| {
+                if under(k, &srcp) {
+                    (format!("{dst}{}", &k[srcp.len()..]), v.clone())
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
             .collect();
         let r = self.v().mv(&srcp, &dst).await.map(|_| ());
         self.pending_mv = Some((srcp.clone(), dst.clone()));
@@ -340,19 +394,30 @@ impl World {
     async fn op_defrag(&mut self) -> (String, Option<Model>, locktight_core::Result<()>) {
         let threshold = self.rng.random_range(0.0..0.5);
         let tops = self.top_dirs();
-        let path = if self.rng.random_bool(0.3) { self.pick(&tops).cloned() } else { None };
+        let path = if self.rng.random_bool(0.3) {
+            self.pick(&tops).cloned()
+        } else {
+            None
+        };
         let v = self.v();
         let r = async {
             let plan = v.plan_defrag(threshold, path.as_deref())?;
             v.execute_defrag(plan).await.map(|_| ())
         }
         .await;
-        (format!("defrag threshold={threshold:.2} path={path:?}"), None, r)
+        (
+            format!("defrag threshold={threshold:.2} path={path:?}"),
+            None,
+            r,
+        )
     }
 
     fn top_dirs(&self) -> Vec<String> {
-        let mut t: Vec<String> =
-            self.model.keys().map(|k| format!("/{}", k.trim_start_matches('/').split('/').next().unwrap())).collect();
+        let mut t: Vec<String> = self
+            .model
+            .keys()
+            .map(|k| format!("/{}", k.trim_start_matches('/').split('/').next().unwrap()))
+            .collect();
         t.dedup();
         t.retain(|p| self.model.keys().any(|k| k != p && under(k, p)));
         t
@@ -360,7 +425,11 @@ impl World {
 
     async fn reopen(&mut self) {
         self.vault = None;
-        self.vault = Some(Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings()).await.unwrap());
+        self.vault = Some(
+            Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings())
+                .await
+                .unwrap(),
+        );
     }
 
     // ------------------------------------------------------------------------------ checks
@@ -393,7 +462,10 @@ impl World {
         let got_keys: Vec<String> = got.keys().cloned().collect();
         let mut cat_sorted = cat.clone();
         cat_sorted.sort();
-        assert_eq!(cat_sorted, got_keys, "catalog file list differs from what was read back");
+        assert_eq!(
+            cat_sorted, got_keys,
+            "catalog file list differs from what was read back"
+        );
         got
     }
 
@@ -401,25 +473,72 @@ impl World {
         let may_orphan = self.may_have_orphans;
         let v = self.vault.as_mut().unwrap();
         let tails = v.catalog().blobs_in_state(BlobState::ActiveTail).unwrap();
-        assert!(tails.len() <= 1, "more than one active tail: {}", tails.len());
+        assert!(
+            tails.len() <= 1,
+            "more than one active tail: {}",
+            tails.len()
+        );
         let rep = v.verify(full).await.unwrap();
-        assert!(rep.missing_blobs.is_empty(), "missing blobs {:?}", rep.missing_blobs);
-        assert!(rep.wrong_size_blobs.is_empty(), "wrong-size blobs {:?}", rep.wrong_size_blobs);
-        assert!(rep.catalog_errors.is_empty(), "catalog errors {:?}", rep.catalog_errors);
-        assert!(rep.files_corrupt.is_empty(), "corrupt files {:?}", rep.files_corrupt);
+        assert!(
+            rep.missing_blobs.is_empty(),
+            "missing blobs {:?}",
+            rep.missing_blobs
+        );
+        assert!(
+            rep.wrong_size_blobs.is_empty(),
+            "wrong-size blobs {:?}",
+            rep.wrong_size_blobs
+        );
+        assert!(
+            rep.catalog_errors.is_empty(),
+            "catalog errors {:?}",
+            rep.catalog_errors
+        );
+        assert!(
+            rep.files_corrupt.is_empty(),
+            "corrupt files {:?}",
+            rep.files_corrupt
+        );
         if !may_orphan {
-            assert!(rep.orphan_blobs.is_empty(), "orphans without a crash: {:?}", rep.orphan_blobs);
+            assert!(
+                rep.orphan_blobs.is_empty(),
+                "orphans without a crash: {:?}",
+                rep.orphan_blobs
+            );
+        }
+        if full {
+            let audit = v.audit_parity().await.unwrap();
+            assert!(
+                audit.problems.is_empty(),
+                "parity problems: {:?}",
+                audit.problems
+            );
+            assert_eq!(
+                audit.unprotected_sealed, 0,
+                "sealed blobs not covered by parity"
+            );
         }
     }
 
     fn describe_failure(&self, msg: &str) -> String {
-        let tail: Vec<&String> = self.log.iter().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect();
+        let tail: Vec<&String> = self
+            .log
+            .iter()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         format!(
             "{msg}\nseed {} — reproduce with CHAOS_SEED={} CHAOS_OPS={}\nlast ops:\n  {}",
             self.seed,
             self.seed,
             self.log.len(),
-            tail.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")
+            tail.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n  ")
         )
     }
 }
@@ -445,13 +564,14 @@ impl World {
                 }
             }
             if self.pending_undelete
-                && let Some((_, files)) = self.deleted.pop() {
-                    for (k, v) in files {
-                        let p = self.src_path(&k);
-                        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-                        std::fs::write(p, v).unwrap();
-                    }
+                && let Some((_, files)) = self.deleted.pop()
+            {
+                for (k, v) in files {
+                    let p = self.src_path(&k);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, v).unwrap();
                 }
+            }
             if let Some((from, to)) = self.pending_mv.take() {
                 let (a, b) = (self.src_path(&from), self.src_path(&to));
                 if a.exists() {
@@ -494,17 +614,33 @@ async fn run_chaos(seed: u64, ops: usize) {
             }
         };
         let expected = expected.unwrap_or_else(|| before.clone());
-        w.log.push(format!("#{step} {desc}{}", if crash { " [crash armed]" } else { "" }));
+        w.log.push(format!(
+            "#{step} {desc}{}",
+            if crash { " [crash armed]" } else { "" }
+        ));
         w.faulty.set_crash_after(None);
         if let Err(e) = &result {
             if !crash {
-                panic!("{}", w.describe_failure(&format!("operation failed without an injected crash: {e}")));
+                panic!(
+                    "{}",
+                    w.describe_failure(&format!("operation failed without an injected crash: {e}"))
+                );
             }
             // Simulate a restart: a fresh process opens the vault from disk.
             w.crashes += 1;
             w.may_have_orphans = true;
             w.log.push(format!("   crashed: {e}"));
             w.reopen().await;
+            // Opening never publishes: an unfinished upload waits for a reviewed resume, which
+            // is what the person does next.
+            let v = w.v();
+            if !v.pending_work().unwrap().is_empty() {
+                let plan = v.plan_resume().await.unwrap();
+                if !plan.is_empty() {
+                    v.execute_resume(plan.token).await.unwrap();
+                    w.log.push("   resumed the unfinished upload".into());
+                }
+            }
         }
         let got = w.vault_contents().await;
         let took_effect = if got == expected {
@@ -512,10 +648,22 @@ async fn run_chaos(seed: u64, ops: usize) {
         } else if result.is_err() && got == before {
             false
         } else {
-            let missing: Vec<&String> = expected.keys().filter(|k| !got.contains_key(*k)).take(5).collect();
-            let extra: Vec<&String> = got.keys().filter(|k| !expected.contains_key(*k)).take(5).collect();
-            let differ: Vec<&String> =
-                expected.iter().filter(|(k, v)| got.get(*k).is_some_and(|g| g != *v)).map(|(k, _)| k).take(5).collect();
+            let missing: Vec<&String> = expected
+                .keys()
+                .filter(|k| !got.contains_key(*k))
+                .take(5)
+                .collect();
+            let extra: Vec<&String> = got
+                .keys()
+                .filter(|k| !expected.contains_key(*k))
+                .take(5)
+                .collect();
+            let differ: Vec<&String> = expected
+                .iter()
+                .filter(|(k, v)| got.get(*k).is_some_and(|g| g != *v))
+                .map(|(k, _)| k)
+                .take(5)
+                .collect();
             panic!(
                 "{}",
                 w.describe_failure(&format!(
@@ -524,7 +672,11 @@ async fn run_chaos(seed: u64, ops: usize) {
             );
         };
         if result.is_err() {
-            if took_effect { w.crash_after += 1 } else { w.crash_before += 1 }
+            if took_effect {
+                w.crash_after += 1
+            } else {
+                w.crash_before += 1
+            }
         }
         w.model = if took_effect { expected } else { before };
         w.apply_bookkeeping(took_effect, &desc);
@@ -542,20 +694,48 @@ async fn run_chaos(seed: u64, ops: usize) {
     w.may_have_orphans = false;
     w.check_invariants(true).await;
     let catalog_blobs = w.v().catalog().blobs().unwrap();
-    assert!(catalog_blobs.iter().all(|b| b.state != BlobState::PendingGc), "blobs left pending deletion");
-    let on_drive = w.backend.list(ObjectKind::Blob).await.unwrap();
-    assert_eq!(on_drive.len(), catalog_blobs.len(), "Drive holds blobs the catalog does not know");
+    assert!(
+        catalog_blobs
+            .iter()
+            .all(|b| b.state != BlobState::PendingGc),
+        "blobs left pending deletion"
+    );
+    let on_drive = w.v().remote_blobs().await.unwrap();
+    assert_eq!(
+        on_drive.len(),
+        catalog_blobs.len(),
+        "Drive holds blobs the catalog does not know"
+    );
+    let parity_on_drive = w.v().remote_parity().await.unwrap();
+    let parity_known = w.v().catalog().all_parity().unwrap();
+    assert_eq!(
+        parity_on_drive.len(),
+        parity_known.len(),
+        "Drive holds parity objects the catalog does not record"
+    );
+    let audit = w.v().audit_parity().await.unwrap();
+    eprintln!(
+        "chaos seed {seed}: {} stripes, {} protected blobs, {} parity objects",
+        audit.stripes,
+        audit.members,
+        parity_known.len()
+    );
     let got = w.vault_contents().await;
-    assert!(got == w.model, "{}", w.describe_failure("final contents differ"));
+    assert!(
+        got == w.model,
+        "{}",
+        w.describe_failure("final contents differ")
+    );
 
     // A brand-new Mac recovers everything from the 24 words.
     w.vault = None;
     let home2 = Home::new(w.tmp.join("home2")).unwrap();
     let mut v2 = Vault::recover(
         &home2,
-        BackendSpec::Local { path: w.drive.clone() },
+        BackendSpec::Local {
+            path: w.drive.clone(),
+        },
         w.backend.clone(),
-        w.id,
         &w.words,
         b"other mac",
         KdfParams::INSECURE_FAST,
@@ -564,9 +744,35 @@ async fn run_chaos(seed: u64, ops: usize) {
     .await
     .unwrap();
     for (k, data) in &w.model {
-        assert_eq!(&v2.read_to_memory(k).await.unwrap(), data, "recovered {k} differs");
+        assert_eq!(
+            &v2.read_to_memory(k).await.unwrap(),
+            data,
+            "recovered {k} differs"
+        );
     }
     assert!(v2.verify(true).await.unwrap().is_clean());
+    // The new Mac has no copy of the open stripe's parity: it opens a stripe of its own, and
+    // parity stays exact.
+    let extra = w.tmp.join("v2src");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(extra.join("big.bin"), vec![7u8; 3 * 1024 * 1024]).unwrap();
+    // A Mac that joined with the recovery kit starts read-only until it is made the writer.
+    let plan = v2.plan_put(&[extra.join("big.bin")], "/v2").unwrap();
+    assert!(matches!(
+        v2.execute_put(plan).await,
+        Err(locktight_core::Error::ReadOnly(_))
+    ));
+    let t = v2.plan_takeover().await.unwrap();
+    v2.take_over_writer(t.token, true).await.unwrap();
+    let plan = v2.plan_put(&[extra.join("big.bin")], "/v2").unwrap();
+    v2.execute_put(plan).await.unwrap();
+    let audit = v2.audit_parity().await.unwrap();
+    assert!(
+        audit.problems.is_empty(),
+        "parity after recovery: {:?}",
+        audit.problems
+    );
+    assert_eq!(audit.unprotected_sealed, 0);
     eprintln!(
         "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {} transient faults absorbed",
         w.model.len(),
@@ -579,7 +785,10 @@ async fn run_chaos(seed: u64, ops: usize) {
 }
 
 fn ops() -> usize {
-    std::env::var("CHAOS_OPS").ok().and_then(|s| s.parse().ok()).unwrap_or(120)
+    std::env::var("CHAOS_OPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120)
 }
 
 macro_rules! chaos_seeds {
@@ -596,4 +805,9 @@ macro_rules! chaos_seeds {
     )*};
 }
 
-chaos_seeds!(chaos_seed_1 = 1, chaos_seed_2 = 0xC0FFEE, chaos_seed_3 = 20261216, chaos_seed_4 = 7_777_777);
+chaos_seeds!(
+    chaos_seed_1 = 1,
+    chaos_seed_2 = 0xC0FFEE,
+    chaos_seed_3 = 20261216,
+    chaos_seed_4 = 7_777_777
+);

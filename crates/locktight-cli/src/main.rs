@@ -3,29 +3,41 @@
 //! Every mutating command prints a Pre-Flight Diff and asks for confirmation before anything is
 //! written (`--yes` skips the prompt for scripting; the diff is always printed).
 
+mod backup_cmd;
+
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use locktight_core::backend::drive::{
-    DRIVE_SCOPE, DriveBackend, DriveEndpoints, OAuthClient, TokenProvider, TokenStore, http_client, login_interactive,
+    DRIVE_SCOPE, DriveBackend, DriveEndpoints, OAuthClient, TokenProvider, TokenStore, http_client,
+    login_interactive,
 };
 use locktight_core::backend::local::LocalBackend;
-use locktight_core::backend::{BackendSpec, DynBackend};
+use locktight_core::backend::{Backend, BackendSpec, DynBackend, ObjectInfo};
 use locktight_core::catalog::NodeType;
+use locktight_core::check::{CheckOptions, CheckOutcome, CheckReport};
 use locktight_core::consts::{APP_NAME, PRODUCTION_BLOB_SIZE};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
 use locktight_core::home::{Home, write_atomic};
 use locktight_core::preflight::{ChangeSet, fmt_bytes};
 use locktight_core::progress::Progress;
-use locktight_core::vault::{Settings, Vault, new_vault_id};
+use locktight_core::vault::{Settings, SyncOutcome, Vault, new_vault_id};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Large blocks go back to macOS when they are freed, so an idle vault stays small.
+#[global_allocator]
+static ALLOCATOR: locktight_core::memory::ReturnLarge = locktight_core::memory::ReturnLarge;
+
 #[derive(Parser)]
-#[command(name = "locktight", version, about = "Post-quantum encrypted, zero-metadata vault on Google Drive")]
+#[command(
+    name = "locktight",
+    version,
+    about = "Post-quantum encrypted, zero-metadata vault on Google Drive"
+)]
 struct Cli {
     /// Application data folder (default: ~/Library/Application Support/LockTight or $LOCKTIGHT_HOME)
     #[arg(long, global = true)]
@@ -33,6 +45,14 @@ struct Cli {
     /// Vault id (or unique prefix); defaults to the default vault
     #[arg(long, global = true)]
     vault: Option<String>,
+    /// Machine-readable JSON output (init, recover, vaults, drive status, quick-unlock)
+    #[arg(long, global = true)]
+    json: bool,
+    /// Read secrets from stdin before running: lines of NAME=value (PASSPHRASE,
+    /// NEW_PASSPHRASE, RECOVERY_WORDS, QUICK_KEY), ended by an empty line. Used by the Mac app,
+    /// so secrets never appear in files, arguments or the environment.
+    #[arg(long, global = true, hide = true)]
+    stdin_secrets: bool,
     #[command(flatten)]
     perf: PerfArgs,
     #[command(subcommand)]
@@ -41,10 +61,10 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct PerfArgs {
-    /// Concurrent blob uploads (2-4 recommended for 1 Gbps)
-    #[arg(long, global = true, default_value_t = 3)]
+    /// Blob uploads at once (the app's speed modes use 1, 2 or 8; 8 fills a 1 Gbps line)
+    #[arg(long, global = true, default_value_t = 4)]
     upload_concurrency: usize,
-    /// Concurrent HTTP Range downloads (6-8 recommended for 1 Gbps)
+    /// Downloads at once (the app's speed modes use 2, 4 or 16; 16 fills a 1 Gbps line)
     #[arg(long, global = true, default_value_t = 8)]
     download_concurrency: usize,
     /// zstd level for compressible files (3 = fast, 6 = medium, 12 = high)
@@ -53,6 +73,29 @@ struct PerfArgs {
     /// Take over the vault lease even if another Mac appears to hold it
     #[arg(long, global = true)]
     force_unlock: bool,
+}
+
+#[derive(Subcommand)]
+enum UploadCmd {
+    /// Stop sending until `resume` (the vault stays unlocked)
+    Pause,
+    /// Continue a paused upload
+    Resume,
+    /// Stop the upload; nothing unfinished is kept in the vault
+    Stop,
+}
+
+/// Items whose names this disk sees as the same as another's.
+pub(crate) fn print_renamed(renamed: &[locktight_core::preflight::Rename]) {
+    if !renamed.is_empty() {
+        println!(
+            "Restored {} item(s) under another name, because this disk sees two names as one:",
+            renamed.len()
+        );
+        for r in renamed {
+            println!("  {} as {}", r.from, r.to);
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -68,26 +111,81 @@ enum Cmd {
         /// Argon2id memory in MiB for the passphrase key file
         #[arg(long, default_value_t = 1024)]
         kdf_memory_mib: u32,
+        /// Parity: K+M (data blobs per group + parity blobs, M = 1 or 2), or `off`
+        #[arg(long, default_value = "40+2")]
+        parity: String,
+        /// Also save the recovery kit as a text file (never replaces a file; move it to a USB
+        /// drive or print it and delete it)
+        #[arg(long, value_name = "FILE")]
+        save_kit: Option<PathBuf>,
+        /// Allow --save-kit inside a cloud-synced folder (iCloud Drive, Google Drive, Dropbox…)
+        #[arg(long)]
+        allow_synced: bool,
     },
     /// Set up this Mac from the 24-word recovery kit
     Recover {
         #[arg(long, default_value = "drive")]
         backend: String,
-        /// Vault id (needed only if the account holds several vaults)
-        #[arg(long)]
-        vault_id: Option<String>,
         #[arg(long, default_value_t = 1024)]
         kdf_memory_mib: u32,
+        /// Read the 24 words from a recovery kit text file instead of typing them
+        #[arg(long, value_name = "FILE")]
+        kit_file: Option<PathBuf>,
     },
     /// Google Drive account setup (Bring-Your-Own OAuth client)
     Drive {
         #[command(subcommand)]
         cmd: DriveCmd,
     },
+    /// Encrypted backups of folders on this Mac, with their own key file
+    Backup(backup_cmd::BackupArgs),
     /// List vaults registered on this Mac
     Vaults,
     /// Vault statistics: files, blobs, packing efficiency
     Status,
+    /// Storage overview: room left on Google Drive, the vault's size, wasted space, the last
+    /// Full Check, and a warning when Drive is filling up
+    Storage,
+    /// Show exactly what Google sees in the LockTight folder (names and sizes only), and what
+    /// each file is, decoded on this Mac with the vault's keys
+    Inspect,
+    /// Move all of this vault's files to the trash (Google Drive keeps them 30 days) and remove
+    /// the vault from this Mac. Other vaults and your own files are not touched.
+    Destroy {
+        /// Skip the confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Test tool (only in builds with `--features test-tools`): damage one object on a backend,
+    /// for live repair tests. Actions: list (name, size, id), account (the signed-in Google
+    /// account's permission id), flip, randfill, truncate, remove (to the trash), copy (NAME
+    /// gets OTHER's bytes), swap.
+    #[cfg(feature = "test-tools")]
+    #[command(hide = true)]
+    TestDamage {
+        /// drive or local:/path
+        #[arg(long, default_value = "drive")]
+        backend: String,
+        action: String,
+        name: Option<String>,
+        other: Option<String>,
+        /// Byte to flip one bit of (flip)
+        #[arg(long, default_value_t = 300_000)]
+        offset: u64,
+        /// A file of object ids (one per line) this run created: every object an action reads
+        /// or writes must be in it. Required on Google Drive.
+        #[arg(long)]
+        only_ids: Option<PathBuf>,
+    },
+    /// Stage a new file of SIZE random bytes at the top of the vault, as if Finder had written
+    /// it, without mounting (tests the app's automatic upload). The vault must not be mounted.
+    #[cfg(feature = "test-tools")]
+    #[command(hide = true)]
+    TestStage {
+        name: String,
+        #[arg(long, default_value = "64KiB")]
+        size: String,
+    },
     /// List a folder
     Ls {
         #[arg(default_value = "/")]
@@ -136,6 +234,10 @@ enum Cmd {
         /// Only purge items deleted longer ago than this (e.g. 30d, 12h); default: all
         #[arg(long)]
         older_than: Option<String>,
+        /// Never download to update parity: empty blobs that are still in a parity group with
+        /// live blobs stay on Drive until the whole group is empty or the next defrag
+        #[arg(long)]
+        keep_dead_blobs: bool,
         #[command(flatten)]
         confirm: ConfirmArgs,
     },
@@ -155,11 +257,163 @@ enum Cmd {
         #[arg(long)]
         full: bool,
     },
+    /// Full Check: download and check every blob, file and parity object. Resumable: Ctrl-C
+    /// pauses, and running it again continues where it stopped. Changes nothing.
+    Check {
+        /// Check only a random share of objects, e.g. 5% (a low-data spot check)
+        #[arg(long)]
+        sample: Option<String>,
+        /// Download at most this fast, e.g. 5MiB (per second)
+        #[arg(long)]
+        max_rate: Option<String>,
+        /// Discard saved progress and start over
+        #[arg(long)]
+        restart: bool,
+        /// Ask a check running in another window to pause
+        #[arg(long)]
+        pause: bool,
+        /// Skip the data-use confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Rebuild missing or damaged blobs and parity from the rest of their group (uses what the
+    /// storage listing and the last `check` found). Damaged copies go to the trash.
+    Repair {
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+        /// The current catalog on storage is missing or damaged: publish this Mac's last
+        /// verified copy instead (shows its version and date and checks storage first)
+        #[arg(long)]
+        catalog_from_mac: bool,
+    },
+    /// Finish an upload or clean-up that an interruption left (shows what will be published
+    /// or removed first). Opening and syncing never do this on their own.
+    Resume {
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+    },
+    /// Which Mac may change this vault (one at a time); make this Mac the writer
+    Writer {
+        #[command(subcommand)]
+        cmd: WriterCmd,
+    },
+    /// Show or change parity (Reed–Solomon groups that can rebuild lost blobs)
+    Parity {
+        /// New setting: K+M (e.g. 40+2, 40+1) or `off`. Applies to blobs written from now on.
+        set: Option<String>,
+    },
+    /// Touch ID support for the Mac app: a second key that opens this Mac's key file
+    QuickUnlock {
+        #[command(subcommand)]
+        cmd: QuickCmd,
+    },
     /// Change the local passphrase on this Mac
     Passwd {
         #[arg(long, default_value_t = 1024)]
         kdf_memory_mib: u32,
     },
+    /// Show the vault in Finder (default ~/LockTight); runs until Ctrl-C or `locktight unmount`
+    Mount {
+        /// Folder to mount at (created if missing; must be empty)
+        #[arg(long)]
+        at: Option<PathBuf>,
+        /// Internet speed mode: `slow` (no read-ahead, 2 downloads and 1 upload at a time, cached
+        /// data kept until the cache is full), `normal` (4 downloads, 2 uploads, read-ahead up
+        /// to 64 MiB) or `fast` (16 downloads, 8 uploads, read-ahead up to 256 MiB, for 1 Gbps)
+        #[arg(long, default_value = "normal")]
+        mode: String,
+        /// Same as `--mode slow`
+        #[arg(long)]
+        slow: bool,
+        /// SSD cache size (encrypted pages of blob data)
+        #[arg(long, default_value = "10GiB")]
+        ssd_cache: String,
+        /// RAM cache size
+        #[arg(long, default_value = "1GiB")]
+        ram_cache: String,
+        /// Don't show `.zip` files as browsable `NAME.zip.contents` folders
+        #[arg(long)]
+        no_zip_folders: bool,
+        /// Hide the volume from Finder's sidebar
+        #[arg(long, hide = true)]
+        nobrowse: bool,
+        /// Run for the Mac app: print JSON events on stdout, and unmount (lock) when stdin is
+        /// closed, e.g. because the app quit or crashed
+        #[arg(long, hide = true)]
+        app: bool,
+    },
+    /// Unmount the running mount
+    Unmount,
+    /// Show changes made in Finder that are not uploaded yet (the Pre-Flight Diff)
+    Changes {
+        #[arg(long, default_value_t = 40)]
+        diff_lines: usize,
+    },
+    /// Upload the changes made in Finder (shows the Pre-Flight Diff first)
+    Commit {
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+    },
+    /// Pause, continue or stop the upload a mounted vault is running
+    Upload {
+        #[command(subcommand)]
+        cmd: UploadCmd,
+    },
+    /// Throw away changes made in Finder that are not uploaded yet
+    Discard {
+        /// Only this item (and everything below it); default: everything
+        path: Option<String>,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Keep a file or folder on this Mac for offline use (downloads it now)
+    Pin { path: String },
+    /// Stop keeping a file or folder on this Mac
+    Unpin { path: String },
+    /// List what is kept on this Mac for offline use
+    Pins,
+    /// Switch the running mount's internet speed mode: `slow`, `normal` or `fast`
+    Mode { mode: String },
+    /// Show the mount's caches, or change their sizes
+    Cache {
+        /// New SSD cache size (e.g. 20GiB)
+        #[arg(long)]
+        ssd: Option<String>,
+        /// New RAM cache size (e.g. 2GiB)
+        #[arg(long)]
+        ram: Option<String>,
+        /// Empty the caches (pinned files stay)
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Pull changes other Macs made (the mount also does this every 10 minutes)
+    Sync,
+}
+
+#[derive(Subcommand)]
+enum WriterCmd {
+    /// Show whether this Mac may change the vault
+    Status,
+    /// Make this Mac the vault's writer. Stop LockTight on the other Mac first: it becomes
+    /// read-only the next time it syncs.
+    TakeOver {
+        /// Confirm that LockTight has stopped on the Mac that wrote until now
+        #[arg(long)]
+        other_mac_stopped: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuickCmd {
+    /// Add a quick-unlock key (needs the passphrase) and print it once, in hex. The Mac app
+    /// keeps it sealed by the Secure Enclave behind Touch ID.
+    Enable,
+    /// Remove the quick-unlock key from this Mac's key file
+    Disable,
+    /// Show whether a quick-unlock key is set up
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -175,6 +429,14 @@ enum DriveCmd {
     },
     /// Show whether Drive credentials are configured
     Status,
+    /// How much room is left in the Google account (Drive, Gmail and Photos share it)
+    Space,
+    /// List folders that an earlier LockTight version left inside My Drive/LockTight
+    OldFolders {
+        /// Move them to the Drive trash (you can restore them there for 30 days)
+        #[arg(long)]
+        trash: bool,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -196,9 +458,28 @@ fn main() {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    if cli.stdin_secrets
+        && let Err(e) = read_stdin_secrets()
+    {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     if let Err(e) = rt.block_on(run(cli)) {
         eprintln!("error: {e:#}");
+        if matches!(
+            e.downcast_ref::<locktight_core::error::Error>(),
+            Some(locktight_core::error::Error::Sql(_))
+        ) {
+            eprintln!(
+                "This Mac's copy of the catalog looks damaged. Your files on Drive are not \
+                 affected: rebuild this Mac's copy with `locktight recover` and your 24 words \
+                 (it tells you which folder to remove first)."
+            );
+        }
         std::process::exit(1);
     }
 }
@@ -227,6 +508,52 @@ fn parse_size(s: &str) -> Result<u64> {
     Ok(num.trim().parse::<u64>().context("bad size")? * mult)
 }
 
+/// `K+M` or `off` -> (k, m).
+fn parse_parity(s: &str) -> Result<(usize, usize)> {
+    let s = s.trim().to_lowercase();
+    if s == "off" || s == "none" || s == "0" {
+        return Ok((40, 0));
+    }
+    let (k, m) = s
+        .split_once('+')
+        .ok_or_else(|| anyhow!("parity must look like 40+2 or `off`"))?;
+    let k: usize = k.trim().parse().context("bad parity group size")?;
+    let m: usize = m.trim().parse().context("bad parity count")?;
+    if !(1..=2).contains(&m) {
+        bail!("parity count must be 1 or 2");
+    }
+    if !(1..=255).contains(&k) {
+        bail!("parity group size must be 1-255");
+    }
+    Ok((k, m))
+}
+
+fn parse_fraction(s: &str) -> Result<f64> {
+    let s = s.trim();
+    let f = if let Some(p) = s.strip_suffix('%') {
+        p.trim().parse::<f64>().context("bad percentage")? / 100.0
+    } else {
+        s.parse::<f64>().context("bad fraction")?
+    };
+    if !(f > 0.0 && f <= 1.0) {
+        bail!("sample must be between 0 and 100%");
+    }
+    Ok(f)
+}
+
+fn describe_parity(k: usize, m: usize) -> String {
+    if m == 0 {
+        "off".into()
+    } else {
+        format!(
+            "{k}+{m} (any {m} lost blob{} per group of {} rebuildable; {:.1}% extra space when groups are full)",
+            if m == 1 { "" } else { "s" },
+            k + m,
+            m as f64 * 100.0 / k as f64
+        )
+    }
+}
+
 fn parse_duration(s: &str) -> Result<i64> {
     let s = s.trim();
     let (n, mult) = match s.chars().last() {
@@ -236,32 +563,82 @@ fn parse_duration(s: &str) -> Result<i64> {
         Some('s') => (&s[..s.len() - 1], 1),
         _ => (s, 86400),
     };
-    Ok(n.parse::<i64>().context("bad duration (use e.g. 30d, 12h)")? * mult)
+    Ok(n.parse::<i64>()
+        .context("bad duration (use e.g. 30d, 12h)")?
+        * mult)
 }
 
 fn kdf(mib: u32) -> KdfParams {
-    KdfParams { m_cost_kib: mib.max(64) * 1024, ..KdfParams::INTERACTIVE }
+    KdfParams {
+        m_cost_kib: mib.max(64) * 1024,
+        ..KdfParams::INTERACTIVE
+    }
+}
+
+static STDIN_SECRETS: std::sync::OnceLock<std::collections::HashMap<String, String>> =
+    std::sync::OnceLock::new();
+
+/// Read `NAME=value` lines from stdin up to an empty line (or the end of input).
+fn read_stdin_secrets() -> Result<()> {
+    use std::io::BufRead;
+    let mut map = std::collections::HashMap::new();
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    loop {
+        let mut line = String::new();
+        if lock.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            break;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--stdin-secrets: expected NAME=value lines"))?;
+        map.insert(k.to_string(), v.to_string());
+    }
+    let _ = STDIN_SECRETS.set(map);
+    Ok(())
+}
+
+/// A secret from `--stdin-secrets`, else `$LOCKTIGHT_<NAME>`.
+fn secret(name: &str) -> Option<String> {
+    if let Some(v) = STDIN_SECRETS.get().and_then(|m| m.get(name)) {
+        return Some(v.clone());
+    }
+    std::env::var(format!("LOCKTIGHT_{name}")).ok()
 }
 
 fn passphrase(prompt: &str) -> Result<Vec<u8>> {
-    if let Ok(p) = std::env::var("LOCKTIGHT_PASSPHRASE") {
+    if let Some(p) = secret("PASSPHRASE") {
         return Ok(p.into_bytes());
     }
     Ok(rpassword::prompt_password(prompt)?.into_bytes())
 }
 
 /// New passphrase: `$LOCKTIGHT_NEW_PASSPHRASE`, else (for init/recover only) `$LOCKTIGHT_PASSPHRASE`, else prompt twice.
+/// Every source must meet the passphrase rule (`locktight_core::passphrase`).
 fn new_passphrase(allow_unlock_env: bool) -> Result<Vec<u8>> {
-    if let Ok(p) = std::env::var("LOCKTIGHT_NEW_PASSPHRASE") {
+    let given = match secret("NEW_PASSPHRASE") {
+        Some(p) => Some(p),
+        None if allow_unlock_env => secret("PASSPHRASE"),
+        None => None,
+    };
+    if let Some(p) = given {
+        if let Some(m) = locktight_core::passphrase::problem(&p) {
+            bail!(
+                "the new passphrase doesn't meet the rule: {m} It needs {}.",
+                locktight_core::passphrase::RULE
+            );
+        }
         return Ok(p.into_bytes());
     }
-    if allow_unlock_env && let Ok(p) = std::env::var("LOCKTIGHT_PASSPHRASE") {
-        return Ok(p.into_bytes());
-    }
+    eprintln!("The passphrase needs {}.", locktight_core::passphrase::RULE);
     loop {
         let a = rpassword::prompt_password("New passphrase: ")?;
-        if a.chars().count() < 10 {
-            eprintln!("Use at least 10 characters.");
+        if let Some(m) = locktight_core::passphrase::problem(&a) {
+            eprintln!("{m}");
             continue;
         }
         let b = rpassword::prompt_password("Repeat passphrase: ")?;
@@ -271,6 +648,12 @@ fn new_passphrase(allow_unlock_env: bool) -> Result<Vec<u8>> {
         }
         return Ok(a.into_bytes());
     }
+}
+
+/// Whether a question can be asked: the keyboard is attached and the prompt (printed on
+/// stderr) is visible. A prompt written into a redirected stream would look like a hang.
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 fn confirm(question: &str) -> Result<bool> {
@@ -295,28 +678,39 @@ fn review(changes: &ChangeSet, c: &ConfirmArgs) -> Result<bool> {
     if c.yes {
         return Ok(true);
     }
-    if !std::io::stdin().is_terminal() {
+    if !interactive() {
         bail!("refusing to proceed without confirmation (pass --yes in scripts)");
     }
     confirm("Apply these changes?")
 }
 
+/// Google's own endpoints. Test builds (`--features test-tools`) may point them at a test
+/// server on this Mac; release builds ignore those variables, and the core refuses any
+/// credential destination but Google's HTTPS addresses either way.
 fn drive_endpoints() -> DriveEndpoints {
+    #[allow(unused_mut)]
     let mut e = DriveEndpoints::default();
-    if let Ok(v) = std::env::var("LOCKTIGHT_DRIVE_API_BASE") {
-        e.api_base = v;
-    }
-    if let Ok(v) = std::env::var("LOCKTIGHT_DRIVE_TOKEN_URL") {
-        e.token_url = v;
+    #[cfg(feature = "test-tools")]
+    {
+        if let Ok(v) = std::env::var("LOCKTIGHT_DRIVE_API_BASE") {
+            e.api_base = v;
+            e.allow_loopback = true;
+        }
+        if let Ok(v) = std::env::var("LOCKTIGHT_DRIVE_TOKEN_URL") {
+            e.token_url = v;
+            e.allow_loopback = true;
+        }
     }
     e
 }
 
+/// The refresh token lives in the login Keychain. Test builds may keep it in a file instead.
 fn token_store() -> TokenStore {
-    match std::env::var("LOCKTIGHT_TOKEN_FILE") {
-        Ok(p) => TokenStore::File(PathBuf::from(p)),
-        Err(_) => TokenStore::Keychain,
+    #[cfg(feature = "test-tools")]
+    if let Ok(p) = std::env::var("LOCKTIGHT_TOKEN_FILE") {
+        return TokenStore::File(PathBuf::from(p));
     }
+    TokenStore::Keychain
 }
 
 fn load_oauth_client(home: &Home) -> Result<OAuthClient> {
@@ -330,9 +724,14 @@ fn load_oauth_client(home: &Home) -> Result<OAuthClient> {
 fn serde_json_from(b: &[u8]) -> Result<OAuthClient> {
     // OAuthClient is serde-serializable; keep the CLI free of a direct serde_json dependency.
     let s = String::from_utf8_lossy(b);
-    let id = extract(&s, "client_id").ok_or_else(|| anyhow!("oauth_client.json is missing client_id"))?;
-    let secret = extract(&s, "client_secret").ok_or_else(|| anyhow!("oauth_client.json is missing client_secret"))?;
-    Ok(OAuthClient { client_id: id, client_secret: secret })
+    let id = extract(&s, "client_id")
+        .ok_or_else(|| anyhow!("oauth_client.json is missing client_id"))?;
+    let secret = extract(&s, "client_secret")
+        .ok_or_else(|| anyhow!("oauth_client.json is missing client_secret"))?;
+    Ok(OAuthClient {
+        client_id: id,
+        client_secret: secret,
+    })
 }
 
 fn extract(s: &str, key: &str) -> Option<String> {
@@ -344,29 +743,210 @@ fn extract(s: &str, key: &str) -> Option<String> {
     Some(rest[q1..q2].to_string())
 }
 
-fn make_backend(home: &Home, spec: &BackendSpec, vault_id: &[u8; 16], s: &Settings) -> Result<DynBackend> {
-    Ok(match spec {
-        BackendSpec::Local { path } => Arc::new(LocalBackend::new(path, vault_id)),
-        BackendSpec::Drive => {
-            let client = load_oauth_client(home)?;
-            let refresh = token_store()
-                .load(&client.client_id)?
-                .ok_or_else(|| anyhow!("no Google Drive sign-in found; run `locktight drive login`"))?;
-            let http = http_client()?;
-            let tokens = Arc::new(TokenProvider::new(http.clone(), drive_endpoints(), client, refresh));
-            let cache = home.vault_dir(vault_id).join("drive_layout.json");
-            Arc::new(DriveBackend::new(http, tokens, drive_endpoints(), vault_id, Some(cache), s.retry))
+/// Where the Drive backend caches the LockTight folder id (one folder per Google account).
+fn drive_layout_cache(home: &Home) -> std::path::PathBuf {
+    home.drive_dir().join("folder.json")
+}
+
+#[cfg(feature = "test-tools")]
+async fn test_damage(
+    b: DynBackend,
+    action: &str,
+    name: Option<&str>,
+    other: Option<&str>,
+    offset: u64,
+    allowed: Option<&std::collections::HashSet<String>>,
+) -> Result<()> {
+    use locktight_core::backend::ObjectKind;
+    // The listing is data from storage: it only picks objects by exact name, and every object
+    // touched must be one this test created.
+    let listing = b.list().await?;
+    if action == "list" {
+        for o in &listing {
+            println!("{} {} {}", o.name, o.size, o.id);
         }
+        return Ok(());
+    }
+    let find = |n: Option<&str>| -> Result<ObjectInfo> {
+        let n = n.ok_or_else(|| anyhow!("{action} needs an object name"))?;
+        let mut hits = listing.iter().filter(|o| o.name == n);
+        let o = hits
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("no object named {n}"))?;
+        anyhow::ensure!(
+            hits.next().is_none(),
+            "more than one object is named {n}; refusing"
+        );
+        if let Some(a) = allowed {
+            anyhow::ensure!(
+                a.contains(&o.id),
+                "{n} was not created by this test run; refusing to touch it"
+            );
+        }
+        Ok(o)
+    };
+    let a = find(name)?;
+    let read = |o: ObjectInfo| {
+        let b = b.clone();
+        async move { b.read_range(&o.id, 0, o.size).await.map(|d| d.to_vec()) }
+    };
+    let write = |n: String, d: Vec<u8>| {
+        let b = b.clone();
+        async move { b.put_named(ObjectKind::Blob, &n, d.into()).await }
+    };
+    match action {
+        "flip" => {
+            let mut d = read(a.clone()).await?;
+            let i = usize::try_from(offset)?;
+            anyhow::ensure!(
+                i < d.len(),
+                "offset {offset} is past the end ({} bytes)",
+                d.len()
+            );
+            d[i] ^= 1;
+            write(a.name, d).await?;
+        }
+        "randfill" => {
+            let mut d = Vec::with_capacity(a.size as usize);
+            while (d.len() as u64) < a.size {
+                d.extend_from_slice(&locktight_core::crypto::random_array::<4096>());
+            }
+            d.truncate(a.size as usize);
+            write(a.name, d).await?;
+        }
+        "truncate" => {
+            let mut d = read(a.clone()).await?;
+            d.truncate(d.len() / 2);
+            write(a.name, d).await?;
+        }
+        "remove" => b.trash(&a.id).await?,
+        "copy" => {
+            let d = read(find(other)?).await?;
+            write(a.name, d).await?;
+        }
+        "swap" => {
+            let o = find(other)?;
+            let (da, db) = (read(a.clone()).await?, read(o.clone()).await?);
+            write(a.name, db).await?;
+            write(o.name, da).await?;
+        }
+        _ => bail!("unknown action {action}"),
+    }
+    println!("done: {action} {}", name.unwrap_or_default());
+    Ok(())
+}
+
+fn make_backend(home: &Home, spec: &BackendSpec, s: &Settings) -> Result<DynBackend> {
+    Ok(match spec {
+        BackendSpec::Local { path } => Arc::new(LocalBackend::new(path)),
+        BackendSpec::Drive => Arc::new(drive_backend(home, s)?),
     })
+}
+
+fn drive_backend(home: &Home, s: &Settings) -> Result<DriveBackend> {
+    let client = load_oauth_client(home)?;
+    let refresh = token_store()
+        .load(&client.client_id)?
+        .ok_or_else(|| anyhow!("no Google Drive sign-in found; run `locktight drive login`"))?;
+    let http = http_client()?;
+    let tokens = Arc::new(TokenProvider::new(
+        http.clone(),
+        drive_endpoints(),
+        client,
+        refresh,
+    ));
+    Ok(DriveBackend::new(
+        http,
+        tokens,
+        drive_endpoints(),
+        Some(drive_layout_cache(home)),
+        s.retry,
+    ))
 }
 
 async fn open_vault(cli: &Cli, home: &Home) -> Result<Vault> {
     let (id, entry) = home.select_vault(cli.vault.as_deref())?;
     let s = settings(&cli.perf);
-    let backend = make_backend(home, &entry.backend, &id, &s)?;
+    let backend = make_backend(home, &entry.backend, &s)?;
+    if let Some(k) = secret("QUICK_KEY") {
+        let b: [u8; 32] = hex::decode(k.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| anyhow!("the quick-unlock key must be 64 hex digits"))?;
+        let key = locktight_core::crypto::SecretKey32::from_bytes(&b);
+        return Ok(Vault::unlock_quick(home, id, backend, &key, s).await?);
+    }
     let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
     let v = Vault::unlock(home, id, backend, &pw, s).await?;
     Ok(v)
+}
+
+/// The mount as run by the Mac app: JSON events on stdout, and lock (unmount and exit) when
+/// the app closes stdin, asks over the control socket, or the process gets Ctrl-C/SIGTERM.
+async fn run_for_app(m: Arc<locktight_mount::mount::Mount>) -> Result<()> {
+    let event = |v: serde_json::Value| {
+        println!("{v}");
+        let _ = std::io::stdout().flush();
+    };
+    event(serde_json::json!({
+        "event": "mounted",
+        "mountpoint": m.mountpoint,
+        "socket": m.socket,
+        "pid": std::process::id(),
+    }));
+    let closed = Arc::new(tokio::sync::Notify::new());
+    {
+        let closed = closed.clone();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+            closed.notify_one();
+        });
+    }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let why = tokio::select! {
+        _ = tokio::signal::ctrl_c() => "signal",
+        _ = term.recv() => "signal",
+        _ = closed.notified() => "app closed",
+        _ = m.shutdown.notified() => "requested",
+    };
+    // Unmount: politely first, then forced (the app is gone or asked to lock).
+    let mut forced = false;
+    loop {
+        match m.stop(forced).await {
+            Ok(()) => break,
+            Err(e) if !forced => {
+                event(serde_json::json!({ "event": "unmount_retry", "error": e.to_string() }));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                forced = true;
+            }
+            Err(e) => {
+                event(serde_json::json!({ "event": "error", "error": e.to_string() }));
+                return Err(e.into());
+            }
+        }
+    }
+    let s = m.status();
+    event(serde_json::json!({
+        "event": "unmounted",
+        "reason": why,
+        "staged_items": s.staged_items,
+    }));
+    Ok(())
+}
+
+/// Width of the terminal on stderr, in columns (80 if unknown).
+fn terminal_width() -> usize {
+    // SAFETY: TIOCGWINSZ only writes into the provided winsize struct.
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
+            ws.ws_col as usize
+        } else {
+            80
+        }
+    }
 }
 
 /// Prints transfer progress to stderr once per second while `f` runs.
@@ -390,16 +970,40 @@ async fn with_progress<T>(progress: Arc<Progress>, f: impl std::future::Future<O
                 let total = Progress::get(&p.total_bytes);
                 let files = Progress::get(&p.files_done);
                 let tf = Progress::get(&p.total_files);
-                let pct = if total > 0 { format!(" {:.0}%", read.max(down).min(total) as f64 * 100.0 / total as f64) } else { String::new() };
-                eprint!(
-                    "\r\x1b[2K{}:{pct} files {files}/{tf} | read {} | up {} ({}/s) | down {} ({}/s)",
-                    p.phase(),
-                    fmt_bytes(read),
-                    fmt_bytes(up),
-                    fmt_bytes((up as f64 / secs) as u64),
-                    fmt_bytes(down),
-                    fmt_bytes((down as f64 / secs) as u64)
-                );
+                let pct = if total > 0 {
+                    format!(
+                        " {:.0}%",
+                        read.max(down).min(total) as f64 * 100.0 / total as f64
+                    )
+                } else {
+                    String::new()
+                };
+                let mut line = format!("{}:{pct} files {files}/{tf}", p.phase());
+                if read > 0 {
+                    line += &format!(" | read {}", fmt_bytes(read));
+                }
+                // Show only the directions that are moving data, so the line fits.
+                if up > 0 || down == 0 {
+                    line += &format!(
+                        " | up {} ({}/s)",
+                        fmt_bytes(up),
+                        fmt_bytes((up as f64 / secs) as u64)
+                    );
+                }
+                if down > 0 {
+                    line += &format!(
+                        " | down {} ({}/s)",
+                        fmt_bytes(down),
+                        fmt_bytes((down as f64 / secs) as u64)
+                    );
+                }
+                // A line wider than the window wraps, and clearing the line then only clears
+                // its last row: keep it to one row.
+                let line: String = line
+                    .chars()
+                    .take(terminal_width().saturating_sub(1))
+                    .collect();
+                eprint!("\r\x1b[2K{line}");
                 let _ = std::io::stderr().flush();
             }
             if tty && start.elapsed() >= Duration::from_secs(1) {
@@ -453,78 +1057,341 @@ fn print_recovery_kit(words: &str, vault_id: &[u8; 16]) {
     println!();
 }
 
+fn print_storage(r: &serde_json::Value) {
+    let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+    let b = |v: &serde_json::Value| fmt_bytes(n(v));
+    let space = &r["space"];
+    if space.is_object() {
+        let service = space["service"].as_str().unwrap_or("Storage");
+        match (space["free"].as_u64(), space["total"].as_u64()) {
+            (Some(free), Some(total)) => println!(
+                "{:<15}{} free of {} ({} used by everything{})",
+                service,
+                fmt_bytes(free),
+                fmt_bytes(total),
+                b(&space["used"]),
+                match space["trash"].as_u64() {
+                    Some(t) if t > 0 => format!(", {} of it in the trash", fmt_bytes(t)),
+                    _ => String::new(),
+                }
+            ),
+            _ => println!(
+                "{:<15}no storage limit ({} used)",
+                service,
+                b(&space["used"])
+            ),
+        }
+    } else if let Some(e) = r["space_error"].as_str() {
+        println!("Room left      unknown: {e}");
+    }
+    println!(
+        "Vault size     {} on storage: {} in blobs, {} parity, {} catalog and settings",
+        b(&r["vault_bytes"]),
+        b(&r["blob_bytes"]),
+        b(&r["parity_bytes"]),
+        b(&r["other_bytes"])
+    );
+    println!(
+        "Files          {} ({})",
+        n(&r["files"]),
+        b(&r["file_bytes"])
+    );
+    println!(
+        "Wasted space   {} (`locktight gc` and `locktight defrag` free it)",
+        b(&r["wasted_bytes"])
+    );
+    if n(&r["deleted_files"]) > 0 {
+        println!(
+            "Deleted files  {} ({}), kept until `locktight gc`",
+            n(&r["deleted_files"]),
+            b(&r["deleted_bytes"])
+        );
+    }
+    if n(&r["pending_upload_bytes"]) > 0 {
+        println!("Not uploaded   {}", b(&r["pending_upload_bytes"]));
+    }
+    let lc = &r["last_check"];
+    if lc.is_object() {
+        let when = locktight_core::backup::key::local_date(lc["at"].as_i64().unwrap_or(0));
+        let what = match (lc["finished"].as_bool(), lc["clean"].as_bool()) {
+            (Some(false), _) => "paused part way",
+            (_, Some(true)) => "everything checked was intact",
+            _ => "problems found: `locktight repair` shows what it can rebuild",
+        };
+        let sample = if lc["sample"].is_number() {
+            " (quick check)"
+        } else {
+            ""
+        };
+        println!("Last check     {when}{sample}: {what}");
+    } else {
+        println!("Last check     never on this Mac: `locktight check`");
+    }
+    if let Some(w) = r["warning"]["message"].as_str() {
+        println!();
+        println!("⚠ {w}");
+    }
+}
+
+fn print_check_report(r: &CheckReport) {
+    println!("Objects checked:    {}", r.objects_checked);
+    println!("Downloaded:         {}", fmt_bytes(r.bytes_downloaded));
+    println!("Files verified:     {}", r.files_verified);
+    if r.files_unverified > 0 {
+        println!(
+            "Files not verified: {} (changed during the check, or outside the sample)",
+            r.files_unverified
+        );
+    }
+    println!("Parity groups OK:   {}", r.stripes_compared);
+    println!("Damaged blobs:      {}", r.damaged_blobs.len());
+    for d in r.damaged_blobs.iter().take(20) {
+        let what = if d.missing {
+            "missing".to_string()
+        } else if d.bad_header {
+            "damaged header".to_string()
+        } else {
+            format!("{} damaged 64 KiB frame(s)", d.bad_frames.len())
+        };
+        println!("  {}: {what}", d.name());
+    }
+    for p in &r.control_problems {
+        println!("Problem:            {p}");
+    }
+    println!("Damaged parity:     {}", r.damaged_parity.len());
+    for d in r.damaged_parity.iter().take(20) {
+        let what = if d.missing {
+            "missing"
+        } else if d.bad_hash {
+            "changed since upload"
+        } else {
+            "does not match its group"
+        };
+        println!(
+            "  parity {} of group {}: {what}",
+            if d.idx == 0 { "P" } else { "Q" },
+            d.stripe_id
+        );
+    }
+    if !r.files_affected.is_empty() {
+        println!("Files with damaged bytes: {}", r.files_affected.len());
+        for f in r.files_affected.iter().take(50) {
+            println!("  {f}");
+        }
+    }
+    if !r.files_bad.is_empty() {
+        println!("Files failing SHA-512: {}", r.files_bad.len());
+        for f in r.files_bad.iter().take(50) {
+            println!("  {f}");
+        }
+    }
+    for n in &r.notes {
+        println!("Note: {n}");
+    }
+}
+
 fn locktight_core_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The running mount of the selected vault, if any.
+fn mounted(cli: &Cli, home: &Home) -> Option<locktight_mount::control::MountInfo> {
+    let (id, _) = home.select_vault(cli.vault.as_deref()).ok()?;
+    locktight_mount::control::running(&home.vault_dir(&id))
+}
+
+/// Send a request to the running mount (error if it is not running).
+async fn mount_request(
+    cli: &Cli,
+    home: &Home,
+    req: locktight_mount::control::Request,
+) -> Result<serde_json::Value> {
+    let info = mounted(cli, home)
+        .ok_or_else(|| anyhow!("the vault is not mounted (run `locktight mount` first)"))?;
+    Ok(locktight_mount::control::request(&info.socket, &req).await?)
+}
+
+fn default_mountpoint() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_NAME)
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let home = Home::new(cli.home.clone().unwrap_or_else(Home::default_location))?;
+    // Temp files of exports and restores are listed here while they exist; ones a crash left
+    // behind (plaintext) are removed now.
+    let journal = home.root.join("restore-temps");
+    locktight_core::safe_write::set_journal_dir(journal.clone());
+    let removed = locktight_core::safe_write::clean_abandoned(&journal);
+    if removed > 0 {
+        eprintln!("note: removed {removed} temp file(s) an interrupted restore left behind");
+    }
+    let mutating = matches!(
+        &cli.cmd,
+        Cmd::Put { .. }
+            | Cmd::Rm { .. }
+            | Cmd::Undelete { .. }
+            | Cmd::Mkdir { .. }
+            | Cmd::Mv { .. }
+            | Cmd::Gc { .. }
+            | Cmd::Defrag { .. }
+            | Cmd::Repair { .. }
+            | Cmd::Resume { .. }
+            | Cmd::Writer {
+                cmd: WriterCmd::TakeOver { .. }
+            }
+            | Cmd::Destroy { .. }
+            | Cmd::Parity { set: Some(_) }
+    );
+    if mutating && let Some(info) = mounted(&cli, &home) {
+        bail!(
+            "the vault is mounted at {}. Make changes there and run `locktight commit`, or run \
+             `locktight unmount` first",
+            info.mountpoint.display()
+        );
+    }
     match &cli.cmd {
-        Cmd::Init { backend, blob_size, kdf_memory_mib } => {
+        Cmd::Init {
+            backend,
+            blob_size,
+            kdf_memory_mib,
+            parity,
+            save_kit,
+            allow_synced,
+        } => {
+            let (pk, pm) = parse_parity(parity)?;
+            // Check where the kit file goes before creating anything.
+            if let Some(p) = save_kit {
+                if p.exists() {
+                    bail!("{} already exists; choose another name", p.display());
+                }
+                let dir = match p.parent() {
+                    Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                if !dir.is_dir() {
+                    bail!("the folder {} does not exist", dir.display());
+                }
+                if !allow_synced
+                    && let Some(service) = locktight_core::backup::key::synced_location(&dir)
+                {
+                    bail!(
+                        "{} syncs to {service}: the recovery kit would go online. Choose another folder, or pass --allow-synced.",
+                        dir.display()
+                    );
+                }
+            }
             let spec = BackendSpec::parse(backend)?;
             let size = parse_size(blob_size)?;
             if size != PRODUCTION_BLOB_SIZE {
-                eprintln!("warning: non-production blob size {}; use only for testing", fmt_bytes(size));
+                eprintln!(
+                    "warning: non-production blob size {}; use only for testing",
+                    fmt_bytes(size)
+                );
             }
             let geometry = Geometry::new(size)?;
             let id = new_vault_id();
             let s = settings(&cli.perf);
-            let b = make_backend(&home, &spec, &id, &s)?;
-            println!("Creating a new {APP_NAME} vault on {}", b.describe());
+            let b = make_backend(&home, &spec, &s)?;
+            if cli.json {
+                eprintln!("Creating a new {APP_NAME} vault in {}", b.describe());
+            } else {
+                println!("Creating a new {APP_NAME} vault in {}", b.describe());
+            }
             let pw = new_passphrase(true)?;
             eprintln!("Deriving key (Argon2id, {} MiB)…", kdf_memory_mib);
-            let (v, seed) = Vault::create(&home, spec, b, id, &pw, geometry, kdf(*kdf_memory_mib), s).await?;
+            let (mut v, seed) =
+                Vault::create(&home, spec, b, id, &pw, geometry, kdf(*kdf_memory_mib), s).await?;
+            if (pk, pm) != (40, 2) {
+                v.set_parity(pk, pm).await?;
+            }
+            let words = seed.to_words();
+            let kit = locktight_core::kit::kit_text(
+                &words,
+                &locktight_core_hex(&v.vault_id()),
+                locktight_core::catalog::now_unix(),
+            );
+            if let Some(p) = save_kit {
+                locktight_core::kit::write_private_file(p, &kit)?;
+                eprintln!(
+                    "Recovery kit saved to {}. Move it to a USB drive, or print it and delete it.",
+                    p.display()
+                );
+            }
+            if cli.json {
+                // For the Mac app, which shows, prints and saves the kit; the words are written
+                // only to this pipe, never to a file unless --save-kit asked for one.
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "vault_id": locktight_core_hex(&v.vault_id()),
+                        "words": words.to_string(),
+                        "kit_text": kit.to_string(),
+                        "version": v.version(),
+                    })
+                );
+                return Ok(());
+            }
             print_recovery_kit(&seed.to_words(), &v.vault_id());
-            if std::io::stdin().is_terminal() {
+            if interactive() {
                 eprint!("Press Enter once the recovery kit is written down… ");
                 let mut s = String::new();
                 std::io::stdin().read_line(&mut s)?;
             }
-            println!("Vault {} created (catalog v{}).", locktight_core_hex(&v.vault_id()), v.version());
+            println!(
+                "Vault {} created (catalog v{}).",
+                locktight_core_hex(&v.vault_id()),
+                v.version()
+            );
         }
-        Cmd::Recover { backend, vault_id, kdf_memory_mib } => {
+        Cmd::Recover {
+            backend,
+            kdf_memory_mib,
+            kit_file,
+        } => {
             let spec = BackendSpec::parse(backend)?;
             let s = settings(&cli.perf);
-            let id: [u8; 16] = match vault_id {
-                Some(h) => decode_id(h)?,
-                None => {
-                    let ids = match &spec {
-                        BackendSpec::Local { path } => LocalBackend::list_vaults(path)?,
-                        BackendSpec::Drive => {
-                            let client = load_oauth_client(&home)?;
-                            let refresh = token_store().load(&client.client_id)?.ok_or_else(|| anyhow!("run `locktight drive login` first"))?;
-                            let http = http_client()?;
-                            let tokens = Arc::new(TokenProvider::new(http.clone(), drive_endpoints(), client, refresh));
-                            DriveBackend::new(http, tokens, drive_endpoints(), &[0; 16], None, s.retry).list_vaults().await?
-                        }
-                    };
-                    match ids.len() {
-                        0 => bail!("no {APP_NAME} vaults found on {}", spec.display()),
-                        1 => ids[0],
-                        _ => {
-                            for i in &ids {
-                                eprintln!("  {}", locktight_core_hex(i));
-                            }
-                            bail!("several vaults found; pass --vault-id");
-                        }
-                    }
-                }
-            };
-            let b = make_backend(&home, &spec, &id, &s)?;
-            let words = if let Ok(w) = std::env::var("LOCKTIGHT_RECOVERY_WORDS") {
+            // The recovery words identify the vault; no vault id is needed.
+            let b = make_backend(&home, &spec, &s)?;
+            let words = if let Some(p) = kit_file {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading {}", p.display()))?;
+                locktight_core::kit::words_from_text(&text)?.to_string()
+            } else if let Some(w) = secret("RECOVERY_WORDS") {
                 w
             } else {
                 rpassword::prompt_password("Enter the 24 recovery words (separated by spaces): ")?
             };
             let pw = new_passphrase(true)?;
-            let v = Vault::recover(&home, spec, b, id, &words, &pw, kdf(*kdf_memory_mib), s).await?;
-            println!("Recovered vault {} at catalog v{}.", locktight_core_hex(&v.vault_id()), v.version());
+            let v = Vault::recover(&home, spec, b, &words, &pw, kdf(*kdf_memory_mib), s).await?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "vault_id": locktight_core_hex(&v.vault_id()),
+                        "version": v.version(),
+                    })
+                );
+                return Ok(());
+            }
+            println!(
+                "Recovered vault {} at catalog v{}.",
+                locktight_core_hex(&v.vault_id()),
+                v.version()
+            );
         }
+        Cmd::Backup(args) => backup_cmd::run(&cli, &home, args).await?,
         Cmd::Drive { cmd } => match cmd {
-            DriveCmd::Login { client_secret, no_browser } => {
+            DriveCmd::Login {
+                client_secret,
+                no_browser,
+            } => {
                 let client = match client_secret {
                     Some(p) => {
-                        let b = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+                        let b =
+                            std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
                         let c = OAuthClient::from_google_json(&b)?;
                         let json = format!(
                             "{{\n  \"client_id\": \"{}\",\n  \"client_secret\": \"{}\"\n}}\n",
@@ -546,48 +1413,402 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
                 token_store().save(&client.client_id, &refresh)?;
-                println!("Google Drive connected. The refresh token is stored in the macOS Keychain.");
+                // The account may have changed; look the LockTight folder up again next time.
+                let _ = std::fs::remove_file(drive_layout_cache(&home));
+                println!(
+                    "Google Drive connected. The refresh token is stored in the macOS Keychain."
+                );
+            }
+            DriveCmd::Status if cli.json => {
+                let (configured, signed_in) = match load_oauth_client(&home) {
+                    Ok(c) => (true, token_store().load(&c.client_id)?.is_some()),
+                    Err(_) => (false, false),
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({ "configured": configured, "signed_in": signed_in })
+                );
             }
             DriveCmd::Status => match load_oauth_client(&home) {
                 Ok(c) => {
                     let signed_in = token_store().load(&c.client_id)?.is_some();
                     println!("OAuth client: {}", c.client_id);
-                    println!("Signed in:    {}", if signed_in { "yes" } else { "no (run `locktight drive login`)" });
+                    println!(
+                        "Signed in:    {}",
+                        if signed_in {
+                            "yes"
+                        } else {
+                            "no (run `locktight drive login`)"
+                        }
+                    );
                 }
                 Err(e) => println!("{e:#}"),
             },
+            DriveCmd::Space => {
+                let d = drive_backend(&home, &settings(&cli.perf))?;
+                let s = d
+                    .space()
+                    .await?
+                    .context("Google Drive did not report a storage quota")?;
+                if cli.json {
+                    println!("{}", serde_json::to_value(&s)?);
+                } else {
+                    match (s.free, s.total) {
+                        (Some(free), Some(total)) => println!(
+                            "{} free of {} ({} used by Drive, Gmail and Photos{})",
+                            fmt_bytes(free),
+                            fmt_bytes(total),
+                            fmt_bytes(s.used),
+                            match s.trash {
+                                Some(t) if t > 0 =>
+                                    format!("; {} of it in the Drive trash", fmt_bytes(t)),
+                                _ => String::new(),
+                            }
+                        ),
+                        _ => println!("No storage limit ({} used)", fmt_bytes(s.used)),
+                    }
+                }
+            }
+            DriveCmd::OldFolders { trash } => {
+                let d = drive_backend(&home, &settings(&cli.perf))?;
+                let found = d.leftover_folders().await?;
+                if found.is_empty() {
+                    println!("No folders from an earlier version in My Drive/{APP_NAME}.");
+                }
+                for f in &found {
+                    let what = format!("{} ({} files, {})", f.name, f.files, fmt_bytes(f.bytes));
+                    if *trash {
+                        d.trash(&f.id).await?;
+                        println!("Moved to the Drive trash: {what}");
+                    } else {
+                        println!("{what}");
+                    }
+                }
+                if !found.is_empty() {
+                    if *trash {
+                        println!(
+                            "You can restore them from the trash at drive.google.com for 30 days."
+                        );
+                    } else {
+                        println!(
+                            "Run `locktight drive old-folders --trash` to move them to the Drive trash."
+                        );
+                    }
+                }
+            }
         },
+        Cmd::QuickUnlock { cmd } => {
+            let (id, _) = home.select_vault(cli.vault.as_deref())?;
+            match cmd {
+                QuickCmd::Enable => {
+                    let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
+                    let k = Vault::enable_quick_unlock(&home, id, &pw)?;
+                    let hexkey = hex::encode(k.expose());
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "quick_key": hexkey }));
+                    } else {
+                        println!("{hexkey}");
+                    }
+                }
+                QuickCmd::Disable => {
+                    let had = Vault::disable_quick_unlock(&home, id)?;
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "removed": had }));
+                    } else if had {
+                        println!("Quick unlock removed; the passphrase is needed to unlock.");
+                    } else {
+                        println!("Quick unlock was not set up.");
+                    }
+                }
+                QuickCmd::Status => {
+                    let on = Vault::quick_unlock_enabled(&home, id)?;
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "enabled": on }));
+                    } else {
+                        println!("Quick unlock: {}", if on { "on" } else { "off" });
+                    }
+                }
+            }
+        }
         Cmd::Vaults => {
             let c = home.load_config()?;
+            if cli.json {
+                let list: Vec<serde_json::Value> = c
+                    .vaults
+                    .iter()
+                    .map(|(id, e)| {
+                        let vid: Option<[u8; 16]> =
+                            hex::decode(id).ok().and_then(|b| b.try_into().ok());
+                        let dir = vid.map(|v| home.vault_dir(&v));
+                        serde_json::json!({
+                            "id": id,
+                            "backend": e.backend.display().to_string(),
+                            "created_at": e.created_at,
+                            "default": c.default_vault.as_deref() == Some(id.as_str()),
+                            "dir": dir,
+                            "quick_unlock": vid
+                                .map(|v| Vault::quick_unlock_enabled(&home, v).unwrap_or(false))
+                                .unwrap_or(false),
+                            "mounted": dir.as_deref().and_then(locktight_mount::control::running),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::json!({ "vaults": list }));
+                return Ok(());
+            }
             if c.vaults.is_empty() {
                 println!("No vaults on this Mac. Run `locktight init` or `locktight recover`.");
             }
             for (id, e) in &c.vaults {
-                let d = if c.default_vault.as_deref() == Some(id) { "*" } else { " " };
-                println!("{d} {id}  {}  created {}", e.backend.display(), fmt_time(e.created_at));
+                let d = if c.default_vault.as_deref() == Some(id) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    "{d} {id}  {}  created {}",
+                    e.backend.display(),
+                    fmt_time(e.created_at)
+                );
+            }
+        }
+        #[cfg(feature = "test-tools")]
+        Cmd::TestDamage {
+            backend,
+            action,
+            name,
+            other,
+            offset,
+            only_ids,
+        } => {
+            let spec = BackendSpec::parse(backend)?;
+            if action == "account" {
+                let d = drive_backend(&home, &settings(&cli.perf))?;
+                println!("{}", d.account_id().await?.unwrap_or_default());
+                return Ok(());
+            }
+            let allowed = match only_ids {
+                Some(p) => Some(
+                    std::fs::read_to_string(p)?
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect::<std::collections::HashSet<_>>(),
+                ),
+                None if matches!(spec, BackendSpec::Drive) && action != "list" => {
+                    bail!(
+                        "on Google Drive, pass --only-ids with the ids of objects this test created"
+                    )
+                }
+                None => None,
+            };
+            let b = make_backend(&home, &spec, &settings(&cli.perf))?;
+            test_damage(
+                b,
+                action,
+                name.as_deref(),
+                other.as_deref(),
+                *offset,
+                allowed.as_ref(),
+            )
+            .await?;
+        }
+        #[cfg(feature = "test-tools")]
+        Cmd::TestStage { name, size } => {
+            let mut v = open_vault(&cli, &home).await?;
+            let mut data = vec![0u8; parse_size(size)? as usize];
+            locktight_core::crypto::fill_random(&mut data);
+            let opts = locktight_mount::mount::MountOptions {
+                mountpoint: default_mountpoint(),
+                ssd_cap: 64 << 20,
+                ram_cap: 16 << 20,
+                speed: locktight_mount::speed::Speed::Normal,
+                zip_folders: false,
+                nobrowse: true,
+            };
+            locktight_mount::mount::stage_file_for_test(&mut v, &opts, name, &data).await?;
+            println!("staged /{name} ({} bytes)", data.len());
+        }
+        Cmd::Destroy { yes } => {
+            let (_, entry) = home.select_vault(cli.vault.as_deref())?;
+            let v = open_vault(&cli, &home).await?;
+            let ours: Vec<ObjectInfo> = v
+                .inspect_remote()
+                .await?
+                .into_iter()
+                .filter(|(_, what)| what.is_some())
+                .map(|(o, _)| o)
+                .collect();
+            let bytes: u64 = ours.iter().map(|o| o.size).sum();
+            let drive = matches!(entry.backend, BackendSpec::Drive);
+            println!(
+                "Vault {} has {} files ({}) in {}.",
+                locktight_core_hex(&v.vault_id()),
+                ours.len(),
+                fmt_bytes(bytes),
+                v.backend().describe()
+            );
+            println!("They will be moved to the trash and the vault removed from this Mac.");
+            println!("Files of other vaults and your own files are not touched.");
+            if drive {
+                println!(
+                    "Google Drive deletes trashed files for good after 30 days. Until then you can restore them \
+                     and run `locktight recover` with the recovery kit."
+                );
+            }
+            if *yes || confirm("Move this vault to the trash?")? {
+                let r = v.destroy(&home).await?;
+                println!(
+                    "Moved {} files ({}) to the trash. The vault is no longer on this Mac.",
+                    r.files,
+                    fmt_bytes(r.bytes)
+                );
+            } else {
+                println!("Nothing changed.");
+            }
+        }
+        Cmd::Storage => {
+            // A mounted vault answers over its control socket (counting the changes waiting to
+            // upload); otherwise the vault is opened here.
+            let r: serde_json::Value = if mounted(&cli, &home).is_some() {
+                mount_request(&cli, &home, locktight_mount::control::Request::Storage).await?
+            } else {
+                let v = open_vault(&cli, &home).await?;
+                serde_json::to_value(v.storage(0).await?)?
+            };
+            if cli.json {
+                println!("{r}");
+                return Ok(());
+            }
+            print_storage(&r);
+        }
+        Cmd::Inspect => {
+            let v = open_vault(&cli, &home).await?;
+            let items = v.inspect_remote().await?;
+            println!(
+                "{} ({} files). Google sees only the first two columns.",
+                v.backend().describe(),
+                items.len()
+            );
+            println!(
+                "{:<36}  {:>12}  WHAT IT IS (decoded locally)",
+                "NAME ON DRIVE", "SIZE"
+            );
+            for (o, what) in &items {
+                println!(
+                    "{:<36}  {:>12}  {}",
+                    o.name,
+                    fmt_bytes(o.size),
+                    what.as_deref().unwrap_or("not this vault's")
+                );
             }
         }
         Cmd::Status => {
+            // A mounted vault answers over its control socket: no passphrase needed.
+            if mounted(&cli, &home).is_some() {
+                let r =
+                    mount_request(&cli, &home, locktight_mount::control::Request::Status).await?;
+                let b = |v: &serde_json::Value| fmt_bytes(v.as_u64().unwrap_or(0));
+                println!("Mounted at     {}", r["mountpoint"].as_str().unwrap_or("?"));
+                println!(
+                    "Mode           {} ({} downloads, {} uploads at a time)",
+                    r["mode"].as_str().unwrap_or("?"),
+                    r["downloads_at_once"].as_u64().unwrap_or(0),
+                    r["uploads_at_once"].as_u64().unwrap_or(0)
+                );
+                println!("Catalog        v{}", r["vault_version"]);
+                println!(
+                    "Not uploaded   {} item(s), {}{}",
+                    r["staged_items"],
+                    b(&r["staged_bytes"]),
+                    if r["committing"].as_bool() == Some(true) {
+                        " (commit in progress)"
+                    } else {
+                        " — review with `locktight changes`, upload with `locktight commit`"
+                    }
+                );
+                println!(
+                    "SSD cache      {} of {} ({} pinned)",
+                    b(&r["ssd"]["bytes"]),
+                    b(&r["ssd"]["cap"]),
+                    b(&r["ssd"]["pinned_bytes"])
+                );
+                println!(
+                    "RAM cache      {} of {}",
+                    b(&r["ram"]["bytes"]),
+                    b(&r["ram"]["cap"])
+                );
+                println!(
+                    "Downloaded     {} this session",
+                    b(&r["transfer"]["bytes_downloaded"])
+                );
+                return Ok(());
+            }
             let v = open_vault(&cli, &home).await?;
             let s = v.status()?;
-            let pct = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
+            let pct = |a: u64, b: u64| {
+                if b == 0 {
+                    0.0
+                } else {
+                    a as f64 * 100.0 / b as f64
+                }
+            };
             let blobs = s.blobs_sealed + s.tail_used.map(|_| 1).unwrap_or(0);
             println!("Vault          {}", s.vault_id);
             println!("Backend        {}", s.backend);
-            println!("Catalog        v{} (uploaded v{})", s.version, s.uploaded_version);
+            println!(
+                "Catalog        v{} (uploaded v{})",
+                s.version, s.uploaded_version
+            );
             println!("Files          {} ({})", s.files, fmt_bytes(s.file_bytes));
-            println!("Soft-deleted   {} ({}) — reclaim with `gc`", s.deleted_files, fmt_bytes(s.deleted_bytes));
-            println!("Blobs          {} × {} = {} on Drive", blobs, fmt_bytes(s.blob_size), fmt_bytes(s.drive_bytes));
+            println!(
+                "Soft-deleted   {} ({}) — reclaim with `gc`",
+                s.deleted_files,
+                fmt_bytes(s.deleted_bytes)
+            );
+            println!(
+                "Blobs          {} × {} = {} on Drive",
+                blobs,
+                fmt_bytes(s.blob_size),
+                fmt_bytes(s.drive_bytes)
+            );
             if let Some(t) = s.tail_used {
-                println!("Active tail    {} used ({:.1}%)", fmt_bytes(t), pct(t, s.capacity));
+                println!(
+                    "Active tail    {} used ({:.1}%)",
+                    fmt_bytes(t),
+                    pct(t, s.capacity)
+                );
             }
-            println!("Stored live    {} ({:.1}% of blob capacity)", fmt_bytes(s.live_bytes), pct(s.live_bytes, blobs * s.capacity));
+            println!(
+                "Stored live    {} ({:.1}% of blob capacity)",
+                fmt_bytes(s.live_bytes),
+                pct(s.live_bytes, blobs * s.capacity)
+            );
             println!("Reclaimable    {} (defrag/gc)", fmt_bytes(s.garbage_bytes));
+            let ps = v.parity_status()?;
+            println!("Parity         {}", describe_parity(ps.k, ps.m));
+            if ps.stripes > 0 || ps.unprotected_sealed > 0 {
+                println!(
+                    "               {} group(s), {} blob(s) protected, {} parity blob(s){}",
+                    ps.stripes,
+                    ps.protected_blobs,
+                    ps.parity_objects,
+                    if ps.unprotected_sealed > 0 {
+                        format!(", {} not yet protected", ps.unprotected_sealed)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
             if s.blobs_pending_gc > 0 {
                 println!("Pending delete {} blob(s)", s.blobs_pending_gc);
             }
         }
-        Cmd::Ls { path, long, deleted } => {
+        Cmd::Ls {
+            path,
+            long,
+            deleted,
+        } => {
             let v = open_vault(&cli, &home).await?;
             for n in v.list(path, *deleted)? {
                 let kind = match n.node_type {
@@ -602,15 +1823,26 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(t) = &n.symlink_target {
                     name.push_str(&format!(" -> {t}"));
                 }
-                let del = n.deleted_at.map(|t| format!("  (deleted {})", fmt_time(t))).unwrap_or_default();
+                let del = n
+                    .deleted_at
+                    .map(|t| format!("  (deleted {})", fmt_time(t)))
+                    .unwrap_or_default();
                 if *long {
-                    println!("{kind} {:>12}  {}  {name}{del}", fmt_bytes(n.size_bytes), fmt_time(n.mtime));
+                    println!(
+                        "{kind} {:>12}  {}  {name}{del}",
+                        fmt_bytes(n.size_bytes),
+                        fmt_time(n.mtime)
+                    );
                 } else {
                     println!("{name}{del}");
                 }
             }
         }
-        Cmd::Put { sources, to, confirm: c } => {
+        Cmd::Put {
+            sources,
+            to,
+            confirm: c,
+        } => {
             let mut v = open_vault(&cli, &home).await?;
             let plan = v.plan_put(sources, to)?;
             if review(&plan.changes, c)? {
@@ -628,6 +1860,12 @@ async fn run(cli: Cli) -> Result<()> {
                     fmt_bytes((r.bytes_in as f64 / secs.max(0.001)) as u64),
                     r.version
                 );
+                if !r.left_out.is_empty() {
+                    println!("Left out {} item(s):", r.left_out.len());
+                    for l in &r.left_out {
+                        println!("  {}: {}", l.path, l.reason);
+                    }
+                }
             }
         }
         Cmd::Get { path, dest, force } => {
@@ -643,8 +1881,13 @@ async fn run(cli: Cli) -> Result<()> {
                 secs,
                 fmt_bytes((r.bytes as f64 / secs.max(0.001)) as u64)
             );
+            print_renamed(&r.renamed);
         }
-        Cmd::Rm { paths, recursive, confirm: c } => {
+        Cmd::Rm {
+            paths,
+            recursive,
+            confirm: c,
+        } => {
             let mut v = open_vault(&cli, &home).await?;
             let plan = v.plan_rm(paths, *recursive)?;
             if review(&plan.changes, c)? {
@@ -667,19 +1910,27 @@ async fn run(cli: Cli) -> Result<()> {
             let p = v.mv(src, dst).await?;
             println!("Moved {src} -> {p}");
         }
-        Cmd::Gc { older_than, confirm: c } => {
+        Cmd::Gc {
+            older_than,
+            keep_dead_blobs,
+            confirm: c,
+        } => {
             let mut v = open_vault(&cli, &home).await?;
             let secs = older_than.as_deref().map(parse_duration).transpose()?;
-            let plan = v.plan_gc(secs).await?;
+            let plan = v.plan_gc_with(secs, *keep_dead_blobs).await?;
             if review(&plan.changes, c)? {
                 let r = v.execute_gc(plan).await?;
                 println!(
-                    "GC done: {} entries purged, {} blob(s) and {} orphan(s) deleted from Drive. Catalog v{}.",
-                    r.purged_nodes, r.blobs_deleted, r.orphans_deleted, r.version
+                    "GC done: {} entries purged, {} blob(s) and {} orphan(s) deleted from Drive, {} stray file(s) moved to its trash. Catalog v{}.",
+                    r.purged_nodes, r.blobs_deleted, r.orphans_deleted, r.strays_trashed, r.version
                 );
             }
         }
-        Cmd::Defrag { threshold, path, confirm: c } => {
+        Cmd::Defrag {
+            threshold,
+            path,
+            confirm: c,
+        } => {
             let mut v = open_vault(&cli, &home).await?;
             let plan = v.plan_defrag(*threshold, path.as_deref())?;
             if review(&plan.changes, c)? {
@@ -702,10 +1953,33 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Blobs checked:      {}", r.blobs_checked);
             println!("Missing blobs:      {}", r.missing_blobs.len());
             println!("Wrong-size blobs:   {}", r.wrong_size_blobs.len());
-            println!("Orphan blobs:       {} (removable with `gc`)", r.orphan_blobs.len());
+            println!(
+                "Orphan blobs:       {} (removable with `gc`)",
+                r.orphan_blobs.len()
+            );
             println!("Catalog errors:     {}", r.catalog_errors.len());
             for e in r.catalog_errors.iter().take(20) {
                 println!("  {e}");
+            }
+            println!(
+                "Missing parity:     {} (rebuild with `repair`)",
+                r.missing_parity.len()
+            );
+            for e in r.missing_parity.iter().take(20) {
+                println!("  {e}");
+            }
+            println!("Parity errors:      {}", r.parity_errors.len());
+            for e in r.parity_errors.iter().take(20) {
+                println!("  {e}");
+            }
+            if r.unprotected_sealed > 0 {
+                println!(
+                    "Not yet protected:  {} blob(s) (covered after the next write or `defrag`)",
+                    r.unprotected_sealed
+                );
+            }
+            for p in &r.control_problems {
+                println!("Problem:            {p}");
             }
             if *full {
                 println!("Files verified:     {}", r.files_verified);
@@ -715,9 +1989,336 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             if !r.is_clean() {
+                if !r.files_corrupt.is_empty() {
+                    println!(
+                        "Run `locktight check` to find exactly which blobs are damaged, then \
+                         `locktight repair` to rebuild them from parity."
+                    );
+                } else if !r.missing_blobs.is_empty()
+                    || !r.missing_parity.is_empty()
+                    || !r.control_problems.is_empty()
+                {
+                    println!("Run `locktight repair` to rebuild what parity covers.");
+                }
                 bail!("verification found problems");
             }
             println!("OK");
+        }
+        Cmd::Check {
+            sample,
+            max_rate,
+            restart,
+            pause,
+            yes,
+        } => {
+            let mut v = open_vault(&cli, &home).await?;
+            if *pause {
+                v.request_check_pause()?;
+                println!(
+                    "Asked the running check to pause. Run `locktight check` to continue later."
+                );
+                return Ok(());
+            }
+            let opts = CheckOptions {
+                sample: sample.as_deref().map(parse_fraction).transpose()?,
+                max_rate: max_rate.as_deref().map(parse_size).transpose()?,
+                restart: *restart,
+            };
+            let plan = v.plan_check(&opts)?;
+            if plan.objects_remaining == 0 && !plan.resuming {
+                println!("The vault is empty: nothing to check.");
+                return Ok(());
+            }
+            if plan.resuming {
+                println!(
+                    "Continuing a paused check: {} of {} objects left.",
+                    plan.objects_remaining, plan.objects_total
+                );
+            }
+            println!("{}", plan.notice());
+            if let Some(r) = opts.max_rate {
+                println!("Download speed limited to {}/s.", fmt_bytes(r));
+            }
+            if !yes {
+                if !interactive() {
+                    bail!("refusing to start a check without confirmation (pass --yes in scripts)");
+                }
+                if !confirm("Start the check?")? {
+                    return Ok(());
+                }
+            }
+            println!("Press Ctrl-C to pause; run `locktight check` again to continue.");
+            let cancel = Arc::new(AtomicBool::new(false));
+            {
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        eprintln!("\nPausing after the current slice…");
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            let p = v.progress.clone();
+            let out = with_progress(p, v.check(&opts, cancel)).await?;
+            let (report, finished) = match out {
+                CheckOutcome::Finished(r) => (r, true),
+                CheckOutcome::Paused(r) => (r, false),
+            };
+            print_check_report(&report);
+            if !finished {
+                println!(
+                    "Paused. Run `locktight check` to continue; nothing already checked is downloaded again."
+                );
+                return Ok(());
+            }
+            if !report.is_clean() {
+                println!("Run `locktight repair` to see what parity can rebuild.");
+                bail!("the check found problems");
+            }
+            println!("OK");
+        }
+        Cmd::Repair {
+            confirm: c,
+            catalog_from_mac: true,
+        } => {
+            let mut v = open_vault(&cli, &home).await?;
+            let plan = v.plan_catalog_recovery().await?;
+            println!(
+                "This Mac's copy   v{}{}",
+                plan.local_version,
+                match plan.local_created {
+                    Some(t) => format!(", made {}", fmt_time(t)),
+                    None => String::new(),
+                }
+            );
+            println!(
+                "On storage       {}{}",
+                if plan.remote_versions.is_empty() {
+                    "no catalog copies".to_string()
+                } else {
+                    plan.remote_versions
+                        .iter()
+                        .map(|v| format!("v{v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                if plan.remote_copy_damaged {
+                    " (the copy for this version is damaged)"
+                } else {
+                    ""
+                }
+            );
+            println!("Missing blobs    {}", plan.missing_blobs);
+            if !plan.allowed {
+                bail!("{}", plan.reason);
+            }
+            println!("{}", plan.reason);
+            if c.dry_run {
+                println!("(dry run: nothing changed)");
+                return Ok(());
+            }
+            if !c.yes {
+                if !interactive() {
+                    bail!("refusing to proceed without confirmation (pass --yes in scripts)");
+                }
+                if !confirm(&format!(
+                    "Publish this Mac's catalog v{}?",
+                    plan.local_version
+                ))? {
+                    return Ok(());
+                }
+            }
+            let v2 = v.recover_catalog_from_local(plan.token).await?;
+            println!("Published catalog v{v2} from this Mac.");
+        }
+        Cmd::Resume { confirm: c } => {
+            let mut v = open_vault(&cli, &home).await?;
+            let plan = v.plan_resume().await?;
+            if plan.is_empty() {
+                println!("Nothing to resume: every upload and clean-up has finished.");
+                return Ok(());
+            }
+            match plan.publish_version {
+                Some(p) => println!(
+                    "Publish catalog v{p} (storage has v{}). It makes these changes:",
+                    plan.remote_version
+                ),
+                None => println!("No catalog to publish."),
+            }
+            if plan.removals > 0 {
+                println!(
+                    "Move {} object(s) no longer used ({}) to the trash.",
+                    plan.removals,
+                    fmt_bytes(plan.removal_bytes)
+                );
+            }
+            println!("{}", plan.changes.render(c.diff_lines));
+            if c.dry_run {
+                println!("(dry run: nothing changed)");
+                return Ok(());
+            }
+            if !c.yes {
+                if !interactive() {
+                    bail!("refusing to proceed without confirmation (pass --yes in scripts)");
+                }
+                if !confirm("Resume?")? {
+                    return Ok(());
+                }
+            }
+            let rep = v.execute_resume(plan.token).await?;
+            match rep.published {
+                Some(p) => println!("Published catalog v{p}; removed {} object(s).", rep.removed),
+                None => println!("Removed {} object(s).", rep.removed),
+            }
+        }
+        Cmd::Writer {
+            cmd: WriterCmd::Status,
+        } => {
+            let v = open_vault(&cli, &home).await?;
+            let st = v.writer_status()?;
+            let pending = v.pending_work()?;
+            println!(
+                "This Mac        {}",
+                if st.this_mac_writes {
+                    "is the writer (it can change the vault)"
+                } else {
+                    "can only read (another Mac is the writer)"
+                }
+            );
+            if !st.writer_recorded {
+                println!("Writer          none recorded yet (the first Mac to write claims it)");
+            }
+            if !pending.is_empty() {
+                println!(
+                    "Pending         {}{}{}; run `locktight resume` or `locktight repair`",
+                    pending
+                        .publish_version
+                        .map(|v| format!("catalog v{v} not published "))
+                        .unwrap_or_default(),
+                    if pending.cleanup_objects > 0 {
+                        format!("{} object(s) to remove ", pending.cleanup_objects)
+                    } else {
+                        String::new()
+                    },
+                    if pending.repair_interrupted {
+                        "an interrupted repair"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        Cmd::Writer {
+            cmd:
+                WriterCmd::TakeOver {
+                    other_mac_stopped,
+                    yes,
+                },
+        } => {
+            let mut v = open_vault(&cli, &home).await?;
+            let plan = v.plan_takeover().await?;
+            if plan.this_mac_writes {
+                println!("This Mac is already the writer.");
+                return Ok(());
+            }
+            if let Some(t) = plan.other_busy_until {
+                bail!(
+                    "another Mac is working on the vault right now (until about {}). Stop \
+                     LockTight there, wait for that time, then try again",
+                    fmt_time(t)
+                );
+            }
+            if !other_mac_stopped {
+                bail!(
+                    "stop LockTight on the Mac that writes now, then run this again with \
+                     --other-mac-stopped. That Mac becomes read-only the next time it syncs"
+                );
+            }
+            if !yes {
+                if !interactive() {
+                    bail!("refusing to proceed without confirmation (pass --yes in scripts)");
+                }
+                if !confirm("Make this Mac the only one that can change the vault?")? {
+                    return Ok(());
+                }
+            }
+            let ver = v.take_over_writer(plan.token, true).await?;
+            println!("This Mac is now the writer (catalog v{ver}).");
+        }
+        Cmd::Repair {
+            confirm: c,
+            catalog_from_mac: false,
+        } => {
+            let mut v = open_vault(&cli, &home).await?;
+            let plan = v.plan_repair().await?;
+            if plan.is_empty() && plan.unrepairable.is_empty() {
+                println!(
+                    "Nothing to repair: no missing objects, and the last check (if any) found no \
+                     damage.\nIf `verify --full` reported damaged files, run `locktight check` \
+                     first: it finds exactly which blobs to rebuild."
+                );
+                return Ok(());
+            }
+            for u in &plan.unrepairable {
+                println!("Cannot repair {}: {}", u.object, u.reason);
+                for f in u.files.iter().take(50) {
+                    println!("  affected: {f}");
+                }
+            }
+            if plan.is_empty() {
+                bail!("nothing here can be rebuilt");
+            }
+            if review(&plan.changes, c)? {
+                let p = v.progress.clone();
+                let r = with_progress(p, v.execute_repair(plan)).await?;
+                println!(
+                    "Repair done: {} blob(s) and {} parity object(s) rebuilt, {} file(s) SHA-512 verified{}. Catalog v{}.",
+                    r.blobs_rebuilt,
+                    r.parity_rebuilt,
+                    r.files_verified,
+                    if r.control_fixed > 0 {
+                        format!(", {} settings/catalog file(s) re-uploaded", r.control_fixed)
+                    } else {
+                        String::new()
+                    },
+                    r.version
+                );
+                for u in &r.failed {
+                    println!("Not repaired: {}: {}", u.object, u.reason);
+                }
+                if !r.failed.is_empty() {
+                    bail!("some damage could not be repaired");
+                }
+            }
+        }
+        Cmd::Parity { set } => {
+            let mut v = open_vault(&cli, &home).await?;
+            if let Some(s) = set {
+                let (k, m) = parse_parity(s)?;
+                v.set_parity(k, m).await?;
+                println!("Parity set to {}.", describe_parity(k, m));
+                println!("Blobs written from now on are protected; `defrag` covers older ones.");
+            } else {
+                let ps = v.parity_status()?;
+                println!("Parity         {}", describe_parity(ps.k, ps.m));
+                println!("Groups         {}", ps.stripes);
+                println!("Protected      {} blob(s)", ps.protected_blobs);
+                println!("Parity blobs   {}", ps.parity_objects);
+                println!("Unprotected    {} sealed blob(s)", ps.unprotected_sealed);
+                if let Some(r) = v.last_check_report() {
+                    println!(
+                        "Last check     {} ({} object(s), {} file(s) verified, {})",
+                        if r.complete { "finished" } else { "paused" },
+                        r.objects_checked,
+                        r.files_verified,
+                        if r.is_clean() {
+                            "no damage"
+                        } else {
+                            "damage found"
+                        }
+                    );
+                }
+            }
         }
         Cmd::Passwd { kdf_memory_mib } => {
             let v = open_vault(&cli, &home).await?;
@@ -725,18 +2326,250 @@ async fn run(cli: Cli) -> Result<()> {
             v.change_passphrase(&pw, kdf(*kdf_memory_mib))?;
             println!("Passphrase changed on this Mac.");
         }
+        Cmd::Mount {
+            at,
+            mode,
+            slow,
+            ssd_cache,
+            ram_cache,
+            no_zip_folders,
+            nobrowse,
+            app,
+        } => {
+            use locktight_mount::mount::{Mount, MountOptions};
+            if let Some(i) = mounted(&cli, &home) {
+                bail!(
+                    "already mounted at {} (pid {})",
+                    i.mountpoint.display(),
+                    i.pid
+                );
+            }
+            let v = open_vault(&cli, &home).await?;
+            let opts = MountOptions {
+                mountpoint: at.clone().unwrap_or_else(default_mountpoint),
+                ssd_cap: parse_size(ssd_cache)?,
+                ram_cap: parse_size(ram_cache)?,
+                speed: if *slow {
+                    locktight_mount::speed::Speed::Slow
+                } else {
+                    locktight_mount::speed::Speed::parse(mode)
+                        .context("--mode must be slow, normal or fast")?
+                },
+                zip_folders: !*no_zip_folders,
+                nobrowse: *nobrowse,
+            };
+            let m = Mount::start(v, opts).await?;
+            let s = m.status();
+            if *app {
+                return run_for_app(m).await;
+            }
+            println!("Mounted at {} ({} mode).", m.mountpoint.display(), s.mode);
+            if s.staged_items > 0 {
+                println!(
+                    "{} change(s) from earlier are still staged; `locktight changes` lists them.",
+                    s.staged_items
+                );
+            }
+            println!(
+                "Changes you make there stay on this Mac until you run `locktight commit`.\n\
+                 Press Ctrl-C or run `locktight unmount` to stop."
+            );
+            let mut forced = false;
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = m.shutdown.notified() => {}
+                }
+                match m.stop(forced).await {
+                    Ok(()) => break,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        eprintln!("Press Ctrl-C again to force the unmount.");
+                        forced = true;
+                    }
+                }
+            }
+            let s = m.status();
+            println!("Unmounted.");
+            if s.staged_items > 0 {
+                println!(
+                    "{} staged change(s) are kept on this Mac; mount again and run \
+                     `locktight commit` to upload them.",
+                    s.staged_items
+                );
+            }
+        }
+        Cmd::Unmount => {
+            let info = mounted(&cli, &home).ok_or_else(|| anyhow!("the vault is not mounted"))?;
+            locktight_mount::control::request(
+                &info.socket,
+                &locktight_mount::control::Request::Unmount,
+            )
+            .await?;
+            println!("Unmounted {}.", info.mountpoint.display());
+        }
+        Cmd::Changes { diff_lines } => {
+            let r = mount_request(&cli, &home, locktight_mount::control::Request::Changes).await?;
+            let changes: ChangeSet = serde_json::from_value(r["changes"].clone())?;
+            println!("{}", changes.render(*diff_lines));
+        }
+        Cmd::Commit { confirm: c } => {
+            use locktight_mount::control::Request;
+            let r = mount_request(&cli, &home, Request::Changes).await?;
+            let changes: ChangeSet = serde_json::from_value(r["changes"].clone())?;
+            if r["empty"].as_bool() == Some(true) {
+                println!("{}", changes.render(c.diff_lines));
+                println!("Nothing to commit.");
+                return Ok(());
+            }
+            if !review(&changes, c)? {
+                return Ok(());
+            }
+            let token = r["token"].as_u64();
+            let r = mount_request(
+                &cli,
+                &home,
+                Request::Commit {
+                    token,
+                    background: false,
+                    max_replaced_or_deleted: None,
+                },
+            )
+            .await?;
+            println!(
+                "Committed v{}: {} file(s) uploaded ({} stored, {} blob(s) written).",
+                r["version"],
+                r["files_uploaded"],
+                fmt_bytes(r["bytes_stored"].as_u64().unwrap_or(0)),
+                r["blobs_written"]
+            );
+        }
+        Cmd::Upload { cmd } => {
+            use locktight_mount::control::Request;
+            let (req, done) = match cmd {
+                UploadCmd::Pause => (Request::UploadPause, "Pausing the upload."),
+                UploadCmd::Resume => (Request::UploadResume, "The upload continues."),
+                UploadCmd::Stop => (Request::UploadStop, "Stopping the upload."),
+            };
+            mount_request(&cli, &home, req).await?;
+            println!("{done}");
+        }
+        Cmd::Discard { path, yes } => {
+            use locktight_mount::control::Request;
+            let what = path.clone().unwrap_or_else(|| "all staged changes".into());
+            if !*yes {
+                if !interactive() {
+                    bail!("refusing to discard without confirmation (pass --yes in scripts)");
+                }
+                if !confirm(&format!(
+                    "Throw away {what}? Staged files that were never uploaded are lost."
+                ))? {
+                    return Ok(());
+                }
+            }
+            let r = mount_request(&cli, &home, Request::Discard { path: path.clone() }).await?;
+            println!("Discarded {} staged item(s).", r["discarded"]);
+        }
+        Cmd::Pin { path } => {
+            let r = mount_request(
+                &cli,
+                &home,
+                locktight_mount::control::Request::Pin { path: path.clone() },
+            )
+            .await?;
+            println!(
+                "Pinned {}: {} file(s), {} downloaded now.",
+                r["path"].as_str().unwrap_or(path),
+                r["files"],
+                fmt_bytes(r["downloaded"].as_u64().unwrap_or(0))
+            );
+        }
+        Cmd::Unpin { path } => {
+            mount_request(
+                &cli,
+                &home,
+                locktight_mount::control::Request::Unpin { path: path.clone() },
+            )
+            .await?;
+            println!("Unpinned {path}; its cached data can now be evicted.");
+        }
+        Cmd::Pins => {
+            let r = mount_request(&cli, &home, locktight_mount::control::Request::Pins).await?;
+            let pins = r["pins"].as_array().cloned().unwrap_or_default();
+            if pins.is_empty() {
+                println!("Nothing is pinned.");
+            }
+            for p in pins {
+                println!("{}", p.as_str().unwrap_or_default());
+            }
+        }
+        Cmd::Mode { mode } => {
+            use locktight_mount::speed::Speed;
+            let s = Speed::parse(mode).context("mode must be slow, normal or fast")?;
+            mount_request(
+                &cli,
+                &home,
+                locktight_mount::control::Request::Mode {
+                    slow: None,
+                    mode: Some(s.as_str().into()),
+                },
+            )
+            .await?;
+            println!(
+                "{} mode: {} downloads and {} uploads at a time.",
+                s.label(),
+                s.downloads(),
+                s.uploads()
+            );
+        }
+        Cmd::Cache { ssd, ram, clear } => {
+            let r = mount_request(
+                &cli,
+                &home,
+                locktight_mount::control::Request::Cache {
+                    ssd_cap: ssd.as_deref().map(parse_size).transpose()?,
+                    ram_cap: ram.as_deref().map(parse_size).transpose()?,
+                    clear: *clear,
+                },
+            )
+            .await?;
+            let s = &r["status"];
+            let b = |v: &serde_json::Value| fmt_bytes(v.as_u64().unwrap_or(0));
+            println!(
+                "SSD cache  {} of {} ({} pinned)",
+                b(&s["ssd"]["bytes"]),
+                b(&s["ssd"]["cap"]),
+                b(&s["ssd"]["pinned_bytes"])
+            );
+            println!(
+                "RAM cache  {} of {}",
+                b(&s["ram"]["bytes"]),
+                b(&s["ram"]["cap"])
+            );
+            println!(
+                "Downloaded this session  {}",
+                b(&s["transfer"]["bytes_downloaded"])
+            );
+        }
+        Cmd::Sync => {
+            if mounted(&cli, &home).is_some() {
+                let r = mount_request(&cli, &home, locktight_mount::control::Request::Sync).await?;
+                println!("{}", r["outcome"].as_str().unwrap_or_default());
+                for n in r["notes"].as_array().cloned().unwrap_or_default() {
+                    println!("note: {}", n.as_str().unwrap_or_default());
+                }
+            } else {
+                let mut v = open_vault(&cli, &home).await?;
+                // Read-only: an unfinished upload waits for `locktight resume`.
+                match v.sync_down(false).await? {
+                    SyncOutcome::LocalAheadReadOnly(n) => println!(
+                        "Catalog v{n} on this Mac was never published. Review it with \
+                         `locktight resume`."
+                    ),
+                    o => println!("{o:?}"),
+                }
+            }
+        }
     }
     Ok(())
-}
-
-fn decode_id(h: &str) -> Result<[u8; 16]> {
-    let h = h.trim();
-    if h.len() != 32 {
-        bail!("vault id must be 32 hex characters");
-    }
-    let mut out = [0u8; 16];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).context("vault id must be hex")?;
-    }
-    Ok(out)
 }

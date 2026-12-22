@@ -1,0 +1,309 @@
+import Foundation
+
+/// One request to the mount's control socket: `{"cmd": "...", ...}`. Only the fields a
+/// command uses are set; nil fields are left out of the JSON.
+public struct ControlRequest: Encodable, Equatable, Sendable {
+    public var cmd: String
+    public var token: UInt64?
+    public var background: Bool?
+    public var paths: [String]?
+    public var dest: String?
+    public var sample: Double?
+    public var maxRate: UInt64?
+    public var restart: Bool?
+    public var path: String?
+    public var mode: String?
+    public var on: Bool?
+    public var ssdCap: UInt64?
+    public var ramCap: UInt64?
+    public var clear: Bool?
+    public var olderThanDays: UInt64?
+    public var repack: Bool?
+    public var set: String?
+    public var current: String?
+    public var new: String?
+    public var otherMacStopped: Bool?
+    public var maxReplacedOrDeleted: Int?
+
+    public init(cmd: String) { self.cmd = cmd }
+
+    public static let status = ControlRequest(cmd: "status")
+    public static let changes = ControlRequest(cmd: "changes")
+    public static let pins = ControlRequest(cmd: "pins")
+    public static let checkPause = ControlRequest(cmd: "check_pause")
+    public static let uploadPause = ControlRequest(cmd: "upload_pause")
+    public static let uploadResume = ControlRequest(cmd: "upload_resume")
+    public static let uploadStop = ControlRequest(cmd: "upload_stop")
+    public static let repairPlan = ControlRequest(cmd: "repair_plan")
+    public static let storage = ControlRequest(cmd: "storage")
+    public static let unmount = ControlRequest(cmd: "unmount")
+    public static let sync = ControlRequest(cmd: "sync")
+    public static let deleted = ControlRequest(cmd: "deleted")
+    public static let inspect = ControlRequest(cmd: "inspect")
+    /// What Resume Upload would publish and remove (work an interruption left).
+    public static let resumePlan = ControlRequest(cmd: "resume_plan")
+    /// Preview making this Mac the vault's only writer.
+    public static let takeoverPlan = ControlRequest(cmd: "takeover_plan")
+    /// Preview publishing this Mac's catalog because storage lost the current one.
+    public static let catalogRecoveryPlan = ControlRequest(cmd: "catalog_recovery_plan")
+
+    public static func resume(token: UInt64) -> ControlRequest {
+        var r = ControlRequest(cmd: "resume")
+        r.token = token
+        return r
+    }
+
+    /// `otherMacStopped` is the person's confirmation that LockTight stopped on the old writer.
+    public static func takeOver(token: UInt64, otherMacStopped: Bool) -> ControlRequest {
+        var r = ControlRequest(cmd: "take_over")
+        r.token = token
+        r.otherMacStopped = otherMacStopped
+        return r
+    }
+
+    public static func catalogRecovery(token: UInt64) -> ControlRequest {
+        var r = ControlRequest(cmd: "catalog_recovery")
+        r.token = token
+        return r
+    }
+
+    /// Preview Clean Up: deleted files removed for good (nil: all of them) and, with `repack`,
+    /// half-empty blobs rewritten.
+    public static func cleanupPlan(olderThanDays: UInt64?, repack: Bool) -> ControlRequest {
+        var r = ControlRequest(cmd: "cleanup_plan")
+        r.olderThanDays = olderThanDays
+        r.repack = repack
+        return r
+    }
+
+    /// Run the Clean Up previewed with this token (in the background).
+    public static func cleanup(token: UInt64, olderThanDays: UInt64?, repack: Bool) -> ControlRequest {
+        var r = cleanupPlan(olderThanDays: olderThanDays, repack: repack)
+        r.cmd = "cleanup"
+        r.token = token
+        return r
+    }
+
+    public static func restore(_ path: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "restore")
+        r.path = path
+        return r
+    }
+
+    /// Parity settings; `set` changes them first ("40+2", or "off").
+    public static func parity(set: String? = nil) -> ControlRequest {
+        var r = ControlRequest(cmd: "parity")
+        r.set = set
+        return r
+    }
+
+    public static func passwd(current: String, new: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "passwd")
+        r.current = current
+        r.new = new
+        return r
+    }
+
+    /// Upload the staged Finder changes previewed with this token (in the background). The
+    /// mount checks the token again under the write lock: if anything changed since the
+    /// preview, nothing is written. A scheduled upload also passes its limit, which the mount
+    /// checks on the exact plan it commits.
+    public static func commit(token: UInt64, maxReplacedOrDeleted: Int? = nil) -> ControlRequest {
+        var r = ControlRequest(cmd: "commit")
+        r.token = token
+        r.background = true
+        r.maxReplacedOrDeleted = maxReplacedOrDeleted
+        return r
+    }
+
+    public static func discard(_ path: String? = nil) -> ControlRequest {
+        var r = ControlRequest(cmd: "discard")
+        r.path = path
+        return r
+    }
+
+    public static func uploadPlan(paths: [String], dest: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "upload_plan")
+        r.paths = paths
+        r.dest = dest
+        return r
+    }
+
+    public static func upload(token: UInt64) -> ControlRequest {
+        var r = ControlRequest(cmd: "upload")
+        r.token = token
+        return r
+    }
+
+    public static func checkPlan(sample: Double? = nil, restart: Bool = false) -> ControlRequest {
+        var r = ControlRequest(cmd: "check_plan")
+        r.sample = sample
+        r.restart = restart
+        return r
+    }
+
+    public static func checkStart(sample: Double? = nil, maxRate: UInt64? = nil,
+                                  restart: Bool = false) -> ControlRequest
+    {
+        var r = ControlRequest(cmd: "check_start")
+        r.sample = sample
+        r.maxRate = maxRate
+        r.restart = restart
+        return r
+    }
+
+    public static func repair(token: UInt64) -> ControlRequest {
+        var r = ControlRequest(cmd: "repair")
+        r.token = token
+        return r
+    }
+
+    public static func pin(_ path: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "pin")
+        r.path = path
+        return r
+    }
+
+    public static func unpin(_ path: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "unpin")
+        r.path = path
+        return r
+    }
+
+    public static func mode(_ m: InternetMode) -> ControlRequest {
+        var r = ControlRequest(cmd: "mode")
+        r.mode = m.rawValue
+        return r
+    }
+
+    public static func zipFolders(_ on: Bool) -> ControlRequest {
+        var r = ControlRequest(cmd: "zip_folders")
+        r.on = on
+        return r
+    }
+
+    public static func cache(ssdCap: UInt64? = nil, ramCap: UInt64? = nil,
+                             clear: Bool = false) -> ControlRequest
+    {
+        var r = ControlRequest(cmd: "cache")
+        r.ssdCap = ssdCap
+        r.ramCap = ramCap
+        r.clear = clear
+        return r
+    }
+
+    public func json() throws -> Data {
+        try LT.encoder.encode(self)
+    }
+}
+
+struct Envelope<T: Decodable>: Decodable {
+    var ok: Bool
+    var error: String?
+    var data: T?
+}
+
+/// Talks to a running mount over its Unix control socket (JSON lines; the mount accepts only
+/// connections from the same user).
+public struct ControlClient: Sendable {
+    public let socketPath: String
+
+    public init(socketPath: String) { self.socketPath = socketPath }
+
+    /// Send a request and decode the reply's `data`.
+    public func send<T: Decodable>(_ req: ControlRequest, as type: T.Type,
+                                   timeout: TimeInterval = 15) async throws -> T
+    {
+        let line = try req.json() + Data("\n".utf8)
+        let path = socketPath
+        let reply: Data = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try ControlClient.roundTrip(path, line, timeout))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+        let env: Envelope<T>
+        do {
+            env = try LT.decoder.decode(Envelope<T>.self, from: reply)
+        } catch {
+            // A failure reply has `data: null`, which a non-optional T cannot decode.
+            if let e = try? LT.decoder.decode(Envelope<JSONValue>.self, from: reply), !e.ok {
+                throw LTError.control(e.error ?? "request failed")
+            }
+            throw LTError.control("could not read the mount's reply to \(req.cmd): \(error)")
+        }
+        guard env.ok else { throw LTError.control(env.error ?? "request failed") }
+        guard let data = env.data else {
+            throw LTError.control("the mount sent no data for \(req.cmd)")
+        }
+        return data
+    }
+
+    /// Send a request whose reply doesn't matter beyond success.
+    public func send(_ req: ControlRequest, timeout: TimeInterval = 15) async throws {
+        _ = try await send(req, as: JSONValue.self, timeout: timeout)
+    }
+
+    static func roundTrip(_ path: String, _ line: Data, _ timeout: TimeInterval) throws -> Data {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw LTError.control("socket: \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let cap = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count < cap else { throw LTError.control("socket path too long: \(path)") }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in bytes.enumerated() { buf[i] = b }
+            buf[bytes.count] = 0
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+        }
+        guard rc == 0 else {
+            throw LTError.notFound("the mount is not running (\(String(cString: strerror(errno))))")
+        }
+
+        try line.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            var off = 0
+            while off < buf.count {
+                let n = write(fd, buf.baseAddress! + off, buf.count - off)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw LTError.control("sending to the mount: \(String(cString: strerror(errno)))")
+                }
+                off += n
+            }
+        }
+
+        var reply = Data()
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = read(fd, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    throw LTError.control("the mount did not answer within \(Int(timeout)) s")
+                }
+                throw LTError.control("reading from the mount: \(String(cString: strerror(errno)))")
+            }
+            if n == 0 { break }
+            reply.append(contentsOf: chunk[0..<n])
+            if let nl = reply.firstIndex(of: UInt8(ascii: "\n")) {
+                return reply[reply.startIndex..<nl]
+            }
+        }
+        guard !reply.isEmpty else { throw LTError.control("the mount closed the connection") }
+        return reply
+    }
+}

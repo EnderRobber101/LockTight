@@ -1,9 +1,11 @@
 //! A folder that mimics the Google Drive layout. Used as the mock Drive for development and tests,
-//! and usable for real with an external disk or NAS mount.
+//! and usable for real with an external disk, a NAS mount or a folder synced by Google Drive for
+//! desktop. Everything lives directly in `<base>/LockTight/`; nothing else under `<base>` is
+//! touched, and only regular, non-hidden files in that one folder are listed.
 
 use super::*;
 use crate::consts::APP_NAME;
-use crate::format::{blob_name, parse_blob_name, shard_of};
+use crate::format::blob_name;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -13,43 +15,15 @@ pub struct LocalBackend {
 
 impl LocalBackend {
     /// `base` is the folder standing in for "My Drive".
-    pub fn new(base: &Path, vault_id: &[u8; 16]) -> Self {
-        LocalBackend { root: base.join(APP_NAME).join(vault_folder_name(vault_id)) }
-    }
-
-    /// Vault ids present under `base`.
-    pub fn list_vaults(base: &Path) -> Result<Vec<[u8; 16]>> {
-        let dir = base.join(APP_NAME);
-        let mut out = Vec::new();
-        if !dir.exists() {
-            return Ok(out);
-        }
-        for e in std::fs::read_dir(dir)? {
-            let name = e?.file_name().to_string_lossy().to_string();
-            if let Some(h) = name.strip_prefix("vault-")
-                && let Ok(b) = hex::decode(h)
-                && let Ok(id) = <[u8; 16]>::try_from(b.as_slice())
-            {
-                out.push(id);
-            }
-        }
-        Ok(out)
-    }
-
-    fn dir_for(&self, kind: ObjectKind) -> PathBuf {
-        match kind {
-            ObjectKind::Catalog => self.root.join("catalog"),
-            ObjectKind::Blob => self.root.join("blobs"),
-            ObjectKind::VaultConfig | ObjectKind::Lock => self.root.clone(),
+    pub fn new(base: &Path) -> Self {
+        LocalBackend {
+            root: base.join(APP_NAME),
         }
     }
 
-    fn rel(&self, p: &Path) -> String {
-        p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().to_string()
-    }
-
+    /// Object ids are plain file names inside the LockTight folder.
     fn abs(&self, id: &str) -> Result<PathBuf> {
-        if id.contains("..") || id.starts_with('/') {
+        if id.is_empty() || id.contains('/') || id.contains("..") || id.starts_with('.') {
             return Err(Error::Invalid(format!("bad object id {id}")));
         }
         Ok(self.root.join(id))
@@ -57,7 +31,11 @@ impl LocalBackend {
 }
 
 fn io_to_backend(e: std::io::Error) -> Error {
-    if e.kind() == std::io::ErrorKind::NotFound { Error::NotFound(e.to_string()) } else { Error::Io(e) }
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Error::NotFound(e.to_string())
+    } else {
+        Error::Io(e)
+    }
 }
 
 #[async_trait]
@@ -67,74 +45,62 @@ impl Backend for LocalBackend {
     }
 
     async fn prepare(&self) -> Result<()> {
-        std::fs::create_dir_all(self.root.join("catalog"))?;
-        std::fs::create_dir_all(self.root.join("blobs"))?;
+        std::fs::create_dir_all(&self.root)?;
         Ok(())
     }
 
-    async fn put_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
-        let dir = self.dir_for(kind);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(name);
-        let tmp = dir.join(format!(".{name}.tmp"));
+    async fn put_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        let path = self.abs(name)?;
+        std::fs::create_dir_all(&self.root)?;
+        let tmp = self.root.join(format!(".{name}.tmp"));
         std::fs::write(&tmp, &data)?;
         std::fs::rename(&tmp, &path)?;
-        Ok(self.rel(&path))
+        Ok(name.to_string())
     }
 
-    async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
-        match std::fs::read(self.dir_for(kind).join(name)) {
+    async fn get_named(&self, _kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
+        match std::fs::read(self.abs(name)?) {
             Ok(b) => Ok(Some(Bytes::from(b))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectInfo>> {
-        let dir = self.dir_for(kind);
+    async fn list(&self) -> Result<Vec<ObjectInfo>> {
         let mut out = Vec::new();
-        if !dir.exists() {
+        if !self.root.exists() {
             return Ok(out);
         }
-        let mut visit = |d: &Path| -> Result<()> {
-            for e in std::fs::read_dir(d)? {
-                let e = e?;
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || name.ends_with(".partial") || !e.file_type()?.is_file() {
-                    continue;
-                }
-                let ok = match kind {
-                    ObjectKind::Blob => parse_blob_name(&name).is_some(),
-                    ObjectKind::Catalog => parse_catalog_name(&name).is_some(),
-                    ObjectKind::VaultConfig => name == VAULT_CONFIG_NAME,
-                    ObjectKind::Lock => name == LOCK_NAME,
-                };
-                if ok {
-                    out.push(ObjectInfo { name, id: self.rel(&e.path()), size: e.metadata()?.len() });
-                }
+        for e in std::fs::read_dir(&self.root)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || !e.file_type()?.is_file() {
+                continue;
             }
-            Ok(())
-        };
-        if kind == ObjectKind::Blob {
-            for e in std::fs::read_dir(&dir)? {
-                let e = e?;
-                if e.file_type()?.is_dir() {
-                    visit(&e.path())?;
-                }
-            }
-        } else {
-            visit(&dir)?;
+            out.push(ObjectInfo {
+                id: name.clone(),
+                name,
+                size: e.metadata()?.len(),
+            });
         }
         Ok(out)
     }
 
     async fn begin_blob(&self, blob_id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
-        let dir = self.root.join("blobs").join(shard_of(blob_id));
-        std::fs::create_dir_all(&dir)?;
-        let final_path = dir.join(blob_name(blob_id));
-        let partial = dir.join(format!("{}.partial", blob_name(blob_id)));
+        std::fs::create_dir_all(&self.root)?;
+        let name = blob_name(blob_id);
+        let final_path = self.root.join(&name);
+        let partial = self.root.join(format!(".{name}.partial"));
         let file = std::fs::File::create(&partial)?;
-        Ok(Box::new(LocalUpload { file, partial, final_path, total, received: 0, rel_root: self.root.clone(), done: None }))
+        Ok(Box::new(LocalUpload {
+            file,
+            partial,
+            final_path,
+            name,
+            total,
+            received: 0,
+            done: None,
+        }))
     }
 
     async fn read_range(&self, id: &str, offset: u64, len: u64) -> Result<Bytes> {
@@ -157,15 +123,59 @@ impl Backend for LocalBackend {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Moves the file to `LockTight/.trash/` (skipped by `list`; empty it yourself).
+    async fn trash(&self, id: &str) -> Result<()> {
+        let from = self.abs(id)?;
+        let dir = self.root.join(".trash");
+        std::fs::create_dir_all(&dir)?;
+        match std::fs::rename(&from, dir.join(id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The free space of the disk that holds the folder.
+    async fn space(&self) -> Result<Option<crate::storage::Space>> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut at = self.root.as_path();
+        while !at.exists() {
+            match at.parent() {
+                Some(p) => at = p,
+                None => return Ok(None),
+            }
+        }
+        let c = std::ffi::CString::new(at.as_os_str().as_bytes())
+            .map_err(|_| Error::Invalid("path contains a NUL byte".into()))?;
+        // SAFETY: statvfs only writes into the struct it is given.
+        let st = unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            st
+        };
+        let frag = st.f_frsize as u64;
+        let total = st.f_blocks as u64 * frag;
+        let free = st.f_bavail as u64 * frag;
+        Ok(Some(crate::storage::Space {
+            service: "The disk".into(),
+            total: Some(total),
+            used: total.saturating_sub(st.f_bfree as u64 * frag),
+            free: Some(free),
+            trash: None,
+        }))
+    }
 }
 
 struct LocalUpload {
     file: std::fs::File,
     partial: PathBuf,
     final_path: PathBuf,
+    name: String,
     total: u64,
     received: u64,
-    rel_root: PathBuf,
     done: Option<String>,
 }
 
@@ -188,13 +198,25 @@ impl BlobUpload for LocalUpload {
             return Ok(id.clone());
         }
         if self.received != self.total {
-            return Err(Error::Backend(format!("upload incomplete: {} of {} bytes", self.received, self.total)));
+            return Err(Error::Backend(format!(
+                "upload incomplete: {} of {} bytes",
+                self.received, self.total
+            )));
         }
         self.file.sync_data()?;
+        // A local folder cannot hold two files with one name (Drive can). A complete upload
+        // under an existing name (only `repair` does that) keeps the copy it replaces in the
+        // folder's trash, as a repair on Drive would.
+        if self.final_path.exists()
+            && let Some(root) = self.final_path.parent()
+        {
+            let trash = root.join(".trash");
+            std::fs::create_dir_all(&trash)?;
+            std::fs::rename(&self.final_path, trash.join(&self.name))?;
+        }
         std::fs::rename(&self.partial, &self.final_path)?;
-        let id = self.final_path.strip_prefix(&self.rel_root).unwrap().to_string_lossy().to_string();
-        self.done = Some(id.clone());
-        Ok(id)
+        self.done = Some(self.name.clone());
+        Ok(self.name.clone())
     }
 
     async fn abort(&mut self) {

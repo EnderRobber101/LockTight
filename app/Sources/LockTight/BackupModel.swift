@@ -1,0 +1,399 @@
+import AppKit
+import LockTightKit
+import SwiftUI
+
+/// Encrypted backups of folders on this Mac (plan §12). Independent of the vault: they run
+/// while LockTight is locked, with their own key file.
+@MainActor @Observable
+final class BackupModel {
+    var loaded = false
+    var sets: [String] = []
+    var status: BackupStatus?
+    var banner: Banner?
+    /// A backup run is going on.
+    var running = false
+    var runIsScheduled = false
+    var progress: BackupProgress?
+    var lastReport: BackupRunReport?
+    /// Why the next scheduled backup is waiting, if it is.
+    var waitingReason: String?
+    /// The key file just made (setup or a new key), until it's checked.
+    var newKeyFile: String?
+    var restoring = false
+    var restoreProgress: BackupProgress?
+    var restoreResult: BackupRestoreReply?
+    /// Open the restore sheet (from the setup screen's "Restore from Backup").
+    var showRestore = false
+    var busy = false
+
+    @ObservationIgnored private var client: BackupClient?
+    @ObservationIgnored private var network: () -> NetworkState = { NetworkState() }
+    @ObservationIgnored private var autoPaused: () -> Bool = { false }
+    @ObservationIgnored private var runTask: CLIStream?
+    @ObservationIgnored private var restoreTask: CLIStream?
+    @ObservationIgnored private var schedulerTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastAttempt: Date?
+    @ObservationIgnored private var remindedKeyCheck = false
+
+    init() {}
+
+    /// A model frozen with sample data, for screenshots.
+    init(preview status: BackupStatus?, sets: [String]) {
+        self.status = status
+        self.sets = sets
+        loaded = true
+    }
+
+    var available: Bool { client != nil }
+    var hasBackup: Bool { !sets.isEmpty }
+    var currentSet: String? { sets.contains("main") ? "main" : sets.first }
+
+    var nextRun: Date? {
+        guard let s = status, !s.needsKeyCheck else { return nil }
+        if BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date()) {
+            return Date()
+        }
+        return BackupSchedule.nextSlot(s.schedule, after: Date())
+    }
+
+    /// One line for the menu bar window.
+    var menuLine: String? {
+        guard hasBackup, let s = status else { return nil }
+        if running {
+            let what = transferState.label.map { "Backup: \($0.lowercased())" } ?? "Backing up…"
+            if let f = progress?.fraction { return "\(what) \(Int(f * 100))%" }
+            return what
+        }
+        if s.needsKeyCheck { return "Backup waits for its key file to be checked" }
+        if let r = s.lastRun, !r.ok { return r.stopped == true ? "Last backup was stopped" : "Last backup failed" }
+        if let t = s.lastSuccessAt {
+            let d = Date(timeIntervalSince1970: TimeInterval(t))
+            return "Backed up \(Fmt.relative(d))"
+        }
+        return "Not backed up yet"
+    }
+
+    func show(_ text: String, error: Bool = false) {
+        banner = Banner(text: text, isError: error)
+    }
+
+    func show(_ error: Error) {
+        show(error.localizedDescription, error: true)
+    }
+
+    // MARK: Start and refresh
+
+    func attach(cli: CLI, network: @escaping () -> NetworkState, autoPaused: @escaping () -> Bool) {
+        client = BackupClient(cli: cli)
+        self.network = network
+        self.autoPaused = autoPaused
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                // Give the network a moment to come back.
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                await self?.maybeRunScheduled()
+            }
+        }
+        schedulerTask = Task { [weak self] in
+            await self?.refresh()
+            while !Task.isCancelled {
+                await self?.maybeRunScheduled()
+                try? await Task.sleep(nanoseconds: 600_000_000_000)
+            }
+        }
+    }
+
+    func refresh() async {
+        guard let client else { return }
+        do {
+            sets = try await client.sets()
+            status = hasBackup ? try await client.status(set: currentSet) : nil
+            if let s = status, !s.needsKeyCheck { newKeyFile = nil }
+        } catch {
+            show(error)
+        }
+        loaded = true
+    }
+
+    // MARK: Setup and the key file
+
+    func setUp(folders: [URL], target: String, keyFolder: URL?, passphrase: String?,
+               allowSynced: Bool) async -> Bool
+    {
+        guard let client else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            let r = try await client.initBackup(set: "main", folders: folders, target: target,
+                                                keyFolder: keyFolder, allowSynced: allowSynced,
+                                                keyPassphrase: passphrase)
+            newKeyFile = r.keyFile
+            banner = nil
+            await refresh()
+            return true
+        } catch {
+            show(error)
+            return false
+        }
+    }
+
+    func verifyKey(_ file: URL, passphrase: String? = nil) async {
+        guard let client else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            // A key file still in Downloads is the copy that should have been moved: checking
+            // that one proves nothing about the USB copy.
+            if let saved = status?.keySavedPath ?? newKeyFile,
+               file.standardizedFileURL.path == URL(fileURLWithPath: saved).standardizedFileURL.path,
+               saved.contains("/Downloads/")
+            {
+                show("That's the copy in Downloads. Move the key file to a USB drive first, then choose it there.", error: true)
+                return
+            }
+            let r = try await client.verifyKey(set: currentSet, file: file, trashDownloadsCopy: false,
+                                               keyPassphrase: passphrase)
+            await refresh()
+            newKeyFile = nil
+            if let c = r.keyCopyInDownloads {
+                offerToTrashDownloadsCopy(c)
+            } else {
+                show("Key file checked: it matches this backup (\(r.backupId)). Backups can run.")
+            }
+        } catch {
+            show(error)
+        }
+    }
+
+    func offerToTrashDownloadsCopy(_ path: String) {
+        let a = NSAlert()
+        a.messageText = "Key file checked. Move the copy in Downloads to the Trash?"
+        a.informativeText = "The key file on your USB drive matches this backup. A second copy is still at \(path). Anyone who gets this Mac and that file can open your backups."
+        a.addButton(withTitle: "Move to Trash")
+        a.addButton(withTitle: "Keep It")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn {
+            do {
+                var out: NSURL?
+                try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: &out)
+                show("Key file checked, and the copy in Downloads is in the Trash. Empty the Trash to remove it for good.")
+            } catch {
+                show(error)
+            }
+        } else {
+            show("Key file checked. The copy in Downloads stays; move it off this Mac when you can.")
+        }
+        Task { await refresh() }
+    }
+
+    func trashDownloadsCopy() {
+        guard let p = status?.keyCopyInDownloads else { return }
+        offerToTrashDownloadsCopy(p)
+    }
+
+    func newKey(keyFolder: URL?, passphrase: String?, allowSynced: Bool) async {
+        guard let client else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let r = try await client.newKey(set: currentSet, keyFolder: keyFolder, allowSynced: allowSynced,
+                                            keyPassphrase: passphrase)
+            newKeyFile = r.keyFile
+            await refresh()
+            show("New key saved. Move it to a USB drive and check it; the next backup then uploads everything under the new key and removes the old backups.")
+        } catch {
+            show(error)
+        }
+    }
+
+    // MARK: Running
+
+    func backUpNow(scheduled: Bool = false) async {
+        guard let client, !running, hasBackup else { return }
+        running = true
+        runIsScheduled = scheduled
+        progress = nil
+        lastAttempt = Date()
+        defer {
+            running = false
+            runTask = nil
+            progress = nil
+        }
+        do {
+            let t = try client.runTask(set: currentSet)
+            runTask = t
+            let r = try await t.run { [weak self] line in
+                if let p = BackupProgress.parse(line) {
+                    Task { @MainActor in self?.progress = p }
+                }
+            }
+            if r.wasStopped {
+                await refresh()
+                show("Backup stopped. Your earlier backups are untouched. The next backup removes what this one had uploaded and starts over.")
+                return
+            }
+            let rep = try r.lastJSON(BackupRunReport.self)
+            lastReport = rep
+            await refresh()
+            let msg = "Backup done. " + rep.summary
+            if !scheduled { show(msg) }
+            if !rep.unfixable.isEmpty {
+                show("Backup done, but \(rep.unfixable.count) file(s) point at damaged data and are no longer on this Mac: \(rep.unfixable.prefix(3).joined(separator: ", "))", error: true)
+                Notifier.post("Backup needs attention", "\(rep.unfixable.count) file(s) could not be backed up again.", force: true)
+            } else if !rep.warnings.isEmpty {
+                // Also after a scheduled backup: a file that is never backed up must not go unseen.
+                show(msg + " See the notes under Backups.", error: true)
+                Notifier.post("Backup done, with notes", rep.warnings.prefix(2).joined(separator: " "), force: true)
+            } else if scheduled {
+                Notifier.post("Backup done", rep.summary)
+            }
+        } catch {
+            await refresh()
+            show("The backup didn't finish: \(error.localizedDescription)", error: true)
+            Notifier.post("Backup didn't finish", error.localizedDescription, force: true)
+        }
+    }
+
+    /// Whether the running backup can be paused, and how far a pause or stop has got.
+    var transferState: TransferState { running ? (progress?.transferState ?? .fixed) : .fixed }
+
+    func pauseRun() { runTask?.send(.pause) }
+    func resumeRun() { runTask?.send(.resume) }
+    func stopRun() {
+        // While it only scans, too: the command waits in the pipe until the backup reads it.
+        if runTask?.send(.stop) != true { runTask?.cancel() }
+    }
+
+    /// Run the scheduled backup if it's due and this Mac is ready for it.
+    func maybeRunScheduled() async {
+        await refresh()
+        guard let s = status, hasBackup, !running, !restoring else { return }
+        if s.keyCheckDue, !remindedKeyCheck {
+            remindedKeyCheck = true
+            Notifier.post("Check your backup key file",
+                          "It's been a year. Plug in the USB drive and choose Verify Key File… in Backups.")
+        }
+        if s.needsKeyCheck {
+            waitingReason = "Backups start once the key file is checked."
+            return
+        }
+        // The page says so itself while automatic uploads are paused.
+        if autoPaused() {
+            waitingReason = nil
+            return
+        }
+        guard BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date()) else {
+            waitingReason = nil
+            return
+        }
+        let available = s.localTargetPath.map { FileManager.default.fileExists(atPath: $0) } ?? true
+        switch BackupRunPolicy.scheduled(network: network(), onACPower: PowerSource.onACPower(),
+                                         driveTarget: s.isDriveTarget, targetAvailable: available)
+        {
+        case .run:
+            waitingReason = nil
+            await backUpNow(scheduled: true)
+        case .wait(let why):
+            waitingReason = "The scheduled backup waits: \(why)."
+        }
+    }
+
+    // MARK: Settings
+
+    func change(addFolders: [URL] = [], removeFolders: [String] = [], addExcludes: [String] = [],
+                removeExcludes: [String] = [], schedule: String? = nil) async
+    {
+        guard let client else { return }
+        do {
+            status = try await client.config(set: currentSet, addFolders: addFolders,
+                                             removeFolders: removeFolders, addExcludes: addExcludes,
+                                             removeExcludes: removeExcludes, schedule: schedule)
+        } catch {
+            show(error)
+        }
+    }
+
+    func pin(_ version: UInt64?) async {
+        guard let client else { return }
+        do {
+            try await client.pin(set: currentSet, version: version)
+            await refresh()
+        } catch {
+            show(error)
+        }
+    }
+
+    func forget() async {
+        guard let client else { return }
+        do {
+            try await client.forget(set: currentSet)
+            lastReport = nil
+            await refresh()
+            show("This Mac no longer backs up. The backups stay on the target; the key file can still restore them.")
+        } catch {
+            show(error)
+        }
+    }
+
+    func deleteBackup() async {
+        guard let client else { return }
+        do {
+            let r = try await client.delete(set: currentSet)
+            lastReport = nil
+            await refresh()
+            let size = ByteCountFormatter.string(fromByteCount: Int64(r.bytes), countStyle: .file)
+            show("Moved the backup's \(r.files) files (\(size)) to the trash. Google Drive keeps them for 30 days.")
+        } catch {
+            show(error)
+        }
+    }
+
+    // MARK: Restore
+
+    func versions(key: BackupKeySource, target: String?, passphrase: String?) async throws -> BackupVersionsReply {
+        guard let client else { throw LTError.notFound("the locktight tool is missing") }
+        return try await client.versions(key: key, target: target, keyPassphrase: passphrase)
+    }
+
+    func restore(key: BackupKeySource, target: String?, version: UInt64, to: URL, overwrite: Bool,
+                 passphrase: String?) async
+    {
+        guard let client, !restoring else { return }
+        restoring = true
+        restoreResult = nil
+        restoreProgress = nil
+        defer {
+            restoring = false
+            restoreTask = nil
+        }
+        do {
+            let t = try client.restoreTask(key: key, target: target, version: String(version), to: to,
+                                           overwrite: overwrite, keyPassphrase: passphrase)
+            restoreTask = t
+            let r = try await t.run { [weak self] line in
+                if let p = BackupProgress.parse(line) {
+                    Task { @MainActor in self?.restoreProgress = p }
+                }
+            }
+            // A restore with problems exits non-zero but still prints its report.
+            let text = String(decoding: r.stdout, as: UTF8.self)
+            if let line = text.split(separator: "\n").last(where: { $0.hasPrefix("{\"version\"") }),
+               let rep = try? LT.decoder.decode(BackupRestoreReply.self, from: Data(line.utf8))
+            {
+                restoreResult = rep
+                Notifier.post("Restore finished", "\(rep.filesRestored) file(s) restored to \(to.lastPathComponent).")
+            } else {
+                throw LTError.cli(r.errorMessage)
+            }
+        } catch {
+            show(error)
+        }
+    }
+
+    func stopRestore() {
+        restoreTask?.cancel()
+    }
+}

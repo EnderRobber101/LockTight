@@ -1,0 +1,306 @@
+//! Storage overview: how much room the vault takes on Google Drive (or in the local folder), how
+//! much of that could be freed, how much room is left, the last Full Check, and a warning before
+//! the space runs out. `locktight storage` prints it; the Mac app shows it on the Overview page.
+
+use serde::Serialize;
+
+use crate::backend::retry;
+use crate::catalog::BlobState;
+use crate::error::Result;
+use crate::names::{ObjectName, config_name};
+use crate::preflight::fmt_bytes;
+use crate::vault::Vault;
+
+const GIB: u64 = 1 << 30;
+
+/// Room on the storage that holds the vault.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Space {
+    /// "Google Drive", or "The disk" for a local folder.
+    pub service: String,
+    /// The account's storage (Drive, Gmail and Photos share it) or the disk's size; `None` when
+    /// Google reports no limit.
+    pub total: Option<u64>,
+    /// Used by everything in the account or on the disk, not just LockTight.
+    pub used: u64,
+    /// Room left; `None` when there is no limit.
+    pub free: Option<u64>,
+    /// In the Drive trash, which still counts against the storage until it is emptied.
+    pub trash: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningLevel {
+    /// Getting full: time to make room.
+    Low,
+    /// The next upload may not fit.
+    Critical,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SpaceWarning {
+    pub level: WarningLevel,
+    pub message: String,
+}
+
+/// When the last Full Check on this Mac ran and how it ended.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct LastCheck {
+    /// Unix time the check last wrote its report.
+    pub at: i64,
+    /// False while a check is paused part way.
+    pub finished: bool,
+    pub clean: bool,
+    /// The share of blobs a quick check looked at.
+    pub sample: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StorageReport {
+    pub space: Option<Space>,
+    /// Why the room left is unknown (offline, or the provider refused).
+    pub space_error: Option<String>,
+    /// Everything of this vault on the storage.
+    pub vault_bytes: u64,
+    pub blob_bytes: u64,
+    pub parity_bytes: u64,
+    /// Catalog snapshots, the sealed vault config and the lease.
+    pub other_bytes: u64,
+    pub files: u64,
+    /// The files' own size (before compression and encryption).
+    pub file_bytes: u64,
+    /// Space in blobs no longer used by any file, and leftover objects: `gc` and `defrag` free it.
+    pub wasted_bytes: u64,
+    /// Deleted files kept until Clean Up (they can still be restored).
+    pub deleted_files: u64,
+    pub deleted_bytes: u64,
+    /// Changes waiting to upload (from the Finder mount).
+    pub pending_upload_bytes: u64,
+    pub last_check: Option<LastCheck>,
+    pub warning: Option<SpaceWarning>,
+}
+
+/// The room an upload session needs on top of the new data: the active tail is uploaded again
+/// under a fresh name before the old copy goes, and each parity blob is replaced the same way.
+pub fn upload_headroom(blob_size: u64, parity_m: u64) -> u64 {
+    blob_size * (1 + parity_m)
+}
+
+/// Warn when the storage is getting full (less than a tenth left, at least 1 GiB and at most
+/// 20 GiB), and more strongly when the changes waiting to upload, plus the room an upload
+/// session needs, would not fit.
+pub fn space_warning(
+    space: &Space,
+    blob_size: u64,
+    parity_m: u64,
+    pending_upload: u64,
+    wasted: u64,
+) -> Option<SpaceWarning> {
+    let (Some(free), Some(total)) = (space.free, space.total) else {
+        return None;
+    };
+    let pending_blobs = pending_upload.div_ceil(blob_size.max(1)) * blob_size;
+    let needed = pending_blobs + upload_headroom(blob_size, parity_m);
+    let low_mark = (total / 10).clamp(GIB, 20 * GIB);
+    let level = if free < needed {
+        WarningLevel::Critical
+    } else if free < low_mark + pending_blobs {
+        WarningLevel::Low
+    } else {
+        return None;
+    };
+    let mut message = match level {
+        WarningLevel::Critical => format!(
+            "{} is almost full: {} left. The next upload needs about {} and may fail.",
+            space.service,
+            fmt_bytes(free),
+            fmt_bytes(needed)
+        ),
+        WarningLevel::Low => format!(
+            "{} is getting full: {} of {} left.",
+            space.service,
+            fmt_bytes(free),
+            fmt_bytes(total)
+        ),
+    };
+    let mut tips = Vec::new();
+    if let Some(t) = space.trash.filter(|t| *t >= 100 << 20) {
+        tips.push(format!("emptying the Drive trash frees {}", fmt_bytes(t)));
+    }
+    if wasted >= blob_size {
+        tips.push(format!(
+            "Clean Up in LockTight can free about {} of its space",
+            fmt_bytes(wasted)
+        ));
+    }
+    if tips.is_empty() {
+        message.push_str(if space.service == "Google Drive" {
+            " Free up space in Google Drive or add more storage to your Google account."
+        } else {
+            " Free up space on that disk."
+        });
+    } else {
+        let mut t = tips.join(", and ");
+        t[..1].make_ascii_uppercase();
+        message.push(' ');
+        message.push_str(&t);
+        message.push('.');
+    }
+    Some(SpaceWarning { level, message })
+}
+
+impl Vault {
+    /// The storage overview. Lists the LockTight folder once and asks the provider for the room
+    /// left; when that fails (offline), the rest of the report still comes back.
+    pub async fn storage(&self, pending_upload: u64) -> Result<StorageReport> {
+        let status = self.status()?;
+        let names = self.keys.names();
+        let cfg = config_name(&self.config.recovery_public);
+        let listed = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        let mut r = StorageReport {
+            files: status.files,
+            file_bytes: status.file_bytes,
+            deleted_files: status.deleted_files,
+            deleted_bytes: status.deleted_bytes,
+            pending_upload_bytes: pending_upload,
+            wasted_bytes: status.garbage_bytes,
+            last_check: self.last_check(),
+            ..Default::default()
+        };
+        for o in &listed {
+            if o.name == cfg {
+                r.other_bytes += o.size;
+                continue;
+            }
+            match names.decode(&o.name) {
+                None => {} // the user's own files, or another vault's
+                Some(ObjectName::Blob(id)) => {
+                    r.blob_bytes += o.size;
+                    match self.catalog.blob(&id)? {
+                        None => r.wasted_bytes += o.size,
+                        Some(b) if b.state == BlobState::PendingGc => r.wasted_bytes += o.size,
+                        Some(_) => {}
+                    }
+                }
+                Some(ObjectName::Parity(id)) => {
+                    r.parity_bytes += o.size;
+                    if self.catalog.parity_by_object(&id)?.is_none() {
+                        r.wasted_bytes += o.size;
+                    }
+                }
+                Some(ObjectName::Snapshot(_) | ObjectName::Lock | ObjectName::Config) => {
+                    r.other_bytes += o.size
+                }
+            }
+        }
+        r.vault_bytes = r.blob_bytes + r.parity_bytes + r.other_bytes;
+        match self.backend.space().await {
+            Ok(Some(s)) => {
+                let m = self.parity_status().map(|p| p.m as u64).unwrap_or(0);
+                r.warning = space_warning(
+                    &s,
+                    self.geometry.blob_size,
+                    m,
+                    pending_upload,
+                    r.wasted_bytes,
+                );
+                r.space = Some(s);
+            }
+            Ok(None) => {}
+            Err(e) => r.space_error = Some(e.to_string()),
+        }
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    const BLOB: u64 = 256 * MIB;
+
+    fn drive(total: u64, free: u64) -> Space {
+        Space {
+            service: "Google Drive".into(),
+            total: Some(total),
+            used: total - free,
+            free: Some(free),
+            trash: Some(0),
+        }
+    }
+
+    #[test]
+    fn no_warning_with_plenty_of_room() {
+        assert_eq!(
+            space_warning(&drive(15 * GIB, 8 * GIB), BLOB, 2, 0, 0),
+            None
+        );
+        // No limit: never a warning.
+        let unlimited = Space {
+            total: None,
+            free: None,
+            ..drive(GIB, GIB)
+        };
+        assert_eq!(space_warning(&unlimited, BLOB, 2, 100 * GIB, 0), None);
+    }
+
+    #[test]
+    fn low_below_a_tenth() {
+        // 15 GiB account: the mark is 1.5 GiB.
+        let w = space_warning(&drive(15 * GIB, GIB), BLOB, 2, 0, 0).unwrap();
+        assert_eq!(w.level, WarningLevel::Low);
+        assert!(
+            w.message
+                .starts_with("Google Drive is getting full: 1.00 GiB of 15.00 GiB left."),
+            "{}",
+            w.message
+        );
+        assert!(
+            w.message
+                .ends_with("add more storage to your Google account.")
+        );
+        // 2 TiB account: the mark stops at 20 GiB.
+        assert!(space_warning(&drive(2048 * GIB, 30 * GIB), BLOB, 2, 0, 0).is_none());
+        assert!(space_warning(&drive(2048 * GIB, 19 * GIB), BLOB, 2, 0, 0).is_some());
+    }
+
+    #[test]
+    fn critical_when_the_next_upload_may_not_fit() {
+        // 40+2 needs 768 MiB of headroom.
+        let w = space_warning(&drive(15 * GIB, 700 * MIB), BLOB, 2, 0, 0).unwrap();
+        assert_eq!(w.level, WarningLevel::Critical);
+        assert!(
+            w.message.contains("The next upload needs about 768.00 MiB"),
+            "{}",
+            w.message
+        );
+        // Plenty for an empty session, but not for 3 GiB waiting to upload.
+        let w = space_warning(&drive(100 * GIB, 3 * GIB), BLOB, 2, 3 * GIB, 0).unwrap();
+        assert_eq!(w.level, WarningLevel::Critical);
+    }
+
+    #[test]
+    fn tips_name_the_trash_and_clean_up() {
+        let mut s = drive(15 * GIB, GIB);
+        s.trash = Some(2 * GIB);
+        let w = space_warning(&s, BLOB, 2, 0, 3 * GIB).unwrap();
+        assert!(
+            w.message.ends_with("Emptying the Drive trash frees 2.00 GiB, and Clean Up in LockTight can free about 3.00 GiB of its space."),
+            "{}",
+            w.message
+        );
+        let disk = Space {
+            service: "The disk".into(),
+            trash: None,
+            ..drive(100 * GIB, 2 * GIB)
+        };
+        assert!(
+            space_warning(&disk, BLOB, 1, 0, 0)
+                .unwrap()
+                .message
+                .ends_with("Free up space on that disk.")
+        );
+    }
+}

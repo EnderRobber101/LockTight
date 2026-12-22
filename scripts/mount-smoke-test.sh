@@ -1,0 +1,139 @@
+#!/bin/bash
+# End-to-end test of `locktight mount` through macOS's own NFS client: a throwaway vault on a
+# local mock Drive in a temporary folder, mounted (hidden from Finder's sidebar), edited with
+# ordinary shell commands, committed, then read back and verified. Touches nothing else: no
+# Google Drive, no ~/LockTight, no existing vault. Everything is removed at the end.
+#
+#   scripts/mount-smoke-test.sh
+#
+# The first run from a terminal app may make macOS ask whether that app may access files on a
+# network volume; allow it (System Settings → Privacy & Security → Files & Folders).
+set -euo pipefail
+# Nothing below may wait for the keyboard: a prompt hidden in a redirected log looks like a hang.
+exec </dev/null
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LT="${LT:-$ROOT/target/release/locktight}"
+if [ ! -x "$LT" ]; then
+    (cd "$ROOT" && cargo build --release -p locktight-cli)
+fi
+
+W="$(mktemp -d -t locktight-smoke)"
+W="$(cd "$W" && pwd -P)"
+MNT="$W/mnt"
+SRC="$W/src"
+export LOCKTIGHT_HOME="$W/home"
+export LOCKTIGHT_PASSPHRASE="Smoke-Test-Passphrase!"
+export LOCKTIGHT_NEW_PASSPHRASE="Smoke-Test-Passphrase!"
+MOUNT_PID=""
+
+cleanup() {
+    if [ -n "$MOUNT_PID" ] && kill -0 "$MOUNT_PID" 2>/dev/null; then
+        "$LT" unmount >/dev/null 2>&1 || diskutil unmount force "$MNT" >/dev/null 2>&1 || true
+        wait "$MOUNT_PID" 2>/dev/null || true
+    fi
+    rm -rf "$W"
+}
+trap cleanup EXIT
+
+step() { printf '\n== %s\n' "$*"; }
+fail() {
+    echo "FAIL: $*" >&2
+    [ -f "$W/mount.log" ] && { echo "--- mount log (last 20 lines)" >&2; tail -20 "$W/mount.log" >&2; }
+    exit 1
+}
+same() { cmp -s "$1" "$2" || fail "$1 differs from $2"; }
+
+step "Throwaway vault on a local mock Drive"
+mkdir -p "$SRC/docs/sub" "$SRC/photos"
+echo "hello from the vault" >"$SRC/docs/readme.txt"
+seq 1 200000 >"$SRC/docs/sub/numbers.txt"
+head -c 3000000 /dev/urandom >"$SRC/photos/pic.raw"
+(cd "$SRC" && zip -q -r bundle.zip docs)
+"$LT" init --backend "local:$W/drive" --blob-size 1MiB --kdf-memory-mib 8 --parity 4+2 \
+    >"$W/init.out" 2>&1 || fail "init: $(tail -3 "$W/init.out")"
+"$LT" put "$SRC/docs" "$SRC/photos" "$SRC/bundle.zip" -y | tail -1
+
+step "Mount (nobrowse) at $MNT"
+"$LT" mount --at "$MNT" --nobrowse >"$W/mount.log" 2>&1 &
+MOUNT_PID=$!
+for _ in $(seq 1 60); do
+    "$LT" status 2>/dev/null | grep -q "^Mounted at" && break
+    kill -0 "$MOUNT_PID" 2>/dev/null || fail "mount exited"
+    sleep 0.5
+done
+"$LT" status | head -2
+
+step "Read through the kernel"
+if ! ls "$MNT" >"$W/ls.out" 2>"$W/ls.err"; then
+    if grep -qi "not permitted" "$W/ls.err"; then
+        echo "macOS blocked this terminal app from reading network volumes." >&2
+        echo "Allow it in System Settings → Privacy & Security → Files & Folders → Network Volumes, then run this again." >&2
+        exit 2
+    fi
+    fail "ls: $(cat "$W/ls.err")"
+fi
+[ "$(tr '\n' ' ' <"$W/ls.out")" = "bundle.zip bundle.zip.contents docs photos " ] ||
+    fail "unexpected listing: $(tr '\n' ' ' <"$W/ls.out")"
+same "$MNT/docs/readme.txt" "$SRC/docs/readme.txt"
+same "$MNT/docs/sub/numbers.txt" "$SRC/docs/sub/numbers.txt"
+same "$MNT/photos/pic.raw" "$SRC/photos/pic.raw"
+same "$MNT/bundle.zip" "$SRC/bundle.zip"
+same "$MNT/bundle.zip.contents/docs/sub/numbers.txt" "$SRC/docs/sub/numbers.txt"
+echo "ok: files and zip contents match"
+
+step "Edit with ordinary commands (staged on this Mac)"
+head -c 5000000 /dev/urandom >"$W/new.bin"
+mkdir "$MNT/new"
+cp "$W/new.bin" "$MNT/new/new.bin"
+mv "$MNT/photos/pic.raw" "$MNT/new/pic-moved.raw"
+rmdir "$MNT/photos"
+rm "$MNT/docs/sub/numbers.txt"
+echo "more" >>"$MNT/docs/readme.txt"
+ln -s ../docs/readme.txt "$MNT/new/link"
+touch "$MNT/.DS_Store"
+# The shell reports a failed redirection itself, so silence the whole subshell.
+if (echo x >"$MNT/bundle.zip.contents/docs/readme.txt") 2>/dev/null; then
+    fail "zip contents should be read-only"
+fi
+echo "ok: writing inside a zip's contents folder is refused (read-only, as intended)"
+same "$MNT/new/new.bin" "$W/new.bin"
+cp "$SRC/docs/readme.txt" "$W/readme.expected"
+echo "more" >>"$W/readme.expected"
+same "$MNT/docs/readme.txt" "$W/readme.expected"
+echo "ok: edits visible before commit"
+
+# A red Finder tag, as macOS stores it, set through the mount.
+TAG="com.apple.metadata:_kMDItemUserTags"
+TAGHEX=$(python3 -I -c 'import plistlib;print(plistlib.dumps(["Red\n6"],fmt=plistlib.FMT_BINARY).hex())')
+xattr -wx "$TAG" "$TAGHEX" "$MNT/new/new.bin" || fail "could not set a Finder tag"
+echo "ok: a Finder tag can be set"
+
+step "Pre-Flight Diff and commit"
+"$LT" changes
+"$LT" commit -y | tail -1
+same "$MNT/new/new.bin" "$W/new.bin"
+same "$MNT/new/pic-moved.raw" "$SRC/photos/pic.raw"
+[ -e "$MNT/.DS_Store" ] || fail ".DS_Store should stay on this Mac"
+echo "ok: files still readable at the same paths after commit"
+
+step "Unmount"
+"$LT" unmount
+wait "$MOUNT_PID" || true
+MOUNT_PID=""
+mount | grep -q " on $MNT " && fail "still mounted"
+
+step "Read back from the vault and verify"
+[ "$("$LT" ls / | tr '\n' ' ')" = "bundle.zip docs/ new/ " ] || fail "vault root: $("$LT" ls / | tr '\n' ' ')"
+"$LT" get /new "$W/out/new" >/dev/null
+"$LT" get /docs "$W/out/docs" >/dev/null
+same "$W/out/new/new.bin" "$W/new.bin"
+same "$W/out/new/pic-moved.raw" "$SRC/photos/pic.raw"
+[ "$(xattr -px "$TAG" "$W/out/new/new.bin" 2>/dev/null | tr -d ' \n' | tr A-F a-f)" = "$TAGHEX" ] ||
+    fail "the Finder tag did not come back"
+echo "ok: the Finder tag was saved in the vault and came back"
+same "$W/out/docs/readme.txt" "$W/readme.expected"
+[ ! -e "$W/out/docs/sub/numbers.txt" ] || fail "deleted file came back"
+"$LT" verify --full | tail -1
+
+printf '\nPASS: mount, read, edit, commit, unmount and verify all worked.\n'

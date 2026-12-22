@@ -1,0 +1,319 @@
+#!/bin/bash
+# Tests the plumbing the Mac app uses, with the real `locktight` binary and a real (hidden)
+# mount of a throwaway vault: secrets over stdin, JSON output, the quick-unlock (Touch ID) key,
+# the app-mode mount that locks when its stdin closes, and the control-socket jobs (upload,
+# check with pause and continue, repair preview, commit). Never reads through the mount, so it
+# needs no Network Volumes permission. Touches nothing outside a temporary folder.
+#
+#   scripts/app-plumbing-test.sh
+set -uo pipefail
+exec </dev/null
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LT="${LT:-$ROOT/target/release/locktight}"
+[ -x "$LT" ] || (cd "$ROOT" && cargo build --release -p locktight-cli)
+W="$(mktemp -d -t locktight-app)"
+W="$(cd "$W" && pwd -P)"
+export LOCKTIGHT_HOME="$W/home"
+unset LOCKTIGHT_PASSPHRASE LOCKTIGHT_NEW_PASSPHRASE LOCKTIGHT_RECOVERY_WORDS LOCKTIGHT_QUICK_KEY
+PW="App-Plumbing-Passphrase!"
+MNT="$W/mnt"
+MPID=""
+PASS=0
+FAIL=0
+
+cleanup() {
+    exec 3>&- 2>/dev/null
+    if [ -n "$MPID" ] && kill -0 "$MPID" 2>/dev/null; then
+        kill "$MPID" 2>/dev/null
+        sleep 2
+        mount | grep -q " on $MNT " && diskutil unmount force "$MNT" >/dev/null 2>&1
+    fi
+    rm -rf "$W"
+}
+trap cleanup EXIT
+
+ok() { PASS=$((PASS + 1)); printf '  \033[32m✓\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf '  \033[31m✗\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '      %s\n' "$2"; }
+check() { local what="$1"; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+section() { printf '\n\033[1m━━ %s\033[0m\n' "$*"; }
+# Run the CLI with secrets on stdin: lt_s "NAME=value…" args…
+lt_s() { local sec="$1"; shift; printf '%b\n\n' "$sec" | "$LT" --stdin-secrets "$@"; }
+# One control-socket request (JSON in, JSON out).
+ctl() {
+    python3 -I - "$SOCK" "$1" <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n")
+buf = b""
+while not buf.endswith(b"\n"):
+    c = s.recv(65536)
+    if not c: break
+    buf += c
+print(buf.decode().strip())
+EOF
+}
+jget() { python3 -I -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    for k in sys.argv[1].split("."):
+        d = d[int(k)] if isinstance(d, list) else (d.get(k) if d is not None else None)
+    print(json.dumps(d) if isinstance(d,(dict,list)) else d)
+except Exception as e:
+    print("ERR")' "$1"; }
+# Wait until the running job (if any) is done; prints the final status.
+wait_job() {
+    local st
+    for _ in $(seq 1 120); do
+        st=$(ctl '{"cmd":"status"}')
+        case "$(echo "$st" | jget data.job)" in
+            None) echo "$st"; return 0 ;;
+            ERR) echo "$st"; return 1 ;;
+        esac
+        sleep 0.5
+    done
+    echo "$st"
+    return 1
+}
+
+section "Secrets over stdin and JSON output"
+mkdir -p "$W/src/docs" "$W/src/more"
+echo "hello" >"$W/src/docs/a.txt"
+head -c 2500000 /dev/urandom >"$W/src/docs/b.bin"
+seq 1 50000 >"$W/src/more/c.txt"
+INIT=$(lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive" --blob-size 1MiB --kdf-memory-mib 8 --parity 4+2 2>"$W/init.err")
+check "init --json works with the passphrase on stdin" [ -n "$(echo "$INIT" | jget vault_id)" ]
+WORDS=$(echo "$INIT" | jget words)
+check "it returns the 24 recovery words to the caller" [ "$(echo "$WORDS" | wc -w | tr -d ' ')" = 24 ]
+check "no recovery word is written to any file on this Mac" bash -c "! grep -rqF '$WORDS' '$W/home'"
+check "the passphrase is not in any file either" bash -c "! grep -rqF '$PW' '$W/home'"
+VJ=$("$LT" --json vaults)
+check "vaults --json lists the vault, not mounted, no quick unlock" \
+    [ "$(echo "$VJ" | jget vaults.0.quick_unlock)" = False ] && [ "$(echo "$VJ" | jget vaults.0.mounted)" = None ]
+check "drive status --json answers without Drive set up" [ "$(LOCKTIGHT_HOME="$W/home" "$LT" --json drive status | jget configured)" != "" ]
+lt_s "PASSPHRASE=$PW" put "$W/src/docs" -y >/dev/null 2>&1
+check "a write with the passphrase on stdin works" [ $? -eq 0 ]
+lt_s "PASSPHRASE=wrong passphrase" ls / >/dev/null 2>"$W/err"
+check "a wrong passphrase on stdin is refused" grep -q "wrong passphrase" "$W/err"
+
+section "Quick unlock (the key the app keeps behind Touch ID)"
+lt_s "PASSPHRASE=nope nope nope" --json quick-unlock enable >/dev/null 2>&1
+check "enabling needs the right passphrase" [ $? -ne 0 ]
+QK=$(lt_s "PASSPHRASE=$PW" --json quick-unlock enable | jget quick_key)
+check "enable returns a 256-bit key" [ "${#QK}" = 64 ]
+check "the key is not stored on this Mac" bash -c "! grep -rqF '$QK' '$W/home'"
+check "status says on" [ "$("$LT" --json quick-unlock status | jget enabled)" = True ]
+check "the key unlocks the vault without the passphrase" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets ls / | grep -q docs"
+BADK=$(printf '%064d' 7)
+lt_s "QUICK_KEY=$BADK" ls / >/dev/null 2>"$W/err"
+check "a wrong key is refused" grep -q "wrong passphrase" "$W/err"
+lt_s "PASSPHRASE=$PW\nNEW_PASSPHRASE=$PW and more" passwd --kdf-memory-mib 8 >/dev/null 2>&1
+check "after a passphrase change the key still works" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets ls / | grep -q docs"
+lt_s "PASSPHRASE=$PW and more\nNEW_PASSPHRASE=$PW" passwd --kdf-memory-mib 8 >/dev/null 2>&1
+"$LT" quick-unlock disable >/dev/null
+lt_s "QUICK_KEY=$QK" ls / >/dev/null 2>&1
+check "after disable the key no longer works" [ $? -ne 0 ]
+check "the passphrase still does" bash -c "printf 'PASSPHRASE=$PW\n\n' | '$LT' --stdin-secrets ls / | grep -q docs"
+QK=$(lt_s "PASSPHRASE=$PW" --json quick-unlock enable | jget quick_key)
+
+lt_s "PASSPHRASE=$PW" rm /docs/a.txt /docs/b.bin -y >/dev/null 2>&1
+
+section "App-mode mount (hidden from Finder) unlocked with the quick key"
+mkfifo "$W/in"
+"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in" >"$W/events" 2>"$W/mount.err" &
+MPID=$!
+exec 3>"$W/in"
+printf 'QUICK_KEY=%s\n\n' "$QK" >&3
+for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events" 2>/dev/null && break; sleep 0.5; done
+check "it reports a mounted event as JSON" grep -q '"event":"mounted"' "$W/events"
+SOCK=$(head -1 "$W/events" | jget socket)
+check "the macOS mount table shows it" bash -c "mount | grep -q ' on $MNT '"
+ST=$(ctl '{"cmd":"status"}')
+check "status over the socket: no job running" [ "$(echo "$ST" | jget data.job)" = None ]
+check "vaults --json now shows it mounted" [ "$("$LT" --json vaults | jget vaults.0.mounted.pid)" = "$MPID" ]
+lt_s "PASSPHRASE=$PW" put "$W/src/more" -y >/dev/null 2>"$W/err"
+check "the CLI refuses a direct write while the app's mount holds the vault" [ $? -ne 0 ]
+
+section "Upload from this Mac through the mount (the app's drop zone)"
+P=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/more\"],\"dest\":\"/\"}")
+check "upload_plan returns the Pre-Flight Diff" bash -c "echo '$P' | grep -q 'c.txt'"
+TOK=$(echo "$P" | jget data.token)
+R=$(ctl '{"cmd":"upload","token":12345}')
+check "a wrong token is refused" [ "$(echo "$R" | jget ok)" = False ]
+R=$(ctl "{\"cmd\":\"upload\",\"token\":$TOK}")
+check "the right token starts the upload in the background" [ "$(echo "$R" | jget data.started)" = True ]
+ST=$(wait_job)
+check "the upload finishes and reports 1 file" [ "$(echo "$ST" | jget data.last_job.ok)" = True ] && [ "$(echo "$ST" | jget data.last_job.data.files)" = 1 ]
+R=$(ctl "{\"cmd\":\"upload\",\"token\":$TOK}")
+check "the same preview cannot run twice" [ "$(echo "$R" | jget ok)" = False ]
+
+section "Pause, continue and stop an upload (the app's buttons)"
+mkdir -p "$W/src/big"
+head -c 160000000 /dev/urandom >"$W/src/big/big.bin"
+# Each run starts the upload and presses the buttons from one process, on one status loop, so
+# the timing does not depend on how fast this script starts programs.
+drive_upload() {
+    python3 -I - "$SOCK" "$W/src/big" "$1" <<'EOF'
+import json, socket, sys, time
+def ctl(o):
+    s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+    s.sendall(json.dumps(o).encode() + b"\n")
+    buf = b""
+    while not buf.endswith(b"\n"):
+        c = s.recv(65536)
+        if not c: break
+        buf += c
+    return json.loads(buf)
+def job(): return ctl({"cmd": "status"})["data"]["job"]
+def until(f, secs=30):
+    t = time.time()
+    while time.time() - t < secs:
+        j = job()
+        if f(j): return j
+        time.sleep(0.01)
+    sys.exit("timed out")
+out = {}
+t = ctl({"cmd": "upload_plan", "paths": [sys.argv[2]], "dest": "/"})["data"]["token"]
+ctl({"cmd": "upload", "token": t})
+j = until(lambda j: j is None or (j["can_pause"] and j["bytes_uploaded"] > 2_000_000))
+out["could_pause"] = bool(j and j["can_pause"])
+out["pause_ok"] = ctl({"cmd": "upload_pause"})["ok"]
+a = until(lambda j: j is None or j["paused"])
+time.sleep(1)
+b = job()
+out["held"] = bool(a and b and b["paused"] and a["bytes_uploaded"] == b["bytes_uploaded"])
+out["sent_when_paused"] = b["bytes_uploaded"] if b else None
+out["lock_refused"] = not ctl({"cmd": "unmount"})["ok"]
+out["next_ok"] = ctl({"cmd": sys.argv[3]})["ok"]
+until(lambda j: j is None)
+d = ctl({"cmd": "status"})["data"]
+out["last"] = {k: d["last_job"].get(k) for k in ("kind", "ok", "stopped", "message")}
+out["late_ok"] = ctl({"cmd": "upload_pause"})["ok"]
+print(json.dumps(out))
+EOF
+}
+V0=$(ctl '{"cmd":"status"}' | jget data.vault_version)
+N0=$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')
+R=$(drive_upload upload_stop)
+check "a running upload can be paused" [ "$(echo "$R" | jget could_pause)" = True ] && [ "$(echo "$R" | jget pause_ok)" = True ]
+check "while paused, nothing is sent" [ "$(echo "$R" | jget held)" = True ]
+check "a paused upload keeps the vault unlocked" [ "$(echo "$R" | jget lock_refused)" = True ]
+check "stopping it is reported as stopped, not as a failure" [ "$(echo "$R" | jget last.stopped)" = True ]
+check "the vault did not change" [ "$(ctl '{"cmd":"status"}' | jget data.vault_version)" = "$V0" ]
+check "and nothing it sent is left on Drive" [ "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+R=$(drive_upload upload_resume)
+check "a paused upload continues and finishes" [ "$(echo "$R" | jget held)" = True ] && [ "$(echo "$R" | jget last.ok)" = True ]
+check "with no upload running, pausing is refused" [ "$(echo "$R" | jget late_ok)" = False ]
+
+section "Full Check through the mount: notice, pause and continue"
+for i in 1 2 3 4 5 6; do head -c 1500000 /dev/urandom >"$W/src/more/r$i.bin"; done
+P=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/more\"],\"dest\":\"/\"}")
+ctl "{\"cmd\":\"upload\",\"token\":$(echo "$P" | jget data.token)}" >/dev/null
+wait_job >/dev/null
+N=$(ctl '{"cmd":"check_plan"}')
+check "check_plan gives the data-use notice" bash -c "echo '$N' | grep -q 'This check downloads about'"
+ctl '{"cmd":"check_start","max_rate":2000000}' >/dev/null
+sleep 1.2
+R=$(ctl '{"cmd":"check_pause"}')
+check "a running check can be paused" [ "$(echo "$R" | jget data.pausing)" = True ]
+ST=$(wait_job)
+check "it stops as paused, not finished" [ "$(echo "$ST" | jget data.last_job.data.finished)" = False ]
+N=$(ctl '{"cmd":"check_plan"}')
+check "the next notice says it continues" [ "$(echo "$N" | jget data.resuming)" = True ]
+ctl '{"cmd":"check_start"}' >/dev/null
+ST=$(wait_job)
+check "continuing finishes it, clean" [ "$(echo "$ST" | jget data.last_job.data.finished)" = True ] && [ "$(echo "$ST" | jget data.last_job.data.clean)" = True ]
+R=$(ctl '{"cmd":"repair_plan"}')
+check "repair_plan on a healthy vault: nothing to do" [ "$(echo "$R" | jget data.empty)" = True ]
+
+section "Recently Deleted, Clean Up, What Google Sees, parity and passphrase through the mount"
+D=$(ctl '{"cmd":"deleted"}')
+check "deleted lists the two deleted files, newest first" \
+    [ "$(echo "$D" | jget data.items | python3 -I -c 'import json,sys; print(sorted(i["path"] for i in json.load(sys.stdin)))')" = "['/docs/a.txt', '/docs/b.bin']" ]
+R=$(ctl '{"cmd":"restore","path":"/docs/a.txt"}')
+check "restore brings one back" [ "$(echo "$R" | jget data.restored)" = /docs/a.txt ]
+check "and it leaves the list" [ "$(ctl '{"cmd":"deleted"}' | jget data.items.0.path)" = /docs/b.bin ]
+P=$(ctl '{"cmd":"cleanup_plan","repack":true}')
+check "cleanup_plan previews removing the deleted file for good" \
+    [ "$(echo "$P" | jget data.empty)" = False ] && [ "$(echo "$P" | jget data.purge_items)" = 1 ]
+check "and counts strays and other files it leaves alone" \
+    [ "$(echo "$P" | jget data.strays)" = 0 ] && [ "$(echo "$P" | jget data.foreign)" = 0 ]
+W0=$(ctl '{"cmd":"storage"}' | jget data.wasted_bytes)
+ctl '{"cmd":"cleanup","token":12345,"repack":true}' >/dev/null
+ST=$(wait_job)
+check "a wrong token is refused" [ "$(echo "$ST" | jget data.last_job.ok)" = False ]
+ctl "{\"cmd\":\"cleanup\",\"token\":$(echo "$P" | jget data.token),\"repack\":true}" >/dev/null
+ST=$(wait_job)
+check "Clean Up runs as a job and succeeds" [ "$(echo "$ST" | jget data.last_job.kind)" = cleanup ] && [ "$(echo "$ST" | jget data.last_job.ok)" = True ]
+check "nothing is left to restore" [ "$(ctl '{"cmd":"deleted"}' | jget data.items)" = "[]" ]
+S=$(ctl '{"cmd":"storage"}')
+check "storage counts no deleted files afterwards" [ "$(echo "$S" | jget data.deleted_files)" = 0 ]
+check "and no more wasted space than before" [ "$(echo "$S" | jget data.wasted_bytes)" -le "$W0" ]
+I=$(ctl '{"cmd":"inspect"}')
+check "inspect lists every file Google sees, each one decoded" \
+    [ "$(echo "$I" | python3 -I -c 'import json,sys,re; d=json.load(sys.stdin)["data"]["items"]; print(len(d)>3 and all(i["what"] and re.fullmatch(r"[0-9a-f-]{36}", i["name"]) for i in d))')" = True ]
+check "inspect says what each file is responsible for" \
+    [ "$(echo "$I" | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["data"]["items"]; print(all(i["kind"] and i["role"] for i in d) and any(i["kind"] in ("blob","tail") and i["files"] for i in d) and all(i["protects"] for i in d if i["kind"]=="parity"))')" = True ]
+LOCKTIGHT_HOME="$W/home2" lt_s "PASSPHRASE=Second-Vault-Pass9!" --json init --backend "local:$W/drive" --blob-size 1MiB --kdf-memory-mib 8 --parity 4+2 >/dev/null 2>&1
+I=$(ctl '{"cmd":"inspect"}')
+check "with a second vault in the folder, its files are labeled, not null" \
+    [ "$(echo "$I" | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["data"]["items"]; o=[i for i in d if not i["ours"]]; print(len(o)>0 and all(isinstance(i["what"],str) for i in d) and all(i["ours"] for i in d if i["what"]!="not this vault'"'"'s"))')" = True ]
+check "parity shows 4+2" [ "$(ctl '{"cmd":"parity"}' | jget data.m)" = 2 ]
+check "parity can be changed to 4+1" [ "$(ctl '{"cmd":"parity","set":"4+1"}' | jget data.m)" = 1 ]
+check "and back to 4+2" [ "$(ctl '{"cmd":"parity","set":"4+2"}' | jget data.m)" = 2 ]
+check "a bad parity value is refused" [ "$(ctl '{"cmd":"parity","set":"4+9"}' | jget ok)" = False ]
+check "passwd refuses a wrong current passphrase" [ "$(ctl '{"cmd":"passwd","current":"wrong","new":"Another-Pass-3!"}' | jget ok)" = False ]
+J=$(printf '{"cmd":"passwd","current":"%s","new":"weakpass"}' "$PW")
+check "passwd refuses a new one that breaks the rule" [ "$(ctl "$J" | jget ok)" = False ]
+J=$(printf '{"cmd":"passwd","current":"%s","new":"Another-Pass-3!"}' "$PW")
+check "passwd changes it" [ "$(ctl "$J" | jget data.changed)" = True ]
+J=$(printf '{"cmd":"passwd","current":"Another-Pass-3!","new":"%s"}' "$PW")
+check "the new passphrase unlocks (checked by changing it back)" [ "$(ctl "$J" | jget data.changed)" = True ]
+
+section "Locking"
+ctl '{"cmd":"check_start","max_rate":500000,"restart":true}' >/dev/null
+sleep 0.5
+R=$(ctl '{"cmd":"unmount"}')
+check "locking is refused while a job runs (no cut-off uploads or checks)" [ "$(echo "$R" | jget ok)" = False ]
+ctl '{"cmd":"check_pause"}' >/dev/null
+wait_job >/dev/null
+exec 3>&-
+for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.5; done
+check "closing the app's pipe locks: the mount process exits" bash -c "! kill -0 $MPID 2>/dev/null"
+check "and the volume is unmounted" bash -c "! mount | grep -q ' on $MNT '"
+check "the last event says why" grep -q '"reason":"app closed"' "$W/events"
+MPID=""
+check "the vault still verifies fully" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
+
+section "Memory of an open vault (full-size blobs and the real 1 GiB passphrase step)"
+# Whole MiB, as Activity Monitor counts it.
+mem() { footprint -p "$MPID" 2>/dev/null | python3 -I -c 'import re,sys
+m = re.search(r"Footprint: ([\d.]+) (\w+)", sys.stdin.read())
+print(int(float(m[1]) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[m[2]]) if m else 99999)'; }
+export LOCKTIGHT_HOME="$W/home3"
+MNT="$W/mnt3"
+mkdir -p "$W/src3" "$MNT"
+head -c 300000000 /dev/urandom >"$W/src3/big.bin"
+lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive3" >/dev/null 2>&1
+mkfifo "$W/in3"
+"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in3" >"$W/events3" 2>/dev/null &
+MPID=$!
+exec 3>"$W/in3"
+printf 'PASSPHRASE=%s\n\n' "$PW" >&3
+for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events3" 2>/dev/null && break; sleep 0.25; done
+SOCK=$(head -1 "$W/events3" | jget socket)
+sleep 1
+M=$(mem)
+check "unlocked and idle: $M MB (limit 25)" [ "$M" -le 25 ]
+TOK=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src3\"],\"dest\":\"/\"}" | jget data.token)
+ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
+check "a 300 MB upload succeeds" [ "$(wait_job | jget data.last_job.ok)" = True ]
+sleep 1
+M=$(mem)
+check "and leaves it at $M MB (limit 100)" [ "$M" -le 100 ]
+exec 3>&-
+for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
+MPID=""
+
+printf '\n\033[1m━━ Result: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -33,13 +33,22 @@ Go to **Google Auth Platform** (older consoles call it **APIs & Services → OAu
 3. **Data access → Add or remove scopes:** add
    `https://www.googleapis.com/auth/drive.file` ("See, edit, create, and delete only the
    specific Google Drive files you use with this app"). Do not add the broader `drive` scope.
-4. **Publish the app** (Audience → Publishing status → **Publish app** / "In production").
+4. **Choose: stay in Testing, or publish.**
 
-   This step matters. While an External app is in **Testing**, Google issues refresh tokens that
-   **expire after 7 days**, and LockTight would ask you to sign in again every week. `drive.file`
-   is a *non-sensitive* scope, so publishing needs no Google review. You may still see an
-   "unverified app" notice on the sign-in page. That is expected for a personal client: choose
-   *Advanced → Go to LockTight (unsafe)*. It is your own app.
+   *Testing (simplest, fine to start with):* nothing else to do, as long as your address is in
+   **Test users**. Google issues refresh tokens that **expire after 7 days** for External apps in
+   Testing, so about once a week LockTight reports `invalid_grant` and you run
+   `locktight drive login` again. Your vault and data are unaffected.
+
+   *In production (no weekly sign-in):* the **Publish app** button stays greyed out until the
+   **Branding** page has an app name, support email, **application home page** and
+   **privacy policy link**. Both links must be public pages on a domain listed under
+   **Authorized domains**, for example a free GitHub Pages site (`yourname.github.io`) or a
+   domain you own. Do **not** upload a logo: with a logo, Google requires verification. Without
+   one, and with only the non-sensitive `drive.file` scope, publishing needs no review. You may
+   still see an "unverified app" notice when signing in. Choose *Advanced → Go to LockTight*:
+   it is your own app. Tokens issued while in Testing keep their 7-day expiry, so run
+   `locktight drive login` once more after publishing.
 
 ## 4. Create the Desktop OAuth client
 
@@ -83,15 +92,27 @@ You choose a passphrase (it protects the key on this Mac only) and LockTight pri
 Mac, or if this Mac is lost. Your Drive then gets one visible folder:
 
 ```
-My Drive/LockTight/vault-<id>/
-    vault.json        public recovery key + master key sealed with ML-KEM-1024 + X25519
-    lock.json         which Mac currently holds the write lease
-    catalog/          encrypted, signed, size-padded catalog snapshots
-    blobs/00..ff/     encrypted blobs, every one exactly 256 MiB, random names
+My Drive/LockTight/
+    7f3c9a1e-…   256 MiB     encrypted blob
+    c41d0b77-…   1 MiB       encrypted catalog snapshot (or a larger power of two)
+    0e9b52f8-…   1 MiB       vault config, sealed to your recovery kit
+    a6d1e3c4-…   1 MiB       encrypted write lease
 ```
 
-Don't edit or move these files by hand. Moving them out of the folder makes them invisible to
-LockTight (`drive.file`). Deleting them destroys data.
+Google sees only random-looking names and sizes. Names, headers and contents are all encrypted,
+so only LockTight on your Mac can tell which file is which. `locktight inspect` shows the list
+as Google sees it, plus what each file is. You may move the `LockTight` folder elsewhere in your
+Drive, but don't rename it.
+
+The rest of your Drive is untouched: LockTight can only see the files it created (that is what
+`drive.file` means), and every one of them stays inside this one folder. Your ordinary files,
+folders and Google Docs keep working exactly as before.
+
+**If you use Google Drive for desktop:** in *Mirror files* mode it would download every 256 MiB
+blob to your Mac. Use *Stream files*, or exclude the `LockTight` folder from mirroring.
+
+Don't edit, rename or move the files inside it. A file moved out of the folder is invisible to
+LockTight, and deleting one destroys data.
 
 ## 7. Adding a second or replacement Mac
 
@@ -116,7 +137,8 @@ Drive.
 
 | Symptom | Cause / fix |
 |---|---|
-| `refreshing the Google access token failed (400) … invalid_grant` after a week | The app is still in **Testing**. Publish it (step 3.4), then run `locktight drive login` again. Tokens issued during Testing keep their 7-day expiry. |
+| `refreshing the Google access token failed (400) … invalid_grant` after a week | The app is in **Testing** (7-day tokens). Run `locktight drive login` again, or publish the app (step 3.4). |
+| *Google hasn't verified this app* on the sign-in page | Expected for your personal client. Choose **Continue** (or *Advanced → Go to LockTight*). |
 | `this is a web client` error on login | You downloaded a *Web application* client. Create a **Desktop app** client. |
 | `recover` says *no LockTight vaults found* | You're signed in with a client from a different Cloud project, or a different Google account. |
 | `lease held by install … for ~N more min` | Another Mac is writing (or crashed while writing). Wait, or pass `--force-unlock` if you are sure that Mac is gone. |

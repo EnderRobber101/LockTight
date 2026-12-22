@@ -9,13 +9,18 @@
 //!   file through the new layout and checks its SHA-512, and only then commits and deletes the old
 //!   blobs.
 
-use crate::backend::{ObjectInfo, ObjectKind, retry};
+use crate::backend::{ObjectInfo, retry};
 use crate::catalog::*;
 use crate::error::{Error, Result};
-use crate::format::{blob_name, parse_blob_name};
+use crate::format::blob_name;
+use crate::local_blob::LocalBlob;
+use crate::names::ObjectName;
 use crate::packer::{EncodedChunk, PackItem, PackOutput, PackSource, Packer};
 use crate::preflight::{BlobChange, ChangeSet, FileChange, fmt_bytes};
-use crate::reader::{ChunkCallback, ChunkRef, ReadFile, VerifySink, chunks_of, read_files, stream_chunks};
+use crate::reader::{
+    ChunkCallback, ChunkRef, ReadFile, VerifySink, chunks_of, read_files, stream_chunks,
+};
+use crate::stripes::ParityRemovalCost;
 use crate::vault::{Vault, hex_sha};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -26,7 +31,53 @@ pub struct GcPlan {
     pub purge: Vec<i64>,
     pub blobs: Vec<[u8; 16]>,
     pub orphans: Vec<ObjectInfo>,
+    /// Other leftovers of this vault that nothing uses, moved to the provider's trash rather
+    /// than deleted: second copies under one name, uploads of an unexpected size, file lists
+    /// past the retention.
+    pub strays: Vec<Stray>,
+    /// Files in the folder this vault's keys can't name (other vaults, backups, the user's own
+    /// files). Clean Up never touches them; counted so the preview can say so.
+    pub foreign: usize,
+    pub parity: ParityRemovalCost,
     pub changes: ChangeSet,
+}
+
+/// Why a stray is left over, and so how it is checked again before it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrayKind {
+    /// A second file under the name of a blob or parity file the catalog records with another id.
+    Duplicate,
+    /// This vault's name for a blob or parity object, unknown to the catalog, and not the size of
+    /// a whole upload.
+    OddSize,
+    /// A file list older than the ones kept.
+    OldSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stray {
+    pub object: ObjectInfo,
+    pub kind: StrayKind,
+}
+
+impl Stray {
+    pub fn detail(&self) -> &'static str {
+        match self.kind {
+            StrayKind::Duplicate => {
+                "second copy under the same name (Drive allows that); the vault uses the other one"
+            }
+            StrayKind::OddSize => "leftover of an unexpected size that the vault doesn't use",
+            StrayKind::OldSnapshot => "old copy of the file list, past the ones kept",
+        }
+    }
+}
+
+/// What `classify_leftovers` found in the folder.
+#[derive(Clone, Debug, Default)]
+pub struct Leftovers {
+    pub orphans: Vec<ObjectInfo>,
+    pub strays: Vec<Stray>,
+    pub foreign: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -34,6 +85,8 @@ pub struct GcReport {
     pub purged_nodes: usize,
     pub blobs_deleted: usize,
     pub orphans_deleted: usize,
+    /// Strays moved to the provider's trash.
+    pub strays_trashed: usize,
     pub version: u64,
 }
 
@@ -41,6 +94,8 @@ pub struct GcReport {
 pub struct DefragPlan {
     pub version: u64,
     pub sources: Vec<[u8; 16]>,
+    /// Sources that hold nothing else once the planned chunks move (deleted afterwards).
+    pub freed: Vec<[u8; 16]>,
     /// Chunks to relocate, already in Locality-First Best-Fit order.
     pub chunks: Vec<(i64, ChunkRef)>,
     pub bytes: u64,
@@ -61,12 +116,17 @@ pub struct DefragReport {
 /// largest one that still fits whole in the current blob; if none fits, the next folder in path
 /// order is placed and split across the boundary.
 pub fn best_fit_order(groups: &[(String, u64)], capacity: u64) -> Vec<usize> {
-    let mut by_size: BTreeSet<(u64, usize)> = groups.iter().enumerate().map(|(i, g)| (g.1, i)).collect();
+    let mut by_size: BTreeSet<(u64, usize)> =
+        groups.iter().enumerate().map(|(i, g)| (g.1, i)).collect();
     let mut by_path: BTreeSet<usize> = (0..groups.len()).collect();
     let mut space = capacity;
     let mut order = Vec::with_capacity(groups.len());
     while let Some(&first) = by_path.iter().next() {
-        let pick = by_size.range(..=(space, usize::MAX)).next_back().map(|&(_, i)| i).unwrap_or(first);
+        let pick = by_size
+            .range(..=(space, usize::MAX))
+            .next_back()
+            .map(|&(_, i)| i)
+            .unwrap_or(first);
         by_size.remove(&(groups[pick].1, pick));
         by_path.remove(&pick);
         order.push(pick);
@@ -85,6 +145,17 @@ impl Vault {
     // ============================================================================ GC
 
     pub async fn plan_gc(&mut self, older_than_secs: Option<i64>) -> Result<GcPlan> {
+        self.plan_gc_with(older_than_secs, false).await
+    }
+
+    /// `keep_dead`: leave empty blobs on Drive when taking them out of their parity group would
+    /// mean downloading them. They are removed for free once every blob in the group is empty,
+    /// or by the next `defrag`. Trades Drive space for no downloads.
+    pub async fn plan_gc_with(
+        &mut self,
+        older_than_secs: Option<i64>,
+        keep_dead: bool,
+    ) -> Result<GcPlan> {
         let cutoff = now_unix() - older_than_secs.unwrap_or(0);
         let purge_nodes = self.catalog.soft_deleted_before(cutoff)?;
         let conn = self.catalog.conn();
@@ -107,7 +178,27 @@ impl Vault {
         drop(st);
         conn.execute_batch("DELETE FROM gc_purge;")?;
 
+        let mut kept_dead = 0usize;
+        let blob_ids = if keep_dead {
+            let mut keep = HashSet::new();
+            for (stripe_id, leaving) in self.group_by_stripe(&blob_ids)? {
+                if leaving.len() < self.catalog.stripe_members(stripe_id)?.len() {
+                    keep.extend(leaving.into_iter().map(|(b, _)| b));
+                }
+            }
+            kept_dead = keep.len();
+            blob_ids.into_iter().filter(|b| !keep.contains(b)).collect()
+        } else {
+            blob_ids
+        };
+
         let mut changes = ChangeSet::new("garbage collection");
+        if kept_dead > 0 {
+            changes.notes.push(format!(
+                "{kept_dead} empty blob(s) stay on Drive ({}) so nothing is downloaded; they go once their whole parity group is empty, or with the next defrag",
+                fmt_bytes(kept_dead as u64 * self.geometry.blob_size)
+            ));
+        }
         for n in &purge_nodes {
             if n.node_type != NodeType::Dir {
                 changes.purged.push(FileChange {
@@ -122,34 +213,162 @@ impl Vault {
             changes.blobs_deleted.push(BlobChange {
                 blob: blob_name(id),
                 live_bytes: 0,
-                detail: format!("{} with no remaining referenced data", if b.state == BlobState::ActiveTail { "active tail" } else { "sealed blob" }),
+                detail: format!(
+                    "{} with no remaining referenced data",
+                    if b.state == BlobState::ActiveTail {
+                        "active tail"
+                    } else {
+                        "sealed blob"
+                    }
+                ),
             });
         }
-        // Orphans: blobs on the backend that the catalog does not know about.
-        let known: HashSet<[u8; 16]> = self.catalog.blobs()?.into_iter().map(|b| b.blob_id).collect();
-        let remote = retry(&self.settings.retry, "list blobs", || self.backend.list(ObjectKind::Blob)).await?;
-        let orphans: Vec<ObjectInfo> =
-            remote.into_iter().filter(|o| parse_blob_name(&o.name).map(|id| !known.contains(&id)).unwrap_or(false)).collect();
-        for o in &orphans {
+        // One listing of the folder for orphans and strays. Only names this vault's own key
+        // made (and nothing else in the folder) can be either.
+        let found = self.classify_leftovers().await?;
+        for o in &found.orphans {
+            let parity = matches!(
+                self.keys.names().decode(&o.name),
+                Some(ObjectName::Parity(_))
+            );
             changes.blobs_deleted.push(BlobChange {
                 blob: o.name.clone(),
                 live_bytes: 0,
-                detail: "orphan (not in the catalog; left by an interrupted upload)".into(),
+                detail: if parity {
+                    "orphan parity (not in the catalog; left by an interrupted upload)".into()
+                } else {
+                    "orphan (not in the catalog; left by an interrupted upload)".into()
+                },
             });
         }
-        let freed = (blob_ids.len() + orphans.len()) as u64 * self.geometry.blob_size;
+        for st in &found.strays {
+            changes.blobs_deleted.push(BlobChange {
+                blob: st.object.name.clone(),
+                live_bytes: 0,
+                detail: format!("{} (moved to the trash)", st.detail()),
+            });
+        }
+        if found.foreign > 0 {
+            changes.notes.push(format!(
+                "{} other file(s) in the folder aren't this vault's (another vault, a backup or your own files) and are left alone",
+                found.foreign
+            ));
+        }
+        let orphans = found.orphans;
+        let strays = found.strays;
+        let foreign = found.foreign;
+        let parity = self.parity_removal_cost(&blob_ids)?;
+        changes.notes.extend(parity.notes());
+        let freed = (blob_ids.len() + orphans.len()) as u64 * self.geometry.blob_size
+            + strays.iter().map(|s| s.object.size).sum::<u64>()
+            + parity.freed_bytes;
         if freed > 0 {
-            changes.notes.push(format!("frees {} of Drive storage", fmt_bytes(freed)));
+            changes
+                .notes
+                .push(format!("frees {} of Drive storage", fmt_bytes(freed)));
         }
         if !changes.purged.is_empty() {
-            changes.notes.push("purged files can no longer be restored with `undelete`".into());
+            changes
+                .notes
+                .push("purged files can no longer be restored with `undelete`".into());
         }
-        Ok(GcPlan { version: self.version(), purge: purge_nodes.iter().map(|n| n.node_id).collect(), blobs: blob_ids, orphans, changes })
+        Ok(GcPlan {
+            version: self.version(),
+            purge: purge_nodes.iter().map(|n| n.node_id).collect(),
+            blobs: blob_ids,
+            orphans,
+            strays,
+            foreign,
+            parity,
+            changes,
+        })
+    }
+
+    /// Sort the folder's files into orphans (whole uploads nothing records: deleted), strays
+    /// (other unused leftovers: trashed) and files of others (left alone). Lease, settings and
+    /// the recovery-sealed config are never either, nor is anything the catalog records.
+    pub(crate) async fn classify_leftovers(&self) -> Result<Leftovers> {
+        let names = self.keys.names();
+        let listing = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        let blob_ids: HashMap<[u8; 16], String> = self
+            .catalog
+            .blobs()?
+            .into_iter()
+            .map(|b| (b.blob_id, b.drive_file_id))
+            .collect();
+        let parity_ids: HashMap<[u8; 16], String> = self
+            .catalog
+            .all_parity()?
+            .into_iter()
+            .map(|r| (r.object_id, r.drive_file_id))
+            .collect();
+        let queued: HashSet<String> = self.catalog.pending_deletes()?.into_iter().collect();
+        let present: HashSet<&str> = listing.iter().map(|o| o.id.as_str()).collect();
+        let blob_size = self.geometry.blob_size;
+        let version = self.version();
+        let keep_from = version.saturating_sub(self.settings.snapshot_retention.max(1) as u64 - 1);
+        let cfg = crate::names::config_name(&self.config.recovery_public);
+        let mut out = Leftovers::default();
+        for o in &listing {
+            if o.name == cfg {
+                continue;
+            }
+            let Some(name) = names.decode(&o.name) else {
+                out.foreign += 1;
+                continue;
+            };
+            if queued.contains(&o.id) {
+                continue;
+            }
+            // A second copy counts only while the copy the catalog records is there too: if it
+            // isn't, Check & Repair deals with it and nothing here is touched.
+            let duplicate =
+                |recorded: &String| recorded != &o.id && present.contains(recorded.as_str());
+            let stray = match name {
+                ObjectName::Blob(id) => match blob_ids.get(&id) {
+                    Some(rec) if duplicate(rec) => Some(StrayKind::Duplicate),
+                    Some(_) => None,
+                    None if o.size == blob_size => {
+                        out.orphans.push(o.clone());
+                        None
+                    }
+                    None => Some(StrayKind::OddSize),
+                },
+                ObjectName::Parity(id) => match parity_ids.get(&id) {
+                    Some(rec) if duplicate(rec) => Some(StrayKind::Duplicate),
+                    Some(_) => None,
+                    None if o.size == blob_size => {
+                        out.orphans.push(o.clone());
+                        None
+                    }
+                    None => Some(StrayKind::OddSize),
+                },
+                ObjectName::Snapshot(v)
+                    if v < keep_from && self.state.uploaded_version >= version =>
+                {
+                    Some(StrayKind::OldSnapshot)
+                }
+                _ => None,
+            };
+            if let Some(kind) = stray {
+                out.strays.push(Stray {
+                    object: o.clone(),
+                    kind,
+                });
+            }
+        }
+        out.orphans.sort_by(|a, b| a.name.cmp(&b.name));
+        out.strays.sort_by(|a, b| a.object.name.cmp(&b.object.name));
+        Ok(out)
     }
 
     pub async fn execute_gc(&mut self, plan: GcPlan) -> Result<GcReport> {
+        let _awake = crate::power::stay_awake();
         if plan.changes.is_empty() {
-            return Ok(GcReport { version: self.version(), ..Default::default() });
+            return Ok(GcReport {
+                version: self.version(),
+                ..Default::default()
+            });
         }
         self.begin_write().await?;
         let r = self.execute_gc_inner(plan).await;
@@ -162,6 +381,29 @@ impl Vault {
     async fn execute_gc_inner(&mut self, plan: GcPlan) -> Result<GcReport> {
         self.check_plan_version(plan.version)?;
         let mut version = self.version();
+        // Blobs that leave a stripe are folded out of its parity first (uploaded under fresh
+        // names); the commit below switches to the new parity together with the deletions.
+        let leaving = self.members_among(&plan.blobs)?;
+        let mut ptxn = None;
+        let mut uploaded = Vec::new();
+        if !leaving.is_empty() {
+            self.progress.set_phase("updating parity");
+            let mut t = self.parity_txn()?;
+            let r = async {
+                self.unfold_members(&mut t, &leaving).await?;
+                self.upload_parity(&t).await
+            }
+            .await;
+            match r {
+                Ok(u) => uploaded = u,
+                Err(e) => {
+                    t.discard();
+                    return Err(e);
+                }
+            }
+            ptxn = Some(t);
+        }
+        let mut stripe_ids = HashMap::new();
         if !plan.purge.is_empty() || !plan.blobs.is_empty() {
             self.txn_begin()?;
             let res = (|| -> Result<bool> {
@@ -171,12 +413,17 @@ impl Vault {
                 }
                 for id in &plan.blobs {
                     if self.catalog.referenced_bytes(id)? != 0 {
-                        return Err(Error::Integrity("a blob scheduled for GC is still referenced".into()));
+                        return Err(Error::Integrity(
+                            "a blob scheduled for GC is still referenced".into(),
+                        ));
                     }
                     if self.catalog.blob(id)?.map(|b| b.state) == Some(BlobState::ActiveTail) {
                         tail = true;
                     }
                     self.catalog.set_blob_state(id, BlobState::PendingGc)?;
+                }
+                if let Some(t) = &ptxn {
+                    stripe_ids = self.apply_parity(t, &uploaded, &[])?;
                 }
                 Ok(tail)
             })();
@@ -187,24 +434,74 @@ impl Vault {
                 }
                 Err(e) => {
                     self.txn_rollback();
+                    self.delete_new_parity(&uploaded).await;
+                    if let Some(t) = ptxn {
+                        t.discard();
+                    }
                     return Err(e);
                 }
             };
+            if let Some(t) = ptxn.take() {
+                self.finish_parity(t, &stripe_ids, &uploaded)?;
+            }
             if tail_dropped {
                 self.clear_tail_cache()?;
             }
             self.upload_snapshot().await?;
         }
         // Orphans: delete only those shown in the plan and still unknown to the catalog.
-        let known: HashSet<[u8; 16]> = self.catalog.blobs()?.into_iter().map(|b| b.blob_id).collect();
+        let known: HashSet<[u8; 16]> = self
+            .catalog
+            .blobs()?
+            .into_iter()
+            .map(|b| b.blob_id)
+            .collect();
+        let known_parity: HashSet<[u8; 16]> = self
+            .catalog
+            .all_parity()?
+            .into_iter()
+            .map(|r| r.object_id)
+            .collect();
         let mut orphans_deleted = 0;
         for o in &plan.orphans {
-            if parse_blob_name(&o.name).map(|id| !known.contains(&id)).unwrap_or(false) {
-                retry(&self.settings.retry, "delete orphan", || self.backend.delete(&o.id)).await?;
+            let orphan = match self.keys.names().decode(&o.name) {
+                Some(ObjectName::Blob(id)) => !known.contains(&id),
+                Some(ObjectName::Parity(id)) => !known_parity.contains(&id),
+                _ => false,
+            };
+            if orphan {
+                retry(&self.settings.retry, "delete orphan", || {
+                    self.backend.delete(&o.id)
+                })
+                .await?;
                 orphans_deleted += 1;
             }
         }
-        Ok(GcReport { purged_nodes: plan.purge.len(), blobs_deleted: plan.blobs.len(), orphans_deleted, version })
+        // Strays: only those shown in the plan that are still strays now, to the trash.
+        let mut strays_trashed = 0;
+        if !plan.strays.is_empty() {
+            let now: HashSet<String> = self
+                .classify_leftovers()
+                .await?
+                .strays
+                .into_iter()
+                .map(|s| s.object.id)
+                .collect();
+            for st in plan.strays.iter().filter(|s| now.contains(&s.object.id)) {
+                retry(&self.settings.retry, "move to trash", || {
+                    self.backend.trash(&st.object.id)
+                })
+                .await?;
+                strays_trashed += 1;
+            }
+        }
+        Ok(GcReport {
+            purged_nodes: plan.purge.len(),
+            blobs_deleted: plan.blobs.len(),
+            orphans_deleted,
+            strays_trashed,
+            version,
+        })
     }
 
     // ============================================================================ defrag
@@ -251,7 +548,14 @@ impl Vault {
             None => vec![],
         };
         if sources.is_empty() && path_nodes.is_empty() {
-            return Ok(DefragPlan { version: self.version(), sources, chunks: vec![], bytes: 0, changes });
+            return Ok(DefragPlan {
+                version: self.version(),
+                sources,
+                freed: vec![],
+                chunks: vec![],
+                bytes: 0,
+                changes,
+            });
         }
         // Always fold the Active Tail in: it is local, so this costs no download and compacts it.
         if let Some(t) = self.catalog.active_tail()? {
@@ -264,10 +568,17 @@ impl Vault {
         }
         let source_set: HashSet<[u8; 16]> = sources.iter().copied().collect();
         for s in &sources {
-            let nodes: BTreeSet<i64> = self.catalog.extents_in_blob(s)?.iter().map(|e| e.node_id).collect();
+            let nodes: BTreeSet<i64> = self
+                .catalog
+                .extents_in_blob(s)?
+                .iter()
+                .map(|e| e.node_id)
+                .collect();
             for n in nodes {
                 for c in chunks_for(n, &self.catalog)? {
-                    if c.pieces.iter().any(|p| source_set.contains(&p.blob_id)) && seen.insert((n, c.file_offset)) {
+                    if c.pieces.iter().any(|p| source_set.contains(&p.blob_id))
+                        && seen.insert((n, c.file_offset))
+                    {
                         wanted.push((n, c));
                     }
                 }
@@ -285,7 +596,10 @@ impl Vault {
         let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
         let mut node_name: HashMap<i64, String> = HashMap::new();
         for (i, (n, _)) in wanted.iter().enumerate() {
-            let node = self.catalog.node(*n)?.ok_or_else(|| Error::Integrity(format!("dangling node {n}")))?;
+            let node = self
+                .catalog
+                .node(*n)?
+                .ok_or_else(|| Error::Integrity(format!("dangling node {n}")))?;
             let pid = node.parent_id.unwrap_or(ROOT_ID);
             let pp = match parent_path.get(&pid) {
                 Some(p) => p.clone(),
@@ -309,7 +623,12 @@ impl Vault {
         }
         let sizes: Vec<(String, u64)> = group_list
             .iter()
-            .map(|(p, idxs)| (p.clone(), idxs.iter().map(|&i| wanted[i].1.stored_len()).sum()))
+            .map(|(p, idxs)| {
+                (
+                    p.clone(),
+                    idxs.iter().map(|&i| wanted[i].1.stored_len()).sum(),
+                )
+            })
             .collect();
         let order = best_fit_order(&sizes, cap);
         let mut slots: Vec<Option<(i64, ChunkRef)>> = wanted.into_iter().map(Some).collect();
@@ -321,6 +640,22 @@ impl Vault {
         }
         let bytes: u64 = chunks.iter().map(|(_, c)| c.stored_len()).sum();
         let files: HashSet<i64> = chunks.iter().map(|(n, _)| *n).collect();
+        // Sources left with no referenced bytes once the planned chunks move out.
+        let mut moving: HashMap<[u8; 16], u64> = HashMap::new();
+        for (_, c) in &chunks {
+            for p in &c.pieces {
+                *moving.entry(p.blob_id).or_default() += p.compressed_len;
+            }
+        }
+        let mut freed = Vec::new();
+        for s in &sources {
+            if self.catalog.referenced_bytes(s)? == moving.get(s).copied().unwrap_or(0) {
+                freed.push(*s);
+            }
+        }
+        changes
+            .notes
+            .extend(self.parity_removal_cost(&freed)?.notes());
         for s in &sources {
             changes.blobs_deleted.push(BlobChange {
                 blob: blob_name(s),
@@ -336,12 +671,23 @@ impl Vault {
             group_list.len(),
             bytes.div_ceil(cap).max(1)
         ));
-        Ok(DefragPlan { version: self.version(), sources, chunks, bytes, changes })
+        Ok(DefragPlan {
+            version: self.version(),
+            sources,
+            freed,
+            chunks,
+            bytes,
+            changes,
+        })
     }
 
     pub async fn execute_defrag(&mut self, plan: DefragPlan) -> Result<DefragReport> {
+        let _awake = crate::power::stay_awake();
         if plan.changes.is_empty() {
-            return Ok(DefragReport { version: self.version(), ..Default::default() });
+            return Ok(DefragReport {
+                version: self.version(),
+                ..Default::default()
+            });
         }
         self.begin_write().await?;
         let r = self.execute_defrag_inner(plan).await;
@@ -364,18 +710,25 @@ impl Vault {
             tokio::runtime::Handle::current(),
             self.progress.clone(),
         );
+        packer.set_parity(self.begin_parity(true)?);
         // Stream the relocation in batches of about one blob of stored data.
         let batch_limit = self.geometry.capacity();
         let mut start = 0;
         while start < plan.chunks.len() {
             let mut end = start;
             let mut acc = 0u64;
-            while end < plan.chunks.len() && (acc == 0 || acc + plan.chunks[end].1.stored_len() <= batch_limit) {
+            while end < plan.chunks.len()
+                && (acc == 0 || acc + plan.chunks[end].1.stored_len() <= batch_limit)
+            {
                 acc += plan.chunks[end].1.stored_len();
                 end += 1;
             }
-            let batch: Vec<ChunkRef> = plan.chunks[start..end].iter().map(|(_, c)| c.clone()).collect();
-            let collected: Arc<Mutex<Vec<Option<Vec<u8>>>>> = Arc::new(Mutex::new(vec![None; batch.len()]));
+            let batch: Vec<ChunkRef> = plan.chunks[start..end]
+                .iter()
+                .map(|(_, c)| c.clone())
+                .collect();
+            let collected: Arc<Mutex<Vec<Option<Vec<u8>>>>> =
+                Arc::new(Mutex::new(vec![None; batch.len()]));
             let col = collected.clone();
             let cb: ChunkCallback = Box::new(move |i, bytes| {
                 col.lock().unwrap()[i] = Some(bytes.to_vec());
@@ -414,9 +767,10 @@ impl Vault {
             .map_err(|e| Error::Backend(e.to_string()))??;
             start = end;
         }
-        let out: PackOutput = tokio::task::spawn_blocking(move || packer.finish())
+        let mut out: PackOutput = tokio::task::spawn_blocking(move || packer.finish())
             .await
             .map_err(|e| Error::Backend(e.to_string()))??;
+        let mut ptxn = out.parity.take();
 
         self.progress.set_phase("verifying");
         self.txn_begin()?;
@@ -433,7 +787,10 @@ impl Vault {
         let verify = async {
             let mut files = Vec::new();
             for n in &affected {
-                let node = self.catalog.node(*n)?.ok_or_else(|| Error::Integrity(format!("node {n} vanished")))?;
+                let node = self
+                    .catalog
+                    .node(*n)?
+                    .ok_or_else(|| Error::Integrity(format!("node {n} vanished")))?;
                 if node.node_type == NodeType::File {
                     files.push(ReadFile {
                         key: node.node_id as u64,
@@ -443,7 +800,12 @@ impl Vault {
                     });
                 }
             }
-            let extra = out.tail.as_ref().map(|(i, pt)| (out.blobs[*i].blob_id, Arc::new(pt.clone())));
+            let extra = out.tail.as_ref().map(|(i, pt)| {
+                (
+                    out.blobs[*i].blob_id,
+                    Arc::new(LocalBlob::Memory(pt.clone())),
+                )
+            });
             let ctx = self.read_ctx(extra)?;
             let n = files.len();
             let sink = read_files(&ctx, files, VerifySink::default()).await?;
@@ -464,13 +826,66 @@ impl Vault {
                 return Err(e);
             }
         };
+        // Freed sources leave their stripes; then the new parity is uploaded and recorded in
+        // the same commit as the new layout.
+        let parity = async {
+            let freed: Vec<[u8; 16]> = self
+                .catalog
+                .blobs_in_state(BlobState::PendingGc)?
+                .into_iter()
+                .map(|b| b.blob_id)
+                .filter(|b| plan.sources.contains(b))
+                .collect();
+            let leaving = self.members_among(&freed)?;
+            if !leaving.is_empty() && ptxn.is_none() {
+                ptxn = Some(self.parity_txn()?);
+            }
+            let Some(t) = ptxn.as_mut() else {
+                return Ok((Vec::new(), HashMap::new()));
+            };
+            if !leaving.is_empty() {
+                self.progress.set_phase("updating parity");
+                self.unfold_members(t, &leaving).await?;
+            }
+            if !t.any_changes() {
+                return Ok((Vec::new(), HashMap::new()));
+            }
+            let uploaded = self.upload_parity(t).await?;
+            let new_ids: Vec<[u8; 16]> = out.blobs.iter().map(|b| b.blob_id).collect();
+            match self.apply_parity(t, &uploaded, &new_ids) {
+                Ok(ids) => Ok((uploaded, ids)),
+                Err(e) => {
+                    self.delete_new_parity(&uploaded).await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
+        let (uploaded, stripe_ids) = match parity {
+            Ok(x) => x,
+            Err(e) => {
+                self.txn_rollback();
+                self.delete_blobs(&out).await;
+                if let Some(t) = ptxn {
+                    t.discard();
+                }
+                return Err(e);
+            }
+        };
         let version = match self.txn_commit() {
             Ok(v) => v,
             Err(e) => {
                 self.delete_blobs(&out).await;
+                self.delete_new_parity(&uploaded).await;
+                if let Some(t) = ptxn {
+                    t.discard();
+                }
                 return Err(e);
             }
         };
+        if let Some(t) = ptxn {
+            self.finish_parity(t, &stripe_ids, &uploaded)?;
+        }
         if out.tail.is_some() {
             self.set_tail_after_pack(&out)?;
         } else if old_tail.is_some() {
@@ -502,20 +917,26 @@ impl Vault {
         let mut moved_ranges: HashMap<i64, Vec<(u64, u64)>> = HashMap::new();
         for (n, c) in &plan.chunks {
             relocated.entry(*n).or_default().insert(c.file_offset);
-            moved_ranges.entry(*n).or_default().push((c.file_offset, c.uncompressed_len));
+            moved_ranges
+                .entry(*n)
+                .or_default()
+                .push((c.file_offset, c.uncompressed_len));
         }
         let mut new_by_node: HashMap<i64, Vec<ExtentRow>> = HashMap::new();
         for pe in &out.extents {
-            new_by_node.entry(pe.key as i64).or_default().push(ExtentRow {
-                node_id: pe.key as i64,
-                extent_index: 0,
-                blob_id: ids[pe.blob_index],
-                blob_offset: pe.blob_offset,
-                compressed_len: pe.stored_len,
-                uncompressed_len: pe.uncompressed_len,
-                compression: pe.compression,
-                file_offset: pe.file_offset,
-            });
+            new_by_node
+                .entry(pe.key as i64)
+                .or_default()
+                .push(ExtentRow {
+                    node_id: pe.key as i64,
+                    extent_index: 0,
+                    blob_id: ids[pe.blob_index],
+                    blob_offset: pe.blob_offset,
+                    compressed_len: pe.stored_len,
+                    uncompressed_len: pe.uncompressed_len,
+                    compression: pe.compression,
+                    file_offset: pe.file_offset,
+                });
         }
         let mut affected: Vec<i64> = relocated.keys().copied().collect();
         affected.sort_unstable();
@@ -529,9 +950,16 @@ impl Vault {
             // The packer may split an uncompressed chunk at a blob boundary into independent
             // pieces, so compare the byte ranges covered rather than chunk counts.
             let before = coverage(moved_ranges.remove(&n).unwrap_or_default());
-            let after = coverage(new_chunks.iter().map(|c| (c.file_offset, c.uncompressed_len)).collect());
+            let after = coverage(
+                new_chunks
+                    .iter()
+                    .map(|c| (c.file_offset, c.uncompressed_len))
+                    .collect(),
+            );
             if before != after {
-                return Err(Error::Integrity(format!("node {n}: repacked chunks do not cover the moved byte ranges")));
+                return Err(Error::Integrity(format!(
+                    "node {n}: repacked chunks do not cover the moved byte ranges"
+                )));
             }
             all.extend(new_chunks);
             all.sort_by_key(|c| c.file_offset);
@@ -577,10 +1005,18 @@ mod tests {
     fn best_fit_prefers_whole_folders() {
         // capacity 100: A=70 goes first (path order, nothing placed yet fits best = largest <= 100 is A=70),
         // then the largest that fits in 30 is C=25, then B=60 must split.
-        let g = vec![("/a".to_string(), 70), ("/b".to_string(), 60), ("/c".to_string(), 25)];
+        let g = vec![
+            ("/a".to_string(), 70),
+            ("/b".to_string(), 60),
+            ("/c".to_string(), 25),
+        ];
         assert_eq!(best_fit_order(&g, 100), vec![0, 2, 1]);
         // Groups that fit whole are placed before an oversized one that must span blobs anyway.
-        let g = vec![("/x".to_string(), 250), ("/y".to_string(), 50), ("/z".to_string(), 40)];
+        let g = vec![
+            ("/x".to_string(), 250),
+            ("/y".to_string(), 50),
+            ("/z".to_string(), 40),
+        ];
         assert_eq!(best_fit_order(&g, 100), vec![1, 2, 0]);
         // After x spills (250 -> 50 free in its last blob), y fits exactly.
         let g = vec![("/x".to_string(), 250), ("/y".to_string(), 50)];

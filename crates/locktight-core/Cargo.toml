@@ -5,12 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+unicode-normalization = "0.1"
 # Post-quantum + classical crypto (CNSA 2.0 Category 5 + hybrid)
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 aes-gcm = "0.11"
+aes = "0.9"
 hkdf = "0.13"
 sha2 = "0.11"
 hmac = "0.13"
@@ -42,7 +44,10 @@ url = "2"
 security-framework = "3"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 rand = "0.10"
 axum = "0.8"
+h2 = "0.4"
+http = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

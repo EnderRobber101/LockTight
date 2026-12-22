@@ -11,6 +11,7 @@ use crate::consts::*;
 use crate::crypto::VaultKeys;
 use crate::error::{Error, Result};
 use crate::format::{Geometry, decrypt_frames};
+use crate::local_blob::{LocalBlob, read_local};
 use crate::progress::Progress;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -23,8 +24,8 @@ use std::sync::Arc;
 pub struct BlobLoc {
     pub drive_file_id: String,
     pub seq: i64,
-    /// Plaintext of the blob when it is the locally cached Active Tail.
-    pub local: Option<Arc<Vec<u8>>>,
+    /// Plaintext of the blob when this Mac has it (the Active Tail).
+    pub local: Option<Arc<LocalBlob>>,
 }
 
 #[derive(Clone)]
@@ -63,7 +64,9 @@ pub fn chunks_of(extents: &[ExtentRow]) -> Result<Vec<ChunkRef>> {
                 let last = out
                     .last_mut()
                     .filter(|c| c.compression == Compression::Zstd)
-                    .ok_or_else(|| Error::Integrity(format!("orphan ZSTD_CONT extent in node {}", e.node_id)))?;
+                    .ok_or_else(|| {
+                        Error::Integrity(format!("orphan ZSTD_CONT extent in node {}", e.node_id))
+                    })?;
                 last.pieces.push(e.clone());
             }
             c => out.push(ChunkRef {
@@ -110,7 +113,12 @@ fn plan_slices(geometry: Geometry, pieces: &[Piece], slice_size: usize) -> Vec<S
             cur.pieces.push(i);
             continue;
         }
-        out.push(Slice { blob: p.blob, f0, f1, pieces: vec![i] });
+        out.push(Slice {
+            blob: p.blob,
+            f0,
+            f1,
+            pieces: vec![i],
+        });
     }
     out
 }
@@ -118,15 +126,21 @@ fn plan_slices(geometry: Geometry, pieces: &[Piece], slice_size: usize) -> Vec<S
 async fn fetch_slice(ctx: ReadCtx, blob: [u8; 16], f0: u64, f1: u64) -> Result<(u64, Bytes)> {
     let g = ctx.geometry;
     let (pt_start, pt_len) = g.pt_span(f0, f1);
-    let loc = ctx.blobs.get(&blob).ok_or_else(|| Error::Integrity(format!("unknown blob {}", hex::encode(blob))))?;
-    if let Some(local) = &loc.local {
-        let end = ((pt_start + pt_len) as usize).min(local.len());
-        let start = (pt_start as usize).min(end);
-        return Ok((pt_start, Bytes::copy_from_slice(&local[start..end])));
+    let loc = ctx
+        .blobs
+        .get(&blob)
+        .ok_or_else(|| Error::Integrity(format!("unknown blob {}", hex::encode(blob))))?;
+    if let Some(local) = &loc.local
+        && let Some(pt) = read_local(local, pt_start, pt_start + pt_len).await
+    {
+        return Ok((pt_start, Bytes::from(pt)));
     }
     let (ct_off, ct_len) = g.ct_span(f0, f1);
     let id = loc.drive_file_id.clone();
-    let ct = retry(&ctx.retry, "read range", || ctx.backend.read_range(&id, ct_off, ct_len)).await?;
+    let ct = retry(&ctx.retry, "read range", || {
+        ctx.backend.read_range(&id, ct_off, ct_len)
+    })
+    .await?;
     Progress::add(&ctx.progress.bytes_downloaded, ct.len() as u64);
     let keys = ctx.keys.clone();
     let pt = tokio::task::spawn_blocking(move || decrypt_frames(&keys, g, &blob, f0, &ct))
@@ -139,7 +153,11 @@ pub type ChunkCallback = Box<dyn FnMut(usize, &[u8]) -> Result<()> + Send>;
 
 /// Fetch the stored bytes of each chunk (concatenating split pieces) and hand them to
 /// `on_chunk(chunk_index, bytes)` in order, on a blocking thread.
-pub async fn stream_chunks(ctx: &ReadCtx, chunks: Arc<Vec<ChunkRef>>, mut on_chunk: ChunkCallback) -> Result<()> {
+pub async fn stream_chunks(
+    ctx: &ReadCtx,
+    chunks: Arc<Vec<ChunkRef>>,
+    mut on_chunk: ChunkCallback,
+) -> Result<()> {
     let mut pieces = Vec::new();
     for (ci, c) in chunks.iter().enumerate() {
         let n = c.pieces.len();
@@ -148,12 +166,19 @@ pub async fn stream_chunks(ctx: &ReadCtx, chunks: Arc<Vec<ChunkRef>>, mut on_chu
             if p.compressed_len > ctx.geometry.capacity() {
                 return Err(Error::Integrity("extent larger than a blob".into()));
             }
-            pieces.push(Piece { chunk: ci, blob: p.blob_id, offset: p.blob_offset, len: p.compressed_len, last_in_chunk: pi + 1 == n });
+            pieces.push(Piece {
+                chunk: ci,
+                blob: p.blob_id,
+                offset: p.blob_offset,
+                len: p.compressed_len,
+                last_in_chunk: pi + 1 == n,
+            });
         }
     }
     let slices = plan_slices(ctx.geometry, &pieces, ctx.slice_size);
     let pieces = Arc::new(pieces);
-    let fetch_order: Vec<([u8; 16], u64, u64)> = slices.iter().map(|s| (s.blob, s.f0, s.f1)).collect();
+    let fetch_order: Vec<([u8; 16], u64, u64)> =
+        slices.iter().map(|s| (s.blob, s.f0, s.f1)).collect();
     let slice_pieces: Vec<Vec<usize>> = slices.into_iter().map(|s| s.pieces).collect();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, u64, Bytes)>(ctx.concurrency.max(1));
@@ -166,7 +191,9 @@ pub async fn stream_chunks(ctx: &ReadCtx, chunks: Arc<Vec<ChunkRef>>, mut on_chu
                 let s = (p.offset - pt_start) as usize;
                 let e = s + p.len as usize;
                 if e > data.len() {
-                    return Err(Error::Integrity("extent extends past the end of the blob data".into()));
+                    return Err(Error::Integrity(
+                        "extent extends past the end of the blob data".into(),
+                    ));
                 }
                 let bytes = &data[s..e];
                 let single = p.last_in_chunk && !partial.contains_key(&p.chunk);
@@ -244,12 +271,21 @@ struct FileState {
 }
 
 /// Read whole files, verifying SHA-512 end to end, into `sink`. Returns the sink.
-pub async fn read_files<S: ReadSink + 'static>(ctx: &ReadCtx, mut files: Vec<ReadFile>, mut sink: S) -> Result<S> {
+pub async fn read_files<S: ReadSink + 'static>(
+    ctx: &ReadCtx,
+    mut files: Vec<ReadFile>,
+    mut sink: S,
+) -> Result<S> {
     // Files in physical order so directory restores read blobs sequentially.
     let first_loc = |f: &ReadFile| {
         f.extents
             .first()
-            .map(|e| (ctx.blobs.get(&e.blob_id).map(|b| b.seq).unwrap_or(i64::MAX), e.blob_offset))
+            .map(|e| {
+                (
+                    ctx.blobs.get(&e.blob_id).map(|b| b.seq).unwrap_or(i64::MAX),
+                    e.blob_offset,
+                )
+            })
             .unwrap_or((i64::MIN, 0))
     };
     files.sort_by_key(|f| first_loc(f));
@@ -263,22 +299,37 @@ pub async fn read_files<S: ReadSink + 'static>(ctx: &ReadCtx, mut files: Vec<Rea
         let mut expect = 0u64;
         for c in &cs {
             if c.file_offset != expect {
-                return Err(Error::Integrity(format!("extent map of file {} has a gap or overlap", f.key)));
+                return Err(Error::Integrity(format!(
+                    "extent map of file {} has a gap or overlap",
+                    f.key
+                )));
             }
             expect += c.uncompressed_len;
         }
         if expect != f.size {
-            return Err(Error::Integrity(format!("extents of file {} cover {expect} of {} bytes", f.key, f.size)));
+            return Err(Error::Integrity(format!(
+                "extents of file {} cover {expect} of {} bytes",
+                f.key, f.size
+            )));
         }
         for c in cs {
             chunks.push(c);
             chunk_file.push(fi);
         }
-        states.push(FileState { key: f.key, size: f.size, expected: f.sha512.clone(), written: 0, hasher: Sha512::new() });
+        states.push(FileState {
+            key: f.key,
+            size: f.size,
+            expected: f.sha512.clone(),
+            written: 0,
+            hasher: Sha512::new(),
+        });
     }
     // Empty files complete immediately.
     for st in states.iter_mut().filter(|s| s.size == 0) {
-        let ok = st.expected.as_ref().map(|e| e[..] == Sha512::digest([])[..]);
+        let ok = st
+            .expected
+            .as_ref()
+            .map(|e| e[..] == Sha512::digest([])[..]);
         sink.finish(st.key, 0, ok)?;
     }
 
@@ -297,10 +348,14 @@ pub async fn read_files<S: ReadSink + 'static>(ctx: &ReadCtx, mut files: Vec<Rea
                     .map_err(|e| Error::Integrity(format!("zstd decode failed: {e}")))?;
                 &decoded
             }
-            Compression::ZstdCont => return Err(Error::Integrity("unexpected ZSTD_CONT head".into())),
+            Compression::ZstdCont => {
+                return Err(Error::Integrity("unexpected ZSTD_CONT head".into()));
+            }
         };
         if data.len() as u64 != c.uncompressed_len {
-            return Err(Error::Integrity("decoded chunk has the wrong length".into()));
+            return Err(Error::Integrity(
+                "decoded chunk has the wrong length".into(),
+            ));
         }
         let mut g = shared_c.lock().unwrap();
         let (sink, states) = &mut *g;
@@ -322,42 +377,54 @@ pub async fn read_files<S: ReadSink + 'static>(ctx: &ReadCtx, mut files: Vec<Rea
         .into_inner()
         .unwrap();
     if let Some(st) = states.iter().find(|s| s.written != s.size) {
-        return Err(Error::Integrity(format!("file {} was only partially read", st.key)));
+        return Err(Error::Integrity(format!(
+            "file {} was only partially read",
+            st.key
+        )));
     }
     Ok(sink)
 }
 
-/// Writes files to disk via `<name>.locktight-partial`, renaming into place only after the
-/// SHA-512 matches.
+/// Writes files under a destination folder without following links: each file goes to a new
+/// private temp file, is read back and checked against its SHA-512, and is then published with
+/// one rename that never replaces anything unless overwrite was chosen (see `safe_write`).
 pub struct FileSink {
+    root: crate::safe_write::DestRoot,
     targets: HashMap<u64, FileTarget>,
-    open: HashMap<u64, std::fs::File>,
+    open: HashMap<u64, crate::safe_write::TempFile>,
+    overwrite: bool,
 }
 
 pub struct FileTarget {
-    pub path: PathBuf,
+    /// Relative to the destination folder.
+    pub rel: PathBuf,
     pub mode: u32,
     pub mtime: i64,
+    pub sha512: Option<Vec<u8>>,
+    pub attrs: crate::attrs::Attrs,
 }
 
 impl FileSink {
-    pub fn new(targets: HashMap<u64, FileTarget>) -> Self {
-        FileSink { targets, open: HashMap::new() }
+    pub fn new(
+        root: crate::safe_write::DestRoot,
+        targets: HashMap<u64, FileTarget>,
+        overwrite: bool,
+    ) -> Self {
+        FileSink {
+            root,
+            targets,
+            open: HashMap::new(),
+            overwrite,
+        }
     }
 
-    fn partial_path(p: &std::path::Path) -> PathBuf {
-        let mut s = p.as_os_str().to_owned();
-        s.push(".locktight-partial");
-        PathBuf::from(s)
-    }
-
-    fn file(&mut self, key: u64) -> Result<&std::fs::File> {
+    fn file(&mut self, key: u64) -> Result<&crate::safe_write::TempFile> {
         if !self.open.contains_key(&key) {
-            let t = self.targets.get(&key).ok_or_else(|| Error::Invalid(format!("no target for {key}")))?;
-            if let Some(d) = t.path.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            let f = std::fs::File::create(Self::partial_path(&t.path))?;
+            let t = self
+                .targets
+                .get(&key)
+                .ok_or_else(|| Error::Invalid(format!("no target for {key}")))?;
+            let f = self.root.create_temp(&t.rel)?;
             self.open.insert(key, f);
         }
         Ok(self.open.get(&key).unwrap())
@@ -367,27 +434,24 @@ impl FileSink {
 impl ReadSink for FileSink {
     fn write(&mut self, key: u64, offset: u64, data: &[u8]) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        self.file(key)?.write_all_at(data, offset)?;
+        self.file(key)?.file().write_all_at(data, offset)?;
         Ok(())
     }
 
     fn finish(&mut self, key: u64, _size: u64, sha_ok: Option<bool>) -> Result<()> {
         self.file(key)?;
+        // Dropping the temp file (on any error below) removes it: no partial plaintext stays.
         let f = self.open.remove(&key).unwrap();
         let t = &self.targets[&key];
-        let partial = Self::partial_path(&t.path);
         if sha_ok == Some(false) {
             drop(f);
-            let _ = std::fs::remove_file(&partial);
-            return Err(Error::Integrity(format!("SHA-512 mismatch for {}", t.path.display())));
+            return Err(Error::Integrity(format!(
+                "SHA-512 mismatch for {}",
+                self.root.path().join(&t.rel).display()
+            )));
         }
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(t.mode & 0o7777));
         let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.mtime.max(0) as u64);
-        let _ = f.set_times(std::fs::FileTimes::new().set_modified(mtime));
-        drop(f);
-        std::fs::rename(&partial, &t.path)?;
-        Ok(())
+        f.publish(t.sha512.as_deref(), t.mode, mtime, &t.attrs, self.overwrite)
     }
 }
 
@@ -397,6 +461,38 @@ pub struct VerifySink {
     pub ok: Vec<u64>,
     pub bad: Vec<u64>,
     pub unhashed: Vec<u64>,
+    /// Files that could not be read at all (a frame failed authentication, or a blob is
+    /// missing), with the reason. Filled only by [`verify_files`].
+    pub unreadable: Vec<(u64, String)>,
+}
+
+/// Verify whole files (SHA-512 end to end) and name every damaged one. All files are read in
+/// one parallel stream; if that stops at damage, the files are read again one by one so that a
+/// damaged file does not hide the state of the others. Network failures that outlast the retry
+/// policy still end the verification.
+pub async fn verify_files(ctx: &ReadCtx, files: Vec<ReadFile>) -> Result<VerifySink> {
+    match read_files(ctx, files.clone(), VerifySink::default()).await {
+        Ok(s) => Ok(s),
+        Err(Error::Integrity(_) | Error::NotFound(_)) => {
+            let mut all = VerifySink::default();
+            for f in files {
+                let key = f.key;
+                match read_files(ctx, vec![f], VerifySink::default()).await {
+                    Ok(one) => {
+                        all.ok.extend(one.ok);
+                        all.bad.extend(one.bad);
+                        all.unhashed.extend(one.unhashed);
+                    }
+                    Err(e @ (Error::Integrity(_) | Error::NotFound(_))) => {
+                        all.unreadable.push((key, e.to_string()));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(all)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl ReadSink for VerifySink {

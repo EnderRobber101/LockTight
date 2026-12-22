@@ -1,28 +1,41 @@
 //! Streaming packer: source files -> 4 MiB chunks -> parallel zstd -> 256 MiB blobs filled to
 //! exactly 100% -> AES-256-GCM frames -> concurrent resumable uploads.
 //!
-//! Nothing is staged on disk: data flows from the source file through RAM to the network. Peak RAM
-//! is about one blob of plaintext (kept because the final blob becomes the locally cached Active
-//! Tail) plus `upload_concurrency × 2 × upload_chunk` of ciphertext in flight.
+//! Blobs are filled one after another, so parallel uploads need somewhere for a finished blob to
+//! wait while the next one is packed. With a spool folder (`PackerConfig::spool`) and more than
+//! one upload allowed, each blob's **ciphertext** (exactly the bytes Drive gets) is written to
+//! `<spool>/<blob>.blob`, and up to `upload_concurrency` finished blobs upload at once while the
+//! next is packed; each file is removed as soon as its upload ends. At most
+//! `upload_concurrency + 1` blobs are on disk at a time. Without a spool, data flows from the
+//! source file through RAM to the network, and the packer waits on the blob it is filling, so in
+//! practice one blob uploads at a time.
+//!
+//! Peak RAM is about one blob of plaintext (kept because the final blob becomes the locally
+//! cached Active Tail) plus one `upload_chunk` per running upload (spool) or
+//! `upload_concurrency × 2 × upload_chunk` (streaming).
 //!
 //! The packer is synchronous (it runs on a blocking thread) and spawns async upload tasks on the
 //! tokio runtime, one per blob, bounded by a semaphore.
 
-use crate::backend::{DynBackend, RetryPolicy, retry, upload_chunk_with_retry};
+use crate::backend::{DynBackend, RetryPolicy, delete_unfinished, retry, send_piece};
 use crate::catalog::Compression;
 use crate::consts::*;
 use crate::crypto::VaultKeys;
 use crate::error::{Error, Result};
 use crate::format::{BlobBuilder, Geometry, UploadChunk};
+use crate::parity::ParityTxn;
 use crate::progress::Progress;
+use crate::stable::{CLONE_FIRST, KEPT_CHANGING, Stamp, clone_of};
 use rayon::prelude::*;
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// A chunk that is already encoded (compressed or raw), being relocated by defrag or tail rewrite.
@@ -64,6 +77,9 @@ pub struct PackedFile {
     pub key: u64,
     pub size: u64,
     pub sha512: [u8; 64],
+    /// Modification time and permissions of the file at the moment its contents were read.
+    pub mtime: i64,
+    pub mode: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -84,12 +100,17 @@ pub struct PackOutput {
     pub blobs: Vec<PackedBlob>,
     pub extents: Vec<PackedExtent>,
     pub files: Vec<PackedFile>,
+    /// Files that could not be read, or kept changing while they were: key and reason. Nothing
+    /// in the layout refers to them.
+    pub left_out: Vec<(u64, String)>,
     /// Index into `blobs` of the partially filled final blob (the new Active Tail) and its
     /// plaintext, if the last blob is not exactly full.
     pub tail: Option<(usize, Vec<u8>)>,
     /// Index of the blob that begins with the old tail's plaintext, if it was seeded.
     pub seeded: Option<usize>,
     pub stats: PackStats,
+    /// The parity transaction every sealed blob was folded into (the tail is not).
+    pub parity: Option<ParityTxn>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,13 +120,57 @@ pub struct PackerConfig {
     pub upload_concurrency: usize,
     pub zstd_level: i32,
     pub retry: RetryPolicy,
+    /// Folder where finished blobs (ciphertext) wait for their upload, so several upload at
+    /// once. `None`: stream each blob straight from RAM (one upload at a time in practice).
+    pub spool: Option<PathBuf>,
+    /// Folder for a clone of a file that changed while it was being read (see `stable`).
+    pub clones: Option<PathBuf>,
 }
 
 /// Extensions whose contents are already compressed; zstd is skipped for them.
 const INCOMPRESSIBLE: &[&str] = &[
-    "mp4", "m4v", "mkv", "mov", "avi", "webm", "mp3", "m4a", "aac", "ogg", "opus", "flac", "jpg", "jpeg",
-    "png", "gif", "heic", "heif", "webp", "avif", "zip", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "dmg",
-    "pkg", "ipa", "apk", "jar", "docx", "xlsx", "pptx", "pages", "numbers", "key", "br", "lz4", "sparsebundle",
+    "mp4",
+    "m4v",
+    "mkv",
+    "mov",
+    "avi",
+    "webm",
+    "mp3",
+    "m4a",
+    "aac",
+    "ogg",
+    "opus",
+    "flac",
+    "jpg",
+    "jpeg",
+    "png",
+    "gif",
+    "heic",
+    "heif",
+    "webp",
+    "avif",
+    "zip",
+    "gz",
+    "tgz",
+    "bz2",
+    "xz",
+    "zst",
+    "7z",
+    "rar",
+    "dmg",
+    "pkg",
+    "ipa",
+    "apk",
+    "jar",
+    "docx",
+    "xlsx",
+    "pptx",
+    "pages",
+    "numbers",
+    "key",
+    "br",
+    "lz4",
+    "sparsebundle",
 ];
 
 pub fn is_compressible_path(path: &Path) -> bool {
@@ -128,6 +193,17 @@ struct Unit {
     from_file: bool,
     /// SHA-512 computed in the parallel stage when the unit is a whole file.
     whole_file_sha: Option<[u8; 64]>,
+    /// The file's time and permissions (files only).
+    meta: (i64, u32),
+}
+
+/// How reading one source file ended. Failures to write or upload are errors instead: those stop
+/// the whole job.
+enum ReadEnd {
+    Done,
+    /// It changed while it was being read.
+    Changed,
+    Failed(std::io::Error),
 }
 
 impl Unit {
@@ -150,7 +226,19 @@ impl Unit {
 struct CurrentBlob {
     builder: BlobBuilder,
     index: usize,
-    tx: Option<mpsc::Sender<UploadChunk>>,
+    sink: Sink,
+}
+
+/// Where the chunks of the blob being filled go.
+enum Sink {
+    /// Straight to its upload task.
+    Stream(mpsc::Sender<UploadChunk>),
+    /// To a spool file; `ready` starts the upload once the blob is complete.
+    Spool {
+        file: std::fs::File,
+        written: u64,
+        ready: oneshot::Sender<()>,
+    },
 }
 
 struct PendingBlob {
@@ -166,24 +254,62 @@ pub struct Packer {
     rt: Handle,
     progress: Arc<Progress>,
     sem: Arc<Semaphore>,
+    /// Spool mode: blobs on disk (the one being filled plus finished ones waiting or uploading).
+    slots: Arc<Semaphore>,
+    /// Spool mode: set when an upload fails, so packing stops early.
+    failed: Arc<AtomicBool>,
+    /// A copy of the first spooled upload's error, so packing stops with the real reason (a
+    /// lost connection, say) rather than a generic one.
+    first_err: Arc<std::sync::Mutex<Option<Error>>>,
     current: Option<CurrentBlob>,
     blobs: Vec<PendingBlob>,
     extents: Vec<PackedExtent>,
     files: Vec<PackedFile>,
+    left_out: Vec<(u64, String)>,
     stats: PackStats,
     file_hash: Option<(u64, Sha512, u64)>,
     batch: Vec<Unit>,
     batch_bytes: usize,
     pending_seed: Option<Vec<u8>>,
     seeded: Option<usize>,
+    parity: Option<ParityTxn>,
 }
 
 const BATCH_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_UNITS: usize = 1024;
 
 impl Packer {
-    pub fn new(keys: Arc<VaultKeys>, cfg: PackerConfig, backend: DynBackend, rt: Handle, progress: Arc<Progress>) -> Self {
-        let sem = Arc::new(Semaphore::new(cfg.upload_concurrency.max(1)));
+    pub fn new(
+        keys: Arc<VaultKeys>,
+        cfg: PackerConfig,
+        backend: DynBackend,
+        rt: Handle,
+        progress: Arc<Progress>,
+    ) -> Self {
+        let n = cfg.upload_concurrency.max(1);
+        let sem = Arc::new(Semaphore::new(n));
+        let mut cfg = cfg;
+        if n == 1 {
+            cfg.spool = None;
+        }
+        if let Some(d) = &cfg.spool {
+            // Leftovers of an interrupted run (the vault's write lock makes this the only
+            // packer using the folder).
+            let ok = std::fs::create_dir_all(d).is_ok();
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for e in rd.flatten() {
+                    if e.path().extension().is_some_and(|x| x == "blob") {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            if !ok {
+                cfg.spool = None;
+            }
+        }
+        if let Some(d) = &cfg.clones {
+            crate::stable::clean_clones(d);
+        }
         Packer {
             keys,
             cfg,
@@ -191,17 +317,28 @@ impl Packer {
             rt,
             progress,
             sem,
+            slots: Arc::new(Semaphore::new(n + 1)),
+            failed: Arc::new(AtomicBool::new(false)),
+            first_err: Arc::new(std::sync::Mutex::new(None)),
             current: None,
             blobs: Vec::new(),
             extents: Vec::new(),
             files: Vec::new(),
+            left_out: Vec::new(),
             stats: PackStats::default(),
             file_hash: None,
             batch: Vec::new(),
             batch_bytes: 0,
             pending_seed: None,
             seeded: None,
+            parity: None,
         }
+    }
+
+    /// Fold every blob's ciphertext into `txn` as it is uploaded. The final blob, if it becomes
+    /// the Active Tail, is taken back out in [`Packer::finish`].
+    pub fn set_parity(&mut self, txn: Option<ParityTxn>) {
+        self.parity = txn;
     }
 
     /// Start the first new blob with the old Active Tail's plaintext (byte-for-byte, so existing
@@ -214,7 +351,10 @@ impl Packer {
 
     /// Bytes still free in the blob being filled (or a whole blob if none is open).
     pub fn current_remaining(&self) -> u64 {
-        self.current.as_ref().map(|c| c.builder.remaining()).unwrap_or(self.cfg.geometry.capacity())
+        self.current
+            .as_ref()
+            .map(|c| c.builder.remaining())
+            .unwrap_or(self.cfg.geometry.capacity())
     }
 
     pub fn add_items(&mut self, items: Vec<PackItem>) -> Result<()> {
@@ -231,50 +371,129 @@ impl Packer {
                 for c in chunks {
                     debug_assert!(c.compression != Compression::ZstdCont);
                     let n = c.data.len();
-                    self.push_unit(Unit {
-                        key: item.key,
-                        file_offset: c.file_offset,
-                        raw: Vec::new(),
-                        compressible: false,
-                        encoded: Some((c.data, c.compression, c.uncompressed_len)),
-                        file_last: false,
-                        from_file: false,
-                        whole_file_sha: None,
-                    }, n)?;
+                    self.push_unit(
+                        Unit {
+                            key: item.key,
+                            file_offset: c.file_offset,
+                            raw: Vec::new(),
+                            compressible: false,
+                            encoded: Some((c.data, c.compression, c.uncompressed_len)),
+                            file_last: false,
+                            from_file: false,
+                            whole_file_sha: None,
+                            meta: (0, 0),
+                        },
+                        n,
+                    )?;
                 }
                 Ok(())
             }
         }
     }
 
+    /// Read, compress and place one file, as it was at one moment (see `stable`). A file that
+    /// cannot be read, or that never holds still, is left out; the others go on.
     fn add_file(&mut self, key: u64, path: &Path) -> Result<()> {
-        let mut f = std::fs::File::open(path)
-            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))))?;
+        let big = std::fs::metadata(path).is_ok_and(|m| m.len() >= CLONE_FIRST);
+        for attempt in 0..2 {
+            let clone = match &self.cfg.clones {
+                Some(dir) if big || attempt == 1 => clone_of(path, dir),
+                _ => None,
+            };
+            if let Some(c) = &clone {
+                if let ReadEnd::Done = self.read_file(key, path, c.path())? {
+                    return Ok(());
+                }
+                // Not readable as a clone: try the file itself.
+                self.forget(key);
+            }
+            match self.read_file(key, path, path)? {
+                ReadEnd::Done => return Ok(()),
+                ReadEnd::Changed => self.forget(key),
+                ReadEnd::Failed(e) => {
+                    self.forget(key);
+                    self.left_out.push((key, e.to_string()));
+                    return Ok(());
+                }
+            }
+        }
+        self.left_out.push((key, KEPT_CHANGING.into()));
+        Ok(())
+    }
+
+    /// `path` names the file (for its type); its contents are read from `from`.
+    fn read_file(&mut self, key: u64, path: &Path, from: &Path) -> Result<ReadEnd> {
+        macro_rules! source {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => return Ok(ReadEnd::Failed(e)),
+                }
+            };
+        }
+        let mut f = source!(std::fs::File::open(from));
+        let before = source!(Stamp::of(&f));
+        let meta = (before.mtime(), before.mode());
         let compressible = is_compressible_path(path);
         let mut offset = 0u64;
         // Read one chunk ahead so the last unit can be flagged.
-        let mut cur = read_chunk(&mut f, path)?;
+        let mut cur = source!(read_chunk(&mut f));
         loop {
-            let next = if cur.len() == CHUNK_SIZE { read_chunk(&mut f, path)? } else { Vec::new() };
+            self.rt.block_on(self.progress.control.checkpoint())?;
+            let next = if cur.len() == CHUNK_SIZE {
+                source!(read_chunk(&mut f))
+            } else {
+                Vec::new()
+            };
             let last = next.is_empty();
             let n = cur.len();
+            if last && !source!(Stamp::of(&f)).same_contents(&before) {
+                return Ok(ReadEnd::Changed);
+            }
             Progress::add(&self.progress.bytes_read, n as u64);
-            self.push_unit(Unit {
-                key,
-                file_offset: offset,
-                raw: cur,
-                compressible,
-                encoded: None,
-                file_last: last,
-                from_file: true,
-                whole_file_sha: None,
-            }, n)?;
+            self.push_unit(
+                Unit {
+                    key,
+                    file_offset: offset,
+                    raw: cur,
+                    compressible,
+                    encoded: None,
+                    file_last: last,
+                    from_file: true,
+                    whole_file_sha: None,
+                    meta,
+                },
+                n,
+            )?;
             offset += n as u64;
             if last {
-                return Ok(());
+                return Ok(ReadEnd::Done);
             }
             cur = next;
         }
+    }
+
+    /// Take back everything packed for `key`, a file whose last chunk was never packed. Bytes
+    /// already placed in a blob stay there, unused, until Clean Up repacks it.
+    fn forget(&mut self, key: u64) {
+        let mut read = 0;
+        self.batch.retain(|u| {
+            let ours = u.key == key;
+            if ours {
+                read += u.raw.len() as u64;
+                self.batch_bytes -= u.raw.len();
+            }
+            !ours
+        });
+        if let Some((_, _, n)) = self.file_hash.take_if(|(k, _, _)| *k == key) {
+            read += n;
+            self.stats.bytes_in -= n;
+        }
+        // This file's extents are the newest ones.
+        while let Some(e) = self.extents.pop_if(|e| e.key == key) {
+            self.stats.bytes_stored -= e.stored_len;
+        }
+        Progress::sub(&self.progress.bytes_read, read);
     }
 
     fn push_unit(&mut self, u: Unit, n: usize) -> Result<()> {
@@ -335,14 +554,27 @@ impl Packer {
                     (n, h.finalize().into())
                 }
             };
-            self.files.push(PackedFile { key: u.key, size, sha512: sha });
+            self.files.push(PackedFile {
+                key: u.key,
+                size,
+                sha512: sha,
+                mtime: u.meta.0,
+                mode: u.meta.1,
+            });
             self.stats.files += 1;
             Progress::add(&self.progress.files_done, 1);
         }
         Ok(())
     }
 
-    fn add_payload(&mut self, key: u64, file_offset: u64, data: &[u8], uncompressed_len: u64, comp: Compression) -> Result<()> {
+    fn add_payload(
+        &mut self,
+        key: u64,
+        file_offset: u64,
+        data: &[u8],
+        uncompressed_len: u64,
+        comp: Compression,
+    ) -> Result<()> {
         let mut rest = data;
         let mut first = true;
         let mut none_offset = file_offset;
@@ -356,7 +588,9 @@ impl Packer {
                 Compression::None => (Compression::None, take as u64, none_offset),
                 Compression::Zstd if first => (Compression::Zstd, uncompressed_len, file_offset),
                 Compression::Zstd => (Compression::ZstdCont, 0, file_offset),
-                Compression::ZstdCont => return Err(Error::Invalid("cannot pack a ZSTD_CONT chunk".into())),
+                Compression::ZstdCont => {
+                    return Err(Error::Invalid("cannot pack a ZSTD_CONT chunk".into()));
+                }
             };
             self.extents.push(PackedExtent {
                 key,
@@ -380,61 +614,147 @@ impl Packer {
         Ok(())
     }
 
+    /// Why a spooled upload failed (the first one), for stopping the packing.
+    fn upload_failure(&self) -> Error {
+        self.first_err
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(copy_err)
+            .unwrap_or_else(|| Error::Backend("a blob upload failed".into()))
+    }
+
     fn ensure_current(&mut self) -> Result<()> {
         if self.current.is_some() {
             return Ok(());
         }
         let builder = BlobBuilder::new(&self.keys, self.cfg.geometry, self.cfg.upload_chunk);
-        let permit = self
-            .rt
-            .block_on(self.sem.clone().acquire_owned())
-            .map_err(|_| Error::Backend("upload semaphore closed".into()))?;
-        let (tx, rx) = mpsc::channel::<UploadChunk>(2);
         let blob_id = builder.blob_id;
         let backend = self.backend.clone();
         let policy = self.cfg.retry;
         let total = self.cfg.geometry.blob_size;
         let progress = self.progress.clone();
-        let handle = self.rt.spawn(async move {
-            let r = upload_blob(backend, policy, blob_id, total, rx, progress).await;
-            drop(permit);
-            r
-        });
+        let (sink, handle) = if let Some(dir) = self.cfg.spool.clone() {
+            if self.failed.load(Ordering::SeqCst) {
+                return Err(self.upload_failure());
+            }
+            // Wait for room on disk: the blob being filled plus `n` waiting or uploading.
+            let slot = self
+                .rt
+                .block_on(self.slots.clone().acquire_owned())
+                .map_err(|_| Error::Backend("upload semaphore closed".into()))?;
+            if self.failed.load(Ordering::SeqCst) {
+                return Err(self.upload_failure());
+            }
+            let path = dir.join(format!("{}.blob", hex::encode(blob_id)));
+            let file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?
+            };
+            let (ready, ready_rx) = oneshot::channel::<()>();
+            let sem = self.sem.clone();
+            let failed = self.failed.clone();
+            let first_err = self.first_err.clone();
+            let chunk = self.cfg.upload_chunk;
+            let handle = self.rt.spawn(async move {
+                let r = async {
+                    ready_rx.await.map_err(|_| Error::Cancelled)?;
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| Error::Backend("upload semaphore closed".into()))?;
+                    upload_spooled(backend, policy, blob_id, total, &path, chunk, progress).await
+                }
+                .await;
+                let _ = tokio::fs::remove_file(&path).await;
+                if let Err(e) = &r {
+                    first_err.lock().unwrap().get_or_insert_with(|| copy_err(e));
+                    failed.store(true, Ordering::SeqCst);
+                }
+                drop(slot);
+                r
+            });
+            (
+                Sink::Spool {
+                    file,
+                    written: 0,
+                    ready,
+                },
+                handle,
+            )
+        } else {
+            let permit = self
+                .rt
+                .block_on(self.sem.clone().acquire_owned())
+                .map_err(|_| Error::Backend("upload semaphore closed".into()))?;
+            let (tx, rx) = mpsc::channel::<UploadChunk>(2);
+            let handle = self.rt.spawn(async move {
+                let r = upload_blob(backend, policy, blob_id, total, rx, progress).await;
+                drop(permit);
+                r
+            });
+            (Sink::Stream(tx), handle)
+        };
         let index = self.blobs.len();
-        self.blobs.push(PendingBlob { blob_id, used: 0, handle });
+        self.blobs.push(PendingBlob {
+            blob_id,
+            used: 0,
+            handle,
+        });
         let mut builder = builder;
         if let Some(seed) = self.pending_seed.take() {
             builder.append(&seed);
             self.seeded = Some(index);
         }
-        self.current = Some(CurrentBlob { builder, index, tx: Some(tx) });
+        self.current = Some(CurrentBlob {
+            builder,
+            index,
+            sink,
+        });
         Ok(())
     }
 
     fn send(&mut self, chunks: Vec<UploadChunk>) -> Result<()> {
         let cur = self.current.as_mut().unwrap();
-        for c in chunks {
-            let tx = cur.tx.as_ref().unwrap();
-            if tx.blocking_send(c).is_err() {
-                // The upload task failed; its error is reported by `finish`.
-                return Err(Error::Backend("blob upload task stopped".into()));
+        if let Some(p) = &mut self.parity {
+            for c in &chunks {
+                p.fold_chunk(cur.index, c)?;
             }
         }
-        Ok(())
+        write_chunks(&mut cur.sink, chunks)
     }
 
     fn seal_current(&mut self) -> Result<Option<Vec<u8>>> {
-        let Some(cur) = self.current.take() else { return Ok(None) };
-        let CurrentBlob { builder, index, tx } = cur;
+        let Some(cur) = self.current.take() else {
+            return Ok(None);
+        };
+        let CurrentBlob {
+            builder,
+            index,
+            mut sink,
+        } = cur;
         let used = builder.used();
         let (chunks, plaintext) = builder.finish();
-        let tx = tx.unwrap();
-        for c in chunks {
-            if tx.blocking_send(c).is_err() {
-                return Err(Error::Backend("blob upload task stopped".into()));
+        if let Some(p) = &mut self.parity {
+            for c in &chunks {
+                p.fold_chunk(index, c)?;
             }
         }
-        drop(tx);
+        write_chunks(&mut sink, chunks)?;
+        match sink {
+            Sink::Stream(tx) => drop(tx),
+            Sink::Spool {
+                mut file, ready, ..
+            } => {
+                file.flush()?;
+                drop(file);
+                let _ = ready.send(()); // the upload starts now
+            }
+        }
         self.blobs[index].used = used;
         Ok(Some(plaintext))
     }
@@ -445,7 +765,18 @@ impl Packer {
             self.flush_batch()?;
             let idx = self.current.as_ref().map(|c| c.index);
             let tail = self.seal_current()?;
-            Ok(idx.zip(tail))
+            let tail = idx.zip(tail);
+            if let (Some(p), Some((i, pt))) = (&mut self.parity, &tail) {
+                p.unfold_new_blob(
+                    *i,
+                    &self.keys,
+                    self.cfg.geometry,
+                    self.cfg.upload_chunk,
+                    self.blobs[*i].blob_id,
+                    pt,
+                )?;
+            }
+            Ok(tail)
         })();
         let tail = match result {
             Ok(t) => t,
@@ -459,7 +790,9 @@ impl Packer {
         let results: Vec<(PendingBlob, Result<String>)> = rt.block_on(async {
             let mut out = Vec::new();
             for mut b in blobs {
-                let r = (&mut b.handle).await.unwrap_or_else(|e| Err(Error::Backend(e.to_string())));
+                let r = (&mut b.handle)
+                    .await
+                    .unwrap_or_else(|e| Err(Error::Backend(e.to_string())));
                 out.push((b, r));
             }
             out
@@ -468,7 +801,11 @@ impl Packer {
         let mut done = Vec::new();
         for (b, r) in results {
             match r {
-                Ok(id) => done.push(PackedBlob { blob_id: b.blob_id, used: b.used, drive_file_id: id }),
+                Ok(id) => done.push(PackedBlob {
+                    blob_id: b.blob_id,
+                    used: b.used,
+                    drive_file_id: id,
+                }),
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -478,21 +815,19 @@ impl Packer {
         }
         if let Some(e) = first_err {
             // Best effort: remove blobs that did upload so they don't become orphans.
-            let backend = self.backend.clone();
-            rt.block_on(async {
-                for b in &done {
-                    let _ = backend.delete(&b.drive_file_id).await;
-                }
-            });
+            let ids: Vec<String> = done.into_iter().map(|b| b.drive_file_id).collect();
+            rt.block_on(delete_unfinished(&self.backend, &ids));
             return Err(e);
         }
         Ok(PackOutput {
             blobs: done,
             extents: std::mem::take(&mut self.extents),
             files: std::mem::take(&mut self.files),
+            left_out: std::mem::take(&mut self.left_out),
             tail,
             seeded: self.seeded,
             stats: self.stats.clone(),
+            parity: self.parity.take(),
         })
     }
 
@@ -502,16 +837,97 @@ impl Packer {
         let blobs = std::mem::take(&mut self.blobs);
         let backend = self.backend.clone();
         self.rt.block_on(async {
+            let mut ids = Vec::new();
             for b in blobs {
                 if let Ok(Ok(id)) = b.handle.await {
-                    let _ = backend.delete(&id).await;
+                    ids.push(id);
                 }
             }
+            delete_unfinished(&backend, &ids).await;
         });
     }
 }
 
-fn read_chunk(f: &mut std::fs::File, path: &Path) -> Result<Vec<u8>> {
+fn write_chunks(sink: &mut Sink, chunks: Vec<UploadChunk>) -> Result<()> {
+    for c in chunks {
+        match sink {
+            Sink::Stream(tx) => {
+                if tx.blocking_send(c).is_err() {
+                    // The upload task failed; its error is reported by `finish`.
+                    return Err(Error::Backend("blob upload task stopped".into()));
+                }
+            }
+            Sink::Spool { file, written, .. } => {
+                if c.offset != *written {
+                    return Err(Error::Backend(format!(
+                        "blob chunk at {} after {} bytes",
+                        c.offset, written
+                    )));
+                }
+                file.write_all(&c.data)?;
+                *written += c.data.len() as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upload one finished blob from its spool file, in `chunk`-sized pieces.
+async fn upload_spooled(
+    backend: DynBackend,
+    policy: RetryPolicy,
+    blob_id: [u8; 16],
+    total: u64,
+    path: &Path,
+    chunk: usize,
+    progress: Arc<Progress>,
+) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut f = tokio::fs::File::open(path).await?;
+    let len = f.metadata().await?.len();
+    if len != total {
+        return Err(Error::Backend(format!(
+            "spooled blob is {len} bytes, expected {total}"
+        )));
+    }
+    let mut up = begin(&backend, &policy, &blob_id, total, &progress).await?;
+    let mut off = 0u64;
+    while off < total {
+        let n = chunk.min((total - off) as usize);
+        let mut buf = vec![0u8; n];
+        if let Err(e) = f.read_exact(&mut buf).await {
+            up.abort().await;
+            return Err(e.into());
+        }
+        let c = UploadChunk {
+            offset: off,
+            data: buf.into(),
+            last: off + n as u64 == total,
+        };
+        send_piece(&policy, &mut up, &c, &progress).await?;
+        off += n as u64;
+    }
+    crate::backend::finish_with_retry(&policy, &mut up).await
+}
+
+/// Start a blob upload, once the job is not paused.
+async fn begin(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    blob_id: &[u8; 16],
+    total: u64,
+    progress: &Progress,
+) -> Result<Box<dyn crate::backend::BlobUpload>> {
+    progress.control.checkpoint().await?;
+    progress
+        .control
+        .unless_stopped(retry(policy, "begin upload", || {
+            backend.begin_blob(blob_id, total)
+        }))
+        .await
+}
+
+fn read_chunk(f: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut n = 0;
     while n < CHUNK_SIZE {
@@ -519,7 +935,7 @@ fn read_chunk(f: &mut std::fs::File, path: &Path) -> Result<Vec<u8>> {
             Ok(0) => break,
             Ok(r) => n += r,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))),
+            Err(e) => return Err(e),
         }
     }
     buf.truncate(n);
@@ -534,14 +950,10 @@ async fn upload_blob(
     mut rx: mpsc::Receiver<UploadChunk>,
     progress: Arc<Progress>,
 ) -> Result<String> {
-    let mut up = retry(&policy, "begin upload", || backend.begin_blob(&blob_id, total)).await?;
+    let mut up = begin(&backend, &policy, &blob_id, total, &progress).await?;
     let mut complete = false;
     while let Some(chunk) = rx.recv().await {
-        if let Err(e) = upload_chunk_with_retry(&policy, &mut up, &chunk).await {
-            up.abort().await;
-            return Err(e);
-        }
-        Progress::add(&progress.bytes_uploaded, chunk.data.len() as u64);
+        send_piece(&policy, &mut up, &chunk, &progress).await?;
         if chunk.last {
             complete = true;
             break;
@@ -561,4 +973,16 @@ pub fn extents_by_key(extents: &[PackedExtent]) -> HashMap<u64, Vec<&PackedExten
         m.entry(e.key).or_default().push(e);
     }
     m
+}
+
+/// The same error again, for reporting it in two places. Kinds that decide what happens next
+/// (a lost connection, a retryable error, a cancel) keep their kind; others keep their text.
+fn copy_err(e: &Error) -> Error {
+    match e {
+        Error::Network(m) => Error::Network(m.clone()),
+        Error::Transient(m) => Error::Transient(m.clone()),
+        Error::Auth(m) => Error::Auth(m.clone()),
+        Error::Cancelled => Error::Cancelled,
+        other => Error::Backend(other.to_string()),
+    }
 }

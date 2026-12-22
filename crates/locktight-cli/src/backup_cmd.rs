@@ -1,0 +1,836 @@
+//! `locktight backup …`: encrypted backups of folders on this Mac (plan §12, Phase 5).
+
+use crate::{
+    Cli, confirm, fmt_bytes, interactive, make_backend, parse_size, secret, settings, with_progress,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Subcommand};
+use locktight_core::backend::{BackendSpec, DynBackend};
+use locktight_core::backup::key::{BackupKey, local_date};
+use locktight_core::backup::restore::{Source, VersionSel};
+use locktight_core::backup::{
+    self, Backup, BackupParams, DEFAULT_EXCLUDES, InitOptions, RunReport, StatusReport,
+};
+use locktight_core::crypto::KdfParams;
+use locktight_core::error::Error;
+use locktight_core::home::Home;
+use locktight_core::progress::Progress;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[derive(Args)]
+pub struct BackupArgs {
+    /// Which backup on this Mac (default: the only one, or "main")
+    #[arg(long, global = true)]
+    set: Option<String>,
+    #[command(subcommand)]
+    cmd: BackupCmd,
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Set up a backup of folders on this Mac and save its key file (to ~/Downloads)
+    Init {
+        /// A folder to back up (repeat for more)
+        #[arg(long = "folder", required = true)]
+        folders: Vec<PathBuf>,
+        /// Where backups go: drive (default) or local:/Volumes/Disk/Folder
+        #[arg(long, default_value = "drive")]
+        target: String,
+        /// Folder to save the key file in (default: ~/Downloads)
+        #[arg(long = "key-folder", alias = "key-file")]
+        key_folder: Option<PathBuf>,
+        /// Use an existing key file (a second target with the same key); no new key is made
+        #[arg(long)]
+        use_key: Option<PathBuf>,
+        /// Also skip these names (one path component; `*` matches anything)
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
+        /// Don't skip caches, node_modules, .DS_Store and the like
+        #[arg(long)]
+        no_default_excludes: bool,
+        /// Protect the key file with a passphrase too (asked for, or KEY_PASSPHRASE)
+        #[arg(long)]
+        with_passphrase: bool,
+        /// Save the key even if that folder is synced to iCloud, Google Drive or Dropbox
+        #[arg(long)]
+        allow_synced: bool,
+        #[arg(long, hide = true)]
+        blob_size: Option<String>,
+        #[arg(long, hide = true)]
+        piece_size: Option<String>,
+        #[arg(long, hide = true)]
+        zstd_level: Option<i32>,
+    },
+    /// Check a key file (on its USB drive) against this Mac's backup. Backups start after this
+    VerifyKey {
+        /// The key file ("-" to type the 24 words or the characters)
+        file: PathBuf,
+        /// Move the copy still in Downloads to the Trash once the USB copy checks out
+        #[arg(long)]
+        trash_downloads_copy: bool,
+    },
+    /// Back up now: upload what changed, spot-check 5% of the backup, keep two versions
+    Run,
+    /// List the backups set up on this Mac
+    List,
+    /// Show the backup's versions, schedule and key status
+    Status,
+    /// Change what is backed up and when
+    Config {
+        #[arg(long)]
+        add_folder: Vec<PathBuf>,
+        #[arg(long)]
+        remove_folder: Vec<PathBuf>,
+        #[arg(long)]
+        add_exclude: Vec<String>,
+        #[arg(long)]
+        remove_exclude: Vec<String>,
+        /// weekly (Sunday 03:00) or daily (03:00)
+        #[arg(long)]
+        schedule: Option<String>,
+    },
+    /// Keep a version beyond the usual two (it is not replaced until you unpin it)
+    Pin { version: u64 },
+    /// Stop keeping the pinned version
+    Unpin,
+    /// List the versions on the target (needs the key file)
+    Versions {
+        #[command(flatten)]
+        key: KeyArgs,
+    },
+    /// Restore files from a backup (needs the key file; works on a new Mac)
+    Restore {
+        #[command(flatten)]
+        key: KeyArgs,
+        /// latest, previous, or a version number
+        #[arg(long, default_value = "latest")]
+        version: String,
+        /// Folder to restore into
+        #[arg(long)]
+        to: PathBuf,
+        /// Replace files that already exist there
+        #[arg(long)]
+        overwrite: bool,
+        /// Only these paths (as `locktight backup restore` lists them, e.g. Documents/Taxes)
+        paths: Vec<String>,
+    },
+    /// Make a new backup key (if the key file is lost and this Mac still works)
+    NewKey {
+        #[arg(long = "key-folder", alias = "key-file")]
+        key_folder: Option<PathBuf>,
+        #[arg(long)]
+        with_passphrase: bool,
+        #[arg(long)]
+        allow_synced: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Move this backup's files on its target to the trash (Google Drive keeps them 30 days) and
+    /// stop backing up. Vaults, other backups and your own files are not touched
+    Delete {
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Remove this Mac's record of the backup (nothing on Drive is touched)
+    Forget {
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct KeyArgs {
+    /// The key file ("-" to type the 24 words or the characters)
+    #[arg(long)]
+    key_file: PathBuf,
+    /// Where the backup is: drive (default) or local:/Volumes/Disk/Folder
+    #[arg(long)]
+    target: Option<String>,
+}
+
+fn read_key(path: &Path) -> Result<BackupKey> {
+    let text = if path == Path::new("-") {
+        match secret("BACKUP_KEY") {
+            Some(t) => t,
+            None => {
+                if !interactive() {
+                    bail!("type the key with --stdin-secrets (BACKUP_KEY=…) or give the key file");
+                }
+                eprint!("Type the 24 words or the key characters: ");
+                let mut s = String::new();
+                std::io::stdin().read_line(&mut s)?;
+                s
+            }
+        }
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    };
+    match BackupKey::parse(&text, None) {
+        Err(locktight_core::error::Error::BadRecoveryKit(m)) if m.contains("passphrase") => {
+            let pass = match secret("KEY_PASSPHRASE") {
+                Some(p) => p,
+                None => rpassword::prompt_password("Key file passphrase: ")?,
+            };
+            Ok(BackupKey::parse(&text, Some(pass.as_bytes()))?)
+        }
+        r => Ok(r?),
+    }
+}
+
+fn key_passphrase(with: bool) -> Result<Option<(Vec<u8>, KdfParams)>> {
+    if !with {
+        return Ok(None);
+    }
+    // Test builds only: a fast key derivation for scripted tests.
+    let kdf =
+        if cfg!(feature = "test-tools") && std::env::var("LOCKTIGHT_INSECURE_FAST_KDF").is_ok() {
+            KdfParams::INSECURE_FAST
+        } else {
+            KdfParams::INTERACTIVE
+        };
+    let rule = |p: &str| -> Result<()> {
+        if let Some(m) = locktight_core::passphrase::problem(p) {
+            bail!(
+                "the key file passphrase doesn't meet the rule: {m} It needs {}.",
+                locktight_core::passphrase::RULE
+            );
+        }
+        Ok(())
+    };
+    if let Some(p) = secret("KEY_PASSPHRASE") {
+        rule(&p)?;
+        return Ok(Some((p.into_bytes(), kdf)));
+    }
+    eprintln!("The passphrase needs {}.", locktight_core::passphrase::RULE);
+    let a = rpassword::prompt_password("Passphrase for the key file: ")?;
+    rule(&a)?;
+    let b = rpassword::prompt_password("Repeat it: ")?;
+    if a != b {
+        bail!("the passphrases did not match");
+    }
+    Ok(Some((a.into_bytes(), kdf)))
+}
+
+fn params(cli: &Cli) -> BackupParams {
+    BackupParams {
+        upload_concurrency: cli.perf.upload_concurrency.clamp(1, 4),
+        ..Default::default()
+    }
+}
+
+fn open(cli: &Cli, home: &Home, set: &Option<String>) -> Result<Backup> {
+    let set = match set {
+        Some(s) => s.clone(),
+        None => backup::default_set(home)?,
+    };
+    let state = backup::load_state(home, &set)?;
+    let backend = make_backend(home, &state.target, &settings(&cli.perf))?;
+    Ok(Backup::open(home, &set, backend, params(cli))?)
+}
+
+fn target_backend(
+    cli: &Cli,
+    home: &Home,
+    set: &Option<String>,
+    t: &Option<String>,
+) -> Result<DynBackend> {
+    let spec = match t {
+        Some(t) => BackendSpec::parse(t)?,
+        None => {
+            // This Mac's backup target if there is one, else Google Drive.
+            let set = set.clone().or_else(|| backup::default_set(home).ok());
+            set.and_then(|s| backup::load_state(home, &s).ok())
+                .map(|s| s.target)
+                .unwrap_or(BackendSpec::Drive)
+        }
+    };
+    make_backend(home, &spec, &settings(&cli.perf))
+}
+
+/// Progress as JSON lines on stdout (for the Mac app), or the usual ticker on stderr.
+async fn with_events<T>(
+    json: bool,
+    p: Arc<Progress>,
+    f: impl std::future::Future<Output = T>,
+) -> T {
+    if !json {
+        return with_progress(p, f).await;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let t = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "progress",
+                        "phase": p.phase(),
+                        "bytes_read": Progress::get(&p.bytes_read),
+                        "total_bytes": Progress::get(&p.total_bytes),
+                        "bytes_uploaded": Progress::get(&p.bytes_uploaded),
+                        "bytes_downloaded": Progress::get(&p.bytes_downloaded),
+                        "files_done": Progress::get(&p.files_done),
+                        "total_files": Progress::get(&p.total_files),
+                        "can_pause": p.control.is_open(),
+                        "pausing": p.control.pause_requested(),
+                        "paused": p.control.is_paused(),
+                        "stopping": p.control.is_stopping(),
+                    })
+                );
+            }
+        })
+    };
+    let r = f.await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = t.join();
+    r
+}
+
+/// Commands for a running backup, one per line on stdin: `pause`, `resume` and `stop`. The app
+/// sends them. If the input ends during a pause, nobody is left to end it, so the backup stops.
+fn listen_for_commands(p: Arc<Progress>) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { return };
+            match line.trim() {
+                "pause" => p.control.pause(),
+                "resume" => p.control.resume(),
+                "stop" => p.control.stop(),
+                _ => false,
+            };
+        }
+        if p.control.pause_requested() {
+            p.control.stop();
+        }
+    });
+}
+
+fn move_to_trash(p: &Path) -> Result<PathBuf> {
+    let home = std::env::var("HOME").map_err(|_| anyhow!("HOME is not set"))?;
+    let trash = Path::new(&home).join(".Trash");
+    std::fs::create_dir_all(&trash)?;
+    let name = p.file_name().ok_or_else(|| anyhow!("no file name"))?;
+    let mut dest = trash.join(name);
+    let mut n = 2;
+    while dest.exists() {
+        dest = trash.join(format!("{} {n}", name.to_string_lossy()));
+        n += 1;
+    }
+    std::fs::rename(p, &dest).with_context(|| format!("moving {} to the Trash", p.display()))?;
+    Ok(dest)
+}
+
+fn print_run(r: &RunReport) {
+    println!(
+        "Backup version {} done: {} files ({} changed or new, {} unchanged{}{}), {} read, {} stored in {} new blob(s).",
+        r.version,
+        r.files_total,
+        r.files_uploaded,
+        r.files_unchanged,
+        if r.files_deduplicated > 0 {
+            format!(", {} moved or copied", r.files_deduplicated)
+        } else {
+            String::new()
+        },
+        if r.files_repacked > 0 {
+            format!(
+                ", {} unchanged but stored again to empty a mostly unused blob",
+                r.files_repacked
+            )
+        } else {
+            String::new()
+        },
+        fmt_bytes(r.bytes_read),
+        fmt_bytes(r.bytes_stored),
+        r.blobs_written
+    );
+    if r.damaged_blobs.is_empty() {
+        println!(
+            "Spot check: {} blob(s) downloaded and compared, no damage.",
+            r.blobs_checked
+        );
+    } else {
+        println!(
+            "Spot check: {} damaged or missing blob(s) found; {} file(s) written again from this Mac.",
+            r.damaged_blobs.len(),
+            r.files_rewritten_after_damage
+        );
+        for u in &r.unfixable {
+            println!("  could not fix (not on this Mac any more): {u}");
+        }
+    }
+    println!(
+        "Versions kept: {}{}.",
+        r.versions_kept
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        if r.versions_removed > 0 {
+            format!(
+                " ({} older removed, {} blob(s) freed)",
+                r.versions_removed, r.blobs_deleted
+            )
+        } else {
+            String::new()
+        }
+    );
+    for w in &r.warnings {
+        eprintln!("note: {w}");
+    }
+}
+
+fn print_status(s: &StatusReport) {
+    println!(
+        "Backup '{}' (Backup ID {}) → {}",
+        s.set, s.backup_id, s.target
+    );
+    println!("Folders:");
+    for f in &s.folders {
+        println!("  {f}");
+    }
+    println!("Skipped names: {}", s.excludes.join(", "));
+    println!(
+        "Schedule: {} (run by the Mac app; `locktight backup run` backs up now)",
+        s.schedule
+    );
+    match &s.last_run {
+        Some(r) => println!(
+            "Last run: {} — {}{}",
+            local_date(r.started_at),
+            if r.ok { "ok" } else { "FAILED" },
+            if r.message.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", r.message)
+            }
+        ),
+        None => println!("Last run: never"),
+    }
+    if s.versions.is_empty() {
+        println!("Versions: none yet");
+    } else {
+        println!("Versions:");
+        for v in &s.versions {
+            println!(
+                "  {:>4}  {}  {} files, {}{}",
+                v.version,
+                local_date(v.created_at),
+                v.files,
+                fmt_bytes(v.bytes),
+                if v.pinned { "  (pinned)" } else { "" }
+            );
+        }
+        println!("Stored: {} blob(s), {}", s.blobs, fmt_bytes(s.stored_bytes));
+    }
+    if s.needs_key_check {
+        println!(
+            "Key file: NOT CHECKED YET. Move it to a USB drive, then run `locktight backup verify-key <file>`. Backups wait until then."
+        );
+        if let Some(p) = &s.key_saved_path {
+            println!("  It was saved to {p}");
+        }
+    } else if let Some(t) = s.key_verified_at {
+        println!("Key file: checked {}", local_date(t));
+        if s.key_check_due {
+            println!("  It's been a year: check the key file again (USB drives can fade).");
+        }
+    }
+    if let Some(p) = &s.key_copy_in_downloads {
+        println!("Reminder: a copy of the key file is still at {p}. Move it off this Mac.");
+    }
+}
+
+pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
+    let json = cli.json;
+    match &args.cmd {
+        BackupCmd::Init {
+            folders,
+            target,
+            key_folder,
+            use_key,
+            excludes,
+            no_default_excludes,
+            with_passphrase,
+            allow_synced,
+            blob_size,
+            piece_size,
+            zstd_level,
+        } => {
+            let set = args.set.clone().unwrap_or_else(|| "main".into());
+            let spec = BackendSpec::parse(target)?;
+            let backend = make_backend(home, &spec, &settings(&cli.perf))?;
+            let mut ex: Vec<String> = if *no_default_excludes {
+                vec![]
+            } else {
+                DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect()
+            };
+            ex.extend(excludes.iter().cloned());
+            let mut p = params(cli);
+            if let Some(b) = blob_size {
+                p.blob_size = parse_size(b)?;
+            }
+            if let Some(s) = piece_size {
+                p.piece_size = parse_size(s)? as usize;
+                p.upload_chunk = p
+                    .upload_chunk
+                    .min(256 * 1024 * (p.blob_size as usize / (256 * 1024)).max(1));
+            }
+            if p.blob_size < p.upload_chunk as u64 {
+                p.upload_chunk = 256 * 1024;
+            }
+            if let Some(z) = zstd_level {
+                p.zstd_level = (*z).clamp(1, 22);
+            }
+            let existing = use_key.as_deref().map(read_key).transpose()?;
+            let (_, rep) = Backup::init(
+                home,
+                &set,
+                spec,
+                backend,
+                InitOptions {
+                    folders: folders.clone(),
+                    excludes: Some(ex),
+                    existing_key: existing,
+                    key_dir: key_folder.clone(),
+                    passphrase: key_passphrase(*with_passphrase)?,
+                    allow_synced: *allow_synced,
+                    params: p,
+                },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string(&rep)?);
+            } else {
+                println!("Backup set up (Backup ID {}).", rep.backup_id);
+                match &rep.key_file {
+                    Some(k) => {
+                        println!("Your backup key was saved to:\n  {k}\n");
+                        println!("Next:");
+                        println!(
+                            "  1. Move that file to a USB drive. A second copy (another USB drive or a printout) is a good idea."
+                        );
+                        println!(
+                            "  2. Check it from there:  locktight backup verify-key \"/Volumes/<USB>/{}\"",
+                            Path::new(k).file_name().unwrap().to_string_lossy()
+                        );
+                        println!(
+                            "Backups start after step 2. Without the key file nobody, including you, can open them."
+                        );
+                    }
+                    None => println!(
+                        "It uses your existing key file, which was just checked. Back up with `locktight backup run`."
+                    ),
+                }
+            }
+        }
+        BackupCmd::VerifyKey {
+            file,
+            trash_downloads_copy,
+        } => {
+            let mut b = open(cli, home, &args.set)?;
+            let key = read_key(file)?;
+            let path = (file != Path::new("-")).then_some(file.as_path());
+            let rep = b.verify_key(&key, path)?;
+            let mut trashed = None;
+            if *trash_downloads_copy && let Some(c) = &rep.key_copy_in_downloads {
+                trashed = Some(move_to_trash(Path::new(c))?);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "backup_id": rep.backup_id,
+                        "verified_at": rep.verified_at,
+                        "key_copy_in_downloads": if trashed.is_some() { None } else { rep.key_copy_in_downloads.clone() },
+                        "trashed": trashed,
+                    })
+                );
+            } else {
+                println!(
+                    "Key file checked: it matches this Mac's backup ({}). Backups can run.",
+                    rep.backup_id
+                );
+                if let Some(t) = trashed {
+                    println!(
+                        "Moved the copy in Downloads to the Trash ({}).",
+                        t.display()
+                    );
+                } else if let Some(c) = rep.key_copy_in_downloads {
+                    println!(
+                        "A copy is still at {c}. Once the USB copy is safe, move that one off this Mac (or rerun with --trash-downloads-copy)."
+                    );
+                }
+            }
+        }
+        BackupCmd::List => {
+            let mut sets = backup::list_sets(home)?;
+            sets.sort();
+            if json {
+                println!("{}", serde_json::json!({ "sets": sets }));
+            } else if sets.is_empty() {
+                println!("No backup is set up on this Mac (`locktight backup init` sets one up).");
+            } else {
+                for s in sets {
+                    println!("{s}");
+                }
+            }
+        }
+        BackupCmd::Run => {
+            let mut b = open(cli, home, &args.set)?;
+            let p = b.progress.clone();
+            p.control.open();
+            if json {
+                listen_for_commands(p.clone());
+            }
+            let r = with_events(json, p.clone(), b.run()).await;
+            p.control.end();
+            if json && matches!(r, Err(Error::Cancelled)) {
+                println!("{}", serde_json::json!({ "event": "stopped" }));
+                return Ok(());
+            }
+            let r = r?;
+            if json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                print_run(&r);
+            }
+        }
+        BackupCmd::Status => {
+            let b = open(cli, home, &args.set)?;
+            let s = b.status()?;
+            if json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_status(&s);
+            }
+        }
+        BackupCmd::Config {
+            add_folder,
+            remove_folder,
+            add_exclude,
+            remove_exclude,
+            schedule,
+        } => {
+            let mut b = open(cli, home, &args.set)?;
+            if !add_folder.is_empty() || !remove_folder.is_empty() {
+                let remove: Vec<PathBuf> = remove_folder
+                    .iter()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or(p.clone()))
+                    .collect();
+                let mut f: Vec<PathBuf> = b
+                    .state
+                    .folders
+                    .iter()
+                    .filter(|x| !remove.contains(x))
+                    .cloned()
+                    .collect();
+                f.extend(add_folder.iter().cloned());
+                b.set_folders(f)?;
+            }
+            if !add_exclude.is_empty() || !remove_exclude.is_empty() {
+                let mut e: Vec<String> = b
+                    .state
+                    .excludes
+                    .iter()
+                    .filter(|x| !remove_exclude.contains(x))
+                    .cloned()
+                    .collect();
+                for x in add_exclude {
+                    if !e.contains(x) {
+                        e.push(x.clone());
+                    }
+                }
+                b.set_excludes(e)?;
+            }
+            if let Some(s) = schedule {
+                b.set_schedule(s)?;
+            }
+            let s = b.status()?;
+            if json {
+                println!("{}", serde_json::to_string(&s)?);
+            } else {
+                print_status(&s);
+            }
+        }
+        BackupCmd::Pin { version } => {
+            let mut b = open(cli, home, &args.set)?;
+            b.pin(Some(*version))?;
+            if !json {
+                println!("Version {version} is kept until you unpin it.");
+            } else {
+                println!("{}", serde_json::json!({ "pinned": version }));
+            }
+        }
+        BackupCmd::Unpin => {
+            let mut b = open(cli, home, &args.set)?;
+            b.pin(None)?;
+            if json {
+                println!("{}", serde_json::json!({ "pinned": null }));
+            } else {
+                println!("No version is pinned; the next run keeps the usual two.");
+            }
+        }
+        BackupCmd::Versions { key } => {
+            let k = read_key(&key.key_file)?;
+            let backend = target_backend(cli, home, &args.set, &key.target)?;
+            let src = Source::open(backend, &k).await?;
+            let vs = src.versions().await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "backup_id": src.backup_id(), "versions": vs })
+                );
+            } else {
+                println!("Backup ID {}", src.backup_id());
+                for v in &vs {
+                    match &v.problem {
+                        None => println!(
+                            "  {:>4}  {}  {} files, {}  ({})",
+                            v.version,
+                            v.created_at.map(local_date).unwrap_or_default(),
+                            v.files,
+                            fmt_bytes(v.bytes),
+                            v.roots.join(", ")
+                        ),
+                        Some(p) => println!("  {:>4}  can't be used: {p}", v.version),
+                    }
+                }
+            }
+        }
+        BackupCmd::Restore {
+            key,
+            version,
+            to,
+            overwrite,
+            paths,
+        } => {
+            let sel = VersionSel::parse(version)?;
+            let k = read_key(&key.key_file)?;
+            let backend = target_backend(cli, home, &args.set, &key.target)?;
+            let src = Source::open(backend, &k).await?;
+            let p = src.progress.clone();
+            let rep = with_events(json, p, src.restore(sel, to, paths, *overwrite)).await?;
+            if json {
+                println!("{}", serde_json::to_string(&rep)?);
+            } else {
+                println!(
+                    "Restored version {} (made {}): {} file(s), {} into {}. Every file's SHA-512 was checked.",
+                    rep.version,
+                    local_date(rep.created_at),
+                    rep.files_restored,
+                    fmt_bytes(rep.bytes_restored),
+                    to.display()
+                );
+                if !rep.skipped_existing.is_empty() {
+                    println!(
+                        "Kept {} file(s) that already existed there (--overwrite replaces them).",
+                        rep.skipped_existing.len()
+                    );
+                }
+                crate::print_renamed(&rep.renamed);
+                for pr in &rep.problems {
+                    println!("  problem: {pr}");
+                }
+            }
+            if !rep.problems.is_empty() {
+                bail!("{} item(s) could not be restored", rep.problems.len());
+            }
+        }
+        BackupCmd::NewKey {
+            key_folder,
+            with_passphrase,
+            allow_synced,
+            yes,
+        } => {
+            let mut b = open(cli, home, &args.set)?;
+            if !*yes {
+                if !interactive() {
+                    bail!("making a new key retires the old one: pass --yes");
+                }
+                if !confirm(
+                    "Make a new backup key? The next run uploads everything again, then removes the backups made with the old key.",
+                )? {
+                    return Ok(());
+                }
+            }
+            let rep = b
+                .new_key(
+                    key_folder.clone(),
+                    key_passphrase(*with_passphrase)?,
+                    *allow_synced,
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string(&rep)?);
+            } else {
+                println!(
+                    "New key saved to {} (Backup ID {}).",
+                    rep.key_file.unwrap_or_default(),
+                    rep.backup_id
+                );
+                println!(
+                    "Move it to a USB drive and check it with `locktight backup verify-key`. The next run then uploads everything under the new key and removes the old backups."
+                );
+            }
+        }
+        BackupCmd::Delete { yes } => {
+            let b = open(cli, home, &args.set)?;
+            let set = b
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !*yes {
+                if !interactive() {
+                    bail!("pass --yes to delete the backup");
+                }
+                if !confirm(&format!(
+                    "Move every file of backup '{set}' to the trash and stop backing up? Google Drive \
+                     empties its trash after 30 days; after that the key file can't restore it."
+                ))? {
+                    return Ok(());
+                }
+            }
+            let p = b.progress.clone();
+            let r = with_events(json, p, b.delete_remote(home)).await?;
+            if json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                println!(
+                    "Moved {} file(s) ({}) of backup '{set}' to the trash. This Mac no longer backs it up.",
+                    r.files,
+                    locktight_core::preflight::fmt_bytes(r.bytes)
+                );
+            }
+        }
+        BackupCmd::Forget { yes } => {
+            let set = match &args.set {
+                Some(s) => s.clone(),
+                None => backup::default_set(home)?,
+            };
+            if !*yes {
+                if !interactive() {
+                    bail!("pass --yes to forget the backup on this Mac");
+                }
+                if !confirm(&format!(
+                    "Forget backup '{set}' on this Mac? Its files on Drive stay; the key file can still restore them."
+                ))? {
+                    return Ok(());
+                }
+            }
+            Backup::forget(home, &set)?;
+            if json {
+                println!("{}", serde_json::json!({ "forgotten": set }));
+            } else {
+                println!("This Mac no longer backs up '{set}'. Nothing on Drive was removed.");
+            }
+        }
+    }
+    Ok(())
+}

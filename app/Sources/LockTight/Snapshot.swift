@@ -1,0 +1,225 @@
+import AppKit
+import LockTightKit
+import SwiftUI
+
+/// `LockTight --snapshot DIR`: draws each screen with sample data into PNG files, to check
+/// layouts without running the app (no vault, no CLI, no screen recording needed). The sample
+/// words are not a real recovery kit.
+@MainActor
+enum Snapshot {
+    static func run(into dir: URL) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let vault = VaultEntry(id: "0b9e92e583e069b9a4834a34f97b80ca", backend: "drive",
+                               createdAt: 0, isDefault: true, dir: "/tmp", quickUnlock: true,
+                               mounted: nil)
+
+        let locked = AppModel(preview: .locked)
+        locked.vaults = [vault]
+
+        let unlocked = AppModel(preview: .unlocked)
+        unlocked.vaults = [vault]
+        unlocked.mountpoint = "/Users/you/LockTight"
+        unlocked.unlockedAt = Date().addingTimeInterval(-600)
+        unlocked.status = sampleStatus(job: """
+            {"kind":"upload","started":0,"phase":"uploading","bytes_read":734003200,
+             "bytes_uploaded":536870912,"bytes_downloaded":0,"total_bytes":1258291200,
+             "files_done":41,"total_files":96,"pausing":false,"can_pause":true,"paused":false,"stopping":false}
+            """, lastJob: "null", staged: 3)
+        unlocked.settings.autoUploadsPausedUntil = nil
+
+        unlocked.storage = decode("""
+            {"space":{"service":"Google Drive","total":16106127360,"used":14710262988,"free":1395864372,"trash":838860800},
+             "space_error":null,"vault_bytes":9932111872,"blob_bytes":9395240960,"parity_bytes":536870912,
+             "other_bytes":4194304,"files":1843,"file_bytes":8912345678,"wasted_bytes":402653184,
+             "deleted_files":12,"deleted_bytes":52428800,"pending_upload_bytes":0,
+             "last_check":{"at":\(Int(Date().timeIntervalSince1970) - 3 * 86400),"finished":true,"clean":true,"sample":null},
+             "warning":{"level":"low","message":"Google Drive is getting full: 1.30 GiB of 15.00 GiB left. Emptying the Drive trash frees 800.00 MiB."}}
+            """)
+        unlocked.storageUpdated = Date().addingTimeInterval(-120)
+
+        let checked = AppModel(preview: .unlocked)
+        checked.vaults = [vault]
+        checked.mountpoint = "/Users/you/LockTight"
+        checked.section = .check
+        checked.status = sampleStatus(job: "null", lastJob: sampleCheckResult, staged: 0)
+
+        // An upload of Finder changes, paused, with automatic uploads on a break too.
+        let paused = AppModel(preview: .unlocked)
+        paused.vaults = [vault]
+        paused.mountpoint = "/Users/you/LockTight"
+        paused.section = .changes
+        paused.status = sampleStatus(job: """
+            {"kind":"commit","started":0,"phase":"uploading","bytes_read":734003200,
+             "bytes_uploaded":536870912,"bytes_downloaded":0,"total_bytes":1258291200,
+             "files_done":41,"total_files":96,"pausing":true,"can_pause":true,"paused":true,"stopping":false}
+            """, lastJob: "null", staged: 3)
+        paused.pauseAutoUploads(.tomorrow)
+        render(MenuContent().environment(paused), "menu-paused", dir)
+        render(MainWindow().environment(paused).frame(width: 900, height: 620), "window-paused", dir)
+        render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(paused),
+               "settings-uploads-paused", dir)
+        paused.settings.autoUploadsPausedUntil = nil
+        let ask = TransferControls(state: .running, noun: "upload",
+                                   stopNote: "What it sent so far is removed from Drive. Your Finder changes stay on this Mac, and the next upload starts over. Pause keeps what was sent.",
+                                   pause: {}, resume: {}, stop: {}, asking: true)
+        render(ask.environment(paused).padding(14).frame(width: 330), "stop-asking-menu", dir)
+        render(ask.environment(paused).padding(14).frame(width: 640), "stop-asking-window", dir)
+
+        let setup = AppModel(preview: .setup)
+        setup.banner = Banner(text: "Google sign-in was cancelled.", isError: true)
+
+        render(CheckView().environment(checked).frame(width: 700, height: 640), "check-page", dir)
+        render(MenuContent().environment(locked), "menu-locked", dir)
+        render(MenuContent().environment(unlocked), "menu-unlocked", dir)
+        render(MainWindow().environment(unlocked).frame(width: 900, height: 620), "window-overview", dir)
+        render(MainWindow().environment(unlocked)
+            .background(Color(nsColor: .windowBackgroundColor)).frame(width: 900, height: 620),
+            "window-overview-dark", dir, dark: true)
+        for s in Section.allCases where s != .overview && s != .check {
+            unlocked.section = s
+            let slug = s.rawValue.lowercased().replacingOccurrences(of: " & ", with: "-").replacingOccurrences(of: " ", with: "-")
+            render(MainWindow().environment(unlocked).frame(width: 900, height: 620), "window-\(slug)", dir)
+        }
+        unlocked.section = .overview
+        render(MainWindow().environment(checked).frame(width: 900, height: 680), "window-check", dir)
+        let inspect: InspectReply = decode(#"""
+            {"service":"Google Drive","items":[
+              {"name":"1653164e-7f34-acb7-c423-990db7f96652","size":1048576,"what":"catalog snapshot v8","ours":true,"kind":"catalog","role":"The file list, version 8: every file and folder name, size, checksum and where each file's pieces are, encrypted and signed (ML-DSA-87 with Ed25519) so any change to it is noticed. This is the copy in use.","files":[],"file_count":0,"deleted_count":0,"protects":[]},
+              {"name":"2119d2af-2165-d3c1-2d22-ce99d7b1bbf1","size":1048576,"what":"lease","ours":true,"kind":"lease","role":"The write lock: while a Mac uploads or cleans up, it says which one (encrypted), so two Macs never change the vault at the same time.","files":[],"file_count":0,"deleted_count":0,"protects":[]},
+              {"name":"3cd7ace2-0798-ac55-c0eb-fe978aacea4f","size":268435456,"what":"parity P of group 1","ours":true,"kind":"parity","group":1,"role":"Parity for group 1: with the group's 2 parity files, LockTight can rebuild up to 2 blobs that are damaged or missing among its 3 data blobs, listed below. It is computed from the encrypted blobs, so it reveals nothing they don't.","files":[],"file_count":0,"deleted_count":0,"protects":["4004d8a8-3a27-e8f5-ccfa-d8c67b675af1","5a1c2f00-1111-2222-3333-444455556666","6b2d3e11-7777-8888-9999-aaaabbbbcccc"]},
+              {"name":"4004d8a8-3a27-e8f5-ccfa-d8c67b675af1","size":268435456,"what":"blob (group 1, slot 3)","ours":true,"kind":"blob","group":1,"live_bytes":188743680,"role":"Encrypted, compressed pieces of your files: 12 files and 2 deleted files you can still restore, 180.00 MiB in use of 256.00 MiB (70% full). One of 3 blobs in parity group 1; its 2 parity files can rebuild it if it is damaged or lost.","files":["/Photos/2026/beach.raw","/Photos/2026/sunset.raw","/Documents/Taxes/2025 return.pdf","/Documents/Taxes/receipts.zip"],"file_count":12,"deleted_count":2,"protects":["3cd7ace2-0798-ac55-c0eb-fe978aacea4f","9f00aa11-2222-3333-4444-555566667777"]},
+              {"name":"5e6f7a8b-0000-1111-2222-333344445555","size":268435456,"what":"blob (active tail; not yet in a parity group)","ours":true,"kind":"tail","live_bytes":31457280,"role":"Your newest small files, packed together: 8 files, 30.00 MiB in use of 256.00 MiB (12% full). It is rewritten as you add files and sealed once full; until then parity doesn't cover it.","files":["/Notes/todo.md"],"file_count":8,"deleted_count":0,"protects":[]},
+              {"name":"7cb179e5-6dc6-2232-b87b-d6b5ca3c624b","size":1048576,"what":"not this vault's","ours":false,"kind":"other","role":"Not this vault's: another vault in the same folder, a backup, or a file that isn't LockTight's. This vault's keys can't read it, and LockTight never changes it from here.","files":[],"file_count":0,"deleted_count":0,"protects":[]},
+              {"name":"a0077fd5-f453-19f7-5416-8f85719396c0","size":1048576,"what":"vault config (sealed to the recovery kit)","ours":true,"kind":"recovery","role":"The vault's keys, sealed so that only your 24-word recovery kit can open them.","files":[],"file_count":0,"deleted_count":0,"protects":[]},
+              {"name":"b1c55e27-b94c-0006-2664-a66cb38b2ba3","size":2048,"what":"stray file","ours":true,"kind":"stray","role":"Left over: second copy under the same name (Drive allows that); the vault uses the other one. Nothing in the vault uses it; Clean Up moves it to the Drive trash.","files":[],"file_count":0,"deleted_count":0,"protects":[]}]}
+            """#)
+        render(InspectView(sample: inspect).environment(unlocked).frame(width: 700, height: 420), "inspect-other-vault", dir)
+        render(InspectView(sample: inspect, select: 3).environment(unlocked).frame(width: 760, height: 620), "inspect-detail", dir)
+
+        render(MainWindow().environment(locked).frame(width: 760, height: 520), "window-locked", dir)
+        let two = AppModel(preview: .locked)
+        two.vaults = [vault, VaultEntry(id: "5e0a71c4" + String(repeating: "0", count: 24), backend: "drive",
+                                        createdAt: vault.createdAt + 86_400, isDefault: false, dir: "/tmp/b",
+                                        quickUnlock: false, mounted: nil)]
+        render(MainWindow().environment(two).frame(width: 760, height: 520), "window-locked-two", dir)
+        render(MenuContent().environment(two), "menu-locked-two", dir)
+        two.addingVault = true
+        render(SetupView(previewStep: .choose).environment(two).frame(width: 760, height: 520), "setup-add-vault", dir)
+        render(MainWindow().environment(setup).frame(width: 760, height: 520), "window-setup", dir)
+        let kitWords = "apple river candle orbit maple stone violet ember lunar quiet tiger cloud piano frost amber delta harbor ivory jungle kettle lemon meadow noble olive"
+        let sampleKit: InitReply = decode(#"{"vault_id":"\#(vault.id)","words":"\#(kitWords)","kit_text":"(sample)","version":1}"#)
+        render(SetupView(previewStep: .create, passphrase: "Correct", confirm: "")
+            .environment(setup).frame(width: 760, height: 560), "setup-create", dir)
+        render(SetupView(previewStep: .kit, kit: sampleKit, savedKit: URL(fileURLWithPath: "/Volumes/USB/LockTight Recovery Kit.txt"))
+            .environment(setup).frame(width: 760, height: 900), "setup-kit", dir)
+        render(SetupView(previewStep: .recover, words: kitWords, importedKit: URL(fileURLWithPath: "/Volumes/USB/LockTight Recovery Kit.txt"))
+            .environment(setup).frame(width: 760, height: 560), "setup-recover", dir)
+        render(DiffView(changes: sampleChanges(), summary: "1 renamed or moved, 2 added (4.77 MiB), 1 overwritten, 1 deleted (1.23 MiB)")
+            .padding(20).frame(width: 700, height: 460), "diff", dir)
+        let words = "apple river candle orbit maple stone violet ember lunar quiet tiger cloud piano frost amber delta harbor ivory jungle kettle lemon meadow noble olive"
+        render(RecoveryKitPage(kit: decode(#"{"vault_id":"\#(vault.id)","words":"\#(words)","version":1}"#))
+            .frame(width: 540, height: 720), "recovery-kit-print", dir)
+        render(SettingsView().environment(unlocked), "settings", dir)
+        render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(unlocked),
+               "settings-uploads", dir)
+
+        // Backups.
+        let fresh = AppModel(preview: .locked, backups: BackupModel(preview: nil, sets: []))
+        render(BackupsWindow().environment(fresh).frame(width: 760, height: 900), "backups-setup", dir)
+        let waiting = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: false), sets: ["main"]))
+        waiting.backups.newKeyFile = "/Users/you/Downloads/LockTight Backup Key.txt"
+        render(BackupsWindow().environment(waiting).frame(width: 760, height: 1000), "backups-key-check", dir)
+        let going = AppModel(preview: .unlocked, backups: BackupModel(preview: sampleBackup(verified: true), sets: ["main"]))
+        going.backups.running = true
+        going.backups.progress = decode(#"{"event":"progress","phase":"uploading","bytes_read":1288490188,"total_bytes":4294967296,"bytes_uploaded":805306368,"bytes_downloaded":0,"files_done":812,"total_files":3104,"can_pause":true,"pausing":false,"paused":false,"stopping":false}"#)
+        render(BackupsWindow().environment(going).frame(width: 760, height: 1050), "backups-running", dir)
+        render(MenuContent().environment(going), "menu-backup-running", dir)
+        going.backups.running = false
+        render(MenuContent().environment(going), "menu-with-backup", dir)
+        let restoring = AppModel(preview: .setup, backups: BackupModel(preview: nil, sets: []))
+        render(RestoreSheet().environment(restoring), "backups-restore", dir)
+        print("wrote snapshots to \(dir.path)")
+    }
+
+    static func render<V: View>(_ view: V, _ name: String, _ dir: URL, dark: Bool = false) {
+        // The window's appearance, not only SwiftUI's color scheme, decides system colors such
+        // as the window background, so a dark snapshot needs a dark window too.
+        let look = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: view.environment(\.colorScheme, dark ? .dark : .light))
+        host.appearance = look
+        let size = host.fittingSize
+        let rect = NSRect(origin: .zero, size: NSSize(width: max(size.width, 200), height: max(size.height, 100)))
+        let win = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = look
+        win.contentView = host
+        host.frame = rect
+        // Let SwiftUI lay out and run `.task`s once.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: dir.appendingPathComponent(name + ".png"))
+        }
+    }
+
+    static func decode<T: Decodable>(_ json: String) -> T {
+        do {
+            return try LT.decoder.decode(T.self, from: Data(json.utf8))
+        } catch {
+            fatalError("snapshot sample: \(error)")
+        }
+    }
+
+    /// `job` and `lastJob` are JSON (or "null").
+    static func sampleStatus(job: String, lastJob: String, staged: Int) -> MountStatus {
+        decode("""
+        {"mountpoint":"/Users/you/LockTight","mode":"normal","downloads_at_once":4,"uploads_at_once":2,"zip_folders":true,"vault_version":42,
+         "staged_items":\(staged),"staged_bytes":\(staged * 1_500_000),"local_only_items":0,
+         "committing":false,"job":\(job),"last_job":\(lastJob),
+         "ram":{"bytes":314572800,"cap":1073741824,"entries":70,"hits":900,"misses":80},
+         "ssd":{"bytes":3221225472,"cap":10737418240,"pages":900,"pinned_pages":200,
+                "pinned_bytes":838860800,"hits":5000,"misses":300},
+         "transfer":{"bytes_downloaded":2147483648,"requests":812,"prefetched_pages":90}}
+        """)
+    }
+
+    static func sampleBackup(verified: Bool) -> BackupStatus {
+        let now = Int64(Date().timeIntervalSince1970)
+        let versions = verified
+            ? #"[{"version":12,"created_at":\#(now - 86_400),"files":3104,"bytes":4294967296,"pinned":false},{"version":11,"created_at":\#(now - 8 * 86_400),"files":3090,"bytes":4280000000,"pinned":false},{"version":7,"created_at":\#(now - 40 * 86_400),"files":2950,"bytes":4100000000,"pinned":true}]"#
+            : "[]"
+        return decode("""
+        {"set":"main","backup_id":"2JMM-GRSZ","target":"drive","folders":["/Users/you/Documents","/Users/you/Pictures/Scans"],
+         "excludes":[".DS_Store","._*","node_modules","Caches",".cache","*.tmp"],"schedule":"weekly","versions":\(versions),
+         "blobs":\(verified ? 19 : 0),"stored_bytes":\(verified ? 5100273664 : 0),
+         "last_run":\(verified ? #"{"started_at":\#(now - 86_400),"finished_at":\#(now - 85_000),"ok":true,"message":"version 12: 3104 files, 41 uploaded","version":12}"# : "null"),
+         "last_success_at":\(verified ? String(now - 86_400) : "null"),
+         "key_saved_path":"/Users/you/Downloads/LockTight Backup Key.txt","key_verified_at":\(verified ? String(now - 30 * 86_400) : "null"),
+         "needs_key_check":\(!verified),"key_check_due":false,
+         "key_copy_in_downloads":\(verified ? #""/Users/you/Downloads/LockTight Backup Key.txt""# : "null")}
+        """)
+    }
+
+    static let sampleCheckResult = """
+        {"kind":"check","ok":true,"message":"done","finished":1,"data":
+        {"finished":true,"clean":false,"report":{"complete":true,"sample":null,"catalog_version":42,
+        "objects_checked":61,"bytes_downloaded":16106127360,"damaged_blobs":[{"blob":"7f3a09c2e1d4b5a6","missing":false,"bad_header":false,"bad_frames":[3,4]}],
+        "damaged_parity":[],"files_verified":1840,"files_bad":[],"files_affected":["/Photos/2024/IMG_0412.HEIC","/Taxes/2023.pdf"],
+        "files_unverified":0,"stripes_compared":2,"notes":["Parity can rebuild the damaged blob: run Repair."],"control_problems":[]}}}
+        """
+
+    static func sampleChanges() -> ChangeSet {
+        decode("""
+        {"operation":"commit","renamed":[{"from":"/photos/pic.raw","to":"/new/pic-moved.raw"}],
+         "added":[{"path":"/new/new.bin","size":5000000,"sha512":null},{"path":"/new/link","size":18,"sha512":null}],
+         "overwritten":[{"path":"/docs/readme.txt","old_size":21,"new_size":26,"old_sha512":null,"new_sha512":null}],
+         "deleted":[{"path":"/docs/sub/numbers.txt","size":1290000,"sha512":null}],
+         "attrs_changed":["/docs/plan.pages"],"left_out":[{"path":"/private/locked.key","reason":"permission denied"}],
+         "dirs_created":["/new"],"notes":["6 macOS helper files (such as .DS_Store) stay on this Mac only"]}
+        """)
+    }
+}

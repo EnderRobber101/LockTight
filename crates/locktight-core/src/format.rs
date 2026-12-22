@@ -1,8 +1,8 @@
 //! The uniform encrypted blob format.
 //!
 //! ```text
-//! [ Blob header: 64 bytes, cleartext, authenticated as AAD of every frame ]
-//!   magic "LTB1" (4) | suite_version (2) | flags (2) | blob_id (16) | reserved (40)
+//! [ Blob header: 64 bytes, authenticated as AAD of every frame ]
+//!   blob_id (16, = the file name) | AES-256-GCM(magic "LTB1" | suite | flags | zeros) (48)
 //! [ Frame 0 | Frame 1 | ... | Frame N-1 ]  each = AES-256-GCM(64 KiB plaintext) || 16-byte tag
 //! ```
 //!
@@ -12,7 +12,7 @@
 //! every blob looks like 256 MiB of random data regardless of how full it is.
 
 use crate::consts::*;
-use crate::crypto::{FrameCipher, VaultKeys, random_array};
+use crate::crypto::{FrameCipher, HEADER_FRAME_INDEX, VaultKeys};
 use crate::error::{Error, Result};
 use bytes::Bytes;
 use rayon::prelude::*;
@@ -24,13 +24,17 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub const PRODUCTION: Geometry = Geometry { blob_size: PRODUCTION_BLOB_SIZE };
+    pub const PRODUCTION: Geometry = Geometry {
+        blob_size: PRODUCTION_BLOB_SIZE,
+    };
 
     pub fn new(blob_size: u64) -> Result<Self> {
         let h = BLOB_HEADER_LEN as u64;
         let fct = FRAME_CIPHERTEXT as u64;
         if blob_size < h + fct {
-            return Err(Error::Invalid(format!("blob size {blob_size} is too small")));
+            return Err(Error::Invalid(format!(
+                "blob size {blob_size} is too small"
+            )));
         }
         let rem = (blob_size - h) % fct;
         if rem != 0 && rem <= TAG_LEN as u64 {
@@ -65,7 +69,11 @@ impl Geometry {
             FRAME_PLAINTEXT
         } else {
             let rem = self.body() % FRAME_CIPHERTEXT as u64;
-            if rem == 0 { FRAME_PLAINTEXT } else { rem as usize - TAG_LEN }
+            if rem == 0 {
+                FRAME_PLAINTEXT
+            } else {
+                rem as usize - TAG_LEN
+            }
         }
     }
 
@@ -77,14 +85,22 @@ impl Geometry {
     pub fn frames_covering(&self, off: u64, len: u64) -> (u64, u64) {
         let fpt = FRAME_PLAINTEXT as u64;
         let first = off / fpt;
-        let last = if len == 0 { first } else { (off + len - 1) / fpt + 1 };
+        let last = if len == 0 {
+            first
+        } else {
+            (off + len - 1) / fpt + 1
+        };
         (first, last.min(self.frame_count()))
     }
 
     /// Ciphertext byte span of frames `[first, last)`.
     pub fn ct_span(&self, first: u64, last: u64) -> (u64, u64) {
         let start = self.frame_ct_offset(first);
-        let end = if last == self.frame_count() { self.blob_size } else { self.frame_ct_offset(last) };
+        let end = if last == self.frame_count() {
+            self.blob_size
+        } else {
+            self.frame_ct_offset(last)
+        };
         (start, end - start)
     }
 
@@ -92,7 +108,11 @@ impl Geometry {
     pub fn pt_span(&self, first: u64, last: u64) -> (u64, u64) {
         let fpt = FRAME_PLAINTEXT as u64;
         let start = first * fpt;
-        let end = if last == self.frame_count() { self.capacity() } else { last * fpt };
+        let end = if last == self.frame_count() {
+            self.capacity()
+        } else {
+            last * fpt
+        };
         (start, end - start)
     }
 }
@@ -106,38 +126,57 @@ pub struct BlobHeader {
 
 impl BlobHeader {
     pub fn v1(blob_id: [u8; 16]) -> Self {
-        BlobHeader { suite: SUITE_V1, flags: 0, blob_id }
+        BlobHeader {
+            suite: SUITE_V1,
+            flags: 0,
+            blob_id,
+        }
     }
 
-    pub fn encode(&self) -> [u8; BLOB_HEADER_LEN] {
+    /// `blob_id (16) || AES-GCM(blob_key, magic | suite | flags | zeros) (32 + 16 tag)`.
+    /// The blob id is the file name anyway; everything else is encrypted.
+    pub fn encode(&self, keys: &VaultKeys) -> [u8; BLOB_HEADER_LEN] {
+        let mut fields = [0u8; BLOB_HEADER_LEN - 16 - TAG_LEN];
+        fields[0..4].copy_from_slice(&BLOB_MAGIC);
+        fields[4..6].copy_from_slice(&self.suite.to_be_bytes());
+        fields[6..8].copy_from_slice(&self.flags.to_be_bytes());
         let mut h = [0u8; BLOB_HEADER_LEN];
-        h[0..4].copy_from_slice(&BLOB_MAGIC);
-        h[4..6].copy_from_slice(&self.suite.to_be_bytes());
-        h[6..8].copy_from_slice(&self.flags.to_be_bytes());
-        h[8..24].copy_from_slice(&self.blob_id);
+        h[..16].copy_from_slice(&self.blob_id);
+        FrameCipher::new(&keys.blob_key(&self.blob_id), &self.blob_id).encrypt_frame(
+            HEADER_FRAME_INDEX,
+            &fields,
+            &mut h[16..],
+        );
         h
     }
 
-    pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < BLOB_HEADER_LEN || b[0..4] != BLOB_MAGIC {
-            return Err(Error::Integrity("not a LockTight blob (bad magic)".into()));
+    pub fn decode(keys: &VaultKeys, b: &[u8]) -> Result<Self> {
+        if b.len() < BLOB_HEADER_LEN {
+            return Err(Error::Integrity("blob is shorter than its header".into()));
         }
-        if b[24..BLOB_HEADER_LEN].iter().any(|&x| x != 0) {
-            return Err(Error::Integrity("blob header reserved bytes are not zero".into()));
+        let blob_id: [u8; 16] = b[..16].try_into().unwrap();
+        let mut fields = [0u8; BLOB_HEADER_LEN - 16 - TAG_LEN];
+        FrameCipher::new(&keys.blob_key(&blob_id), &blob_id)
+            .decrypt_frame(HEADER_FRAME_INDEX, &b[16..BLOB_HEADER_LEN], &mut fields)
+            .map_err(|_| {
+                Error::Integrity("blob header does not decrypt (not this vault's blob)".into())
+            })?;
+        if fields[0..4] != BLOB_MAGIC || fields[8..].iter().any(|&x| x != 0) {
+            return Err(Error::Integrity("blob header is malformed".into()));
         }
-        let suite = u16::from_be_bytes([b[4], b[5]]);
+        let suite = u16::from_be_bytes([fields[4], fields[5]]);
         if suite != SUITE_V1 {
             return Err(Error::Integrity(format!("unsupported blob suite {suite}")));
         }
         Ok(BlobHeader {
             suite,
-            flags: u16::from_be_bytes([b[6], b[7]]),
-            blob_id: b[8..24].try_into().unwrap(),
+            flags: u16::from_be_bytes([fields[6], fields[7]]),
+            blob_id,
         })
     }
 
     pub fn cipher(&self, keys: &VaultKeys) -> FrameCipher {
-        FrameCipher::new(&keys.blob_key(&self.blob_id), &self.encode())
+        FrameCipher::new(&keys.blob_key(&self.blob_id), &self.encode(keys))
     }
 }
 
@@ -169,17 +208,24 @@ pub struct UploadChunk {
 
 impl BlobBuilder {
     pub fn new(keys: &VaultKeys, geometry: Geometry, chunk_size: usize) -> Self {
-        Self::with_id(keys, geometry, chunk_size, random_array::<16>())
+        Self::with_id(keys, geometry, chunk_size, keys.names().new_blob_id())
     }
 
-    pub fn with_id(keys: &VaultKeys, geometry: Geometry, chunk_size: usize, mut blob_id: [u8; 16]) -> Self {
-        assert!(chunk_size.is_multiple_of(DRIVE_CHUNK_ALIGN), "upload chunk must be a multiple of 256 KiB");
-        // UUIDv4 layout for the name on Drive.
-        blob_id[6] = (blob_id[6] & 0x0f) | 0x40;
-        blob_id[8] = (blob_id[8] & 0x3f) | 0x80;
+    /// `blob_id` must come from [`crate::names::Names::new_blob_id`]: it is also the keyed file name.
+    pub fn with_id(
+        keys: &VaultKeys,
+        geometry: Geometry,
+        chunk_size: usize,
+        blob_id: [u8; 16],
+    ) -> Self {
+        assert!(
+            chunk_size.is_multiple_of(DRIVE_CHUNK_ALIGN),
+            "upload chunk must be a multiple of 256 KiB"
+        );
         let header = BlobHeader::v1(blob_id);
-        let mut ct_pending = Vec::with_capacity(chunk_size + FRAME_CIPHERTEXT * ENCRYPT_BATCH_FRAMES as usize);
-        ct_pending.extend_from_slice(&header.encode());
+        let mut ct_pending =
+            Vec::with_capacity(chunk_size + FRAME_CIPHERTEXT * ENCRYPT_BATCH_FRAMES as usize);
+        ct_pending.extend_from_slice(&header.encode(keys));
         BlobBuilder {
             blob_id,
             geometry,
@@ -207,7 +253,8 @@ impl BlobBuilder {
     pub fn append(&mut self, data: &[u8]) {
         assert!(data.len() as u64 <= self.remaining(), "blob overflow");
         if self.plaintext.capacity() == 0 {
-            self.plaintext.reserve_exact(self.geometry.capacity() as usize);
+            self.plaintext
+                .reserve_exact(self.geometry.capacity() as usize);
         }
         self.plaintext.extend_from_slice(data);
     }
@@ -239,13 +286,21 @@ impl BlobBuilder {
             let offset = self.ct_emitted;
             self.ct_emitted += data.len() as u64;
             let last = self.ct_emitted == self.geometry.blob_size;
-            out.push(UploadChunk { offset, data: Bytes::from(data), last });
+            out.push(UploadChunk {
+                offset,
+                data: Bytes::from(data),
+                last,
+            });
         }
         if flush_all && !self.ct_pending.is_empty() {
             let data = std::mem::take(&mut self.ct_pending);
             let offset = self.ct_emitted;
             self.ct_emitted += data.len() as u64;
-            out.push(UploadChunk { offset, data: Bytes::from(data), last: true });
+            out.push(UploadChunk {
+                offset,
+                data: Bytes::from(data),
+                last: true,
+            });
         }
         out
     }
@@ -311,10 +366,6 @@ pub fn parse_blob_name(name: &str) -> Option<[u8; 16]> {
     uuid::Uuid::parse_str(name).ok().map(|u| *u.as_bytes())
 }
 
-pub fn shard_of(blob_id: &[u8; 16]) -> String {
-    format!("{:02x}", blob_id[0])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,7 +404,17 @@ mod tests {
         }
         assert!(chunks.last().unwrap().last);
         assert_eq!(blob.len() as u64, g.blob_size);
-        assert_eq!(BlobHeader::decode(&blob).unwrap().blob_id, id);
+        assert_eq!(BlobHeader::decode(&keys, &blob).unwrap().blob_id, id);
+        assert!(
+            !blob[..BLOB_HEADER_LEN].windows(4).any(|w| w == BLOB_MAGIC),
+            "header must not show the magic"
+        );
+        let stranger = VaultKeys::new(SecretKey32::random(), [9; 16]);
+        assert!(BlobHeader::decode(&stranger, &blob).is_err());
+        assert_eq!(
+            keys.names().decode_bytes(&id),
+            Some(crate::names::ObjectName::Blob(id))
+        );
         // Decrypt a middle range.
         let (f0, f1) = g.frames_covering(300_000, 200_000);
         let (co, cl) = g.ct_span(f0, f1);
@@ -405,6 +466,10 @@ mod tests {
         let dec = t.elapsed();
         assert_eq!(pt.len(), data.len());
         let gbps = |d: std::time::Duration| g.blob_size as f64 / d.as_secs_f64() / 1e9;
-        eprintln!("encrypt 256 MiB: {enc:?} ({:.2} GB/s); decrypt: {dec:?} ({:.2} GB/s)", gbps(enc), gbps(dec));
+        eprintln!(
+            "encrypt 256 MiB: {enc:?} ({:.2} GB/s); decrypt: {dec:?} ({:.2} GB/s)",
+            gbps(enc),
+            gbps(dec)
+        );
     }
 }

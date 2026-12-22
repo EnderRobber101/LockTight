@@ -7,12 +7,33 @@ sees a folder of same-size random-looking files: no file names, sizes, counts, f
 contents. Keys use ML-KEM-1024 + X25519 (hybrid, quantum-resistant), the catalog is signed with
 ML-DSA-87 + Ed25519, and data is encrypted with AES-256-GCM.
 
-**Status: Phases 1–2 of 4.** The Rust core engine and a command-line client are done and
-heavily tested against a local stand-in for Drive and a fault-injecting fake of the Drive API.
-Still to come: the Finder mount (Phase 3) and the menu-bar app (Phase 4). It has **not yet been
-run against live Google Drive**, and the post-quantum libraries are not independently audited
-(see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#deltas-from-the-plan)). Don't make it the only
-copy of anything yet.
+**Status: Phases 1–5 built.** Built so far:
+- **The Rust core engine and a command-line client:** encrypted storage, defrag and GC, and
+  Reed–Solomon parity with a resumable Full Check and repair.
+- **The Finder mount (Phase 3):** the vault shows up as a folder, and changes stay on your Mac
+  until you commit them.
+- **The Mac app (Phase 4):** a menu bar app with Touch ID unlock, auto-lock, a drag-and-drop
+  uploader, offline files, the Full Check and repair, and the printable recovery kit
+  ([below](#the-mac-app)).
+- **Encrypted backups (Phase 5):** weekly or daily backups of chosen Mac folders to Google Drive
+  or a disk, with their own key file, two kept versions and a 5% spot check per run
+  ([below](#backups)).
+
+Testing: the core is heavily tested against a local stand-in for Drive and a fault-injecting fake
+of the Drive API, and it was tested live on Google Drive (uploads, parity repair, backups, Delete
+Vault and transfer speed). The mount is tested in-process. Its run through macOS's own NFS client
+is a script you run once ([below](#trying-the-finder-mount)). The app's logic is tested end to end
+against the real CLI; its screens are checked from rendered snapshots and were clicked through.
+
+**If the connection drops:** uploads continue from the last byte Google confirmed. Uploads,
+restores, checks and backups wait up to 15 minutes for the connection to come back, and the app
+says so. After that the job stops without publishing anything half done, and it can simply be run
+again. Opening a file in Finder does not wait: it gives an error after about a minute.
+
+**Not ready to publish yet.** The post-quantum libraries are not independently audited, the app
+is signed only for this Mac, and the Google sign-in is in Testing mode.
+[docs/RELEASE.md](docs/RELEASE.md) lists what is left. How and why it was built this way is in
+[docs/DESIGN.md](docs/DESIGN.md). Don't make it the only copy of anything yet.
 
 ## Build
 
@@ -22,6 +43,106 @@ Requires Rust 1.88+ (developed with 1.100) on macOS.
 cargo build --release
 cp target/release/locktight /usr/local/bin/    # optional
 ```
+
+## The Mac app
+
+Requires Xcode (developed with Xcode 27) and macOS 14 or later.
+
+```bash
+scripts/build-app.sh
+```
+
+```bash
+open build/LockTight.app
+```
+
+`build-app.sh` builds the CLI and the app, puts the CLI inside the app
+(`Contents/Helpers/locktight`) and signs both ad hoc, so no Apple developer account is needed.
+
+LockTight lives in the menu bar (a lock icon), with no Dock icon. The first run walks you
+through connecting Google Drive and creating a vault, or recovering one from your 24 words.
+- **Passphrase rule:** a new passphrase (vault or backup key file) needs at least 8 characters,
+  a capital letter and a symbol. A checklist under the fields ticks off each one as you type,
+  and the CLI checks the same rule.
+- **Recovery kit:** write the 24 words down, **Print…** them, or **Save as Text File…** (a USB
+  drive is best; the file is readable only by you and left out of Time Machine, and LockTight
+  warns before saving into iCloud Drive, Google Drive or Dropbox). To recover on another Mac,
+  type the words or use **Import Text File…** on that file.
+
+After that:
+- **Unlock** with your passphrase or Touch ID. The vault appears in Finder at `~/LockTight`.
+- **Lock** from the menu, automatically after 15 minutes to 24 hours (counted from unlocking), or
+  when the Mac sleeps. Quitting the app also locks. If the app crashes, the mount locks itself.
+
+Everything the CLI does for day-to-day use is in the main window. Its sidebar has three groups:
+
+**Files**
+- **Overview:** the vault, **Check for Changes from Other Macs**, **Open in Finder**, anything
+  not uploaded yet, and a **Storage** card: room left on Google Drive (with what sits in the
+  Drive trash), the vault's size there, wasted space with a **Clean Up…** button, and the last
+  Full Check. When Drive is getting full, a warning appears there and in the menu, with a
+  notification.
+- **Finder Changes:** the Pre-Flight Diff of what you changed in Finder; uploads exactly that.
+  **Automatic upload** does it for you in case you forget (staged changes wait on this Mac,
+  protected only by its own disk encryption, until they're uploaded). It is on by default, once
+  a day at 12:00 PM. In **Settings → Uploads** (or **Schedule…** on this page) pick every 15 or 30
+  minutes, 1–12 hours, or 1–14 days, and the time it starts from: "every 6 hours from 12:00 PM"
+  means 12 AM, 6 AM, 12 PM and 6 PM. It waits on phone hotspots and in Low Data Mode unless you
+  allow those, and if a batch would delete or replace more than 50 files (adjustable) it waits
+  for you to review instead. LockTight must be unlocked; a time missed while it was locked, asleep
+  or offline is made up at the next chance. **Pause Automatic Uploads** holds them for an hour,
+  until tomorrow morning, or until you resume them. Scheduled backups wait too.
+- **Upload:** takes files dropped on it straight from where they are. Nothing is copied to the
+  Mac first.
+- **Pause, Resume and Stop** are under the progress bar of every upload and backup, in the window
+  and in the menu bar. Pause keeps what was sent and continues from there; LockTight stays
+  unlocked meanwhile. Stop removes what was sent, and the next upload starts over. Your files and
+  changes stay on the Mac either way.
+- **Offline Files:** keeps chosen files in the encrypted SSD cache.
+- **Recently Deleted:** files and folders you deleted, newest first, each with **Restore**, until
+  Clean Up removes them for good.
+
+**Health**
+- **Check & Repair:** the Full Check (with a data-use notice, pause and continue) and parity
+  repair.
+- **Clean Up:** frees Drive space (what `gc` and `defrag` do). Pick which deleted files to remove
+  (all, or older than 7 or 30 days) and whether to repack mostly empty blobs, see a preview, then
+  confirm. Removing deleted files for good asks once more. It also clears **stray files**: blobs
+  left by an interrupted upload are deleted, and other leftovers (a second copy under one name,
+  an upload of an odd size, file lists older than the two kept) go to the Drive trash. It only
+  ever touches this vault's own files in `My Drive/LockTight`, recognized by names made with its
+  keys; the preview says how many other files in that folder it leaves alone.
+
+**Protection**
+- **Backups:** the encrypted folder backups (below), as a page of the window.
+- **Account & Security:** where the vault is stored and **Sign In Again…** for Google, **Change
+  Passphrase…**, Touch ID, the **Parity** setting (Off, 40+1, 40+2 or 20+2; it applies to blobs
+  uploaded from then on), the recovery kit, and **Delete Vault…** (moves every vault file to the
+  Drive trash after you type the vault's short ID and your passphrase).
+- **What Google Sees:** every file in `My Drive/LockTight` as Google sees it (a random name and
+  a size), with what each one is, worked out on this Mac: data blob, newest small files, parity,
+  file list, write lock, recovery seal, leftover, or not this vault's. Select one to see what it's
+  responsible for: which of your files a blob holds and how full it is, which blobs a parity
+  file protects (click one to jump to it), whether a file list is the one in use.
+
+**Internet Speed** explains the three modes and switches between them: **Slow Internet** (2
+downloads and 1 upload at a time, nothing fetched ahead), **Normal** (4 and 2, read-ahead up to
+64 MB) and **Fast** (16 and 8, read-ahead up to 256 MB, to fill a 1 Gbps line). The menu bar has
+the same choice without the explanations.
+
+**Offline Files** have no size limit of their own: they do not count toward the SSD cache.
+LockTight checks the Mac's free space first and always leaves 5 GB free.
+
+**Settings** has the auto-lock time, the automatic upload schedule, Touch ID, the internet speed,
+and the SSD and memory cache sizes. The only CLI-only command left for normal use is `drive old-folders`, a one-off
+tidy-up for test vaults made before the one-folder layout.
+
+Two things macOS asks once:
+- **Keychain:** the first time LockTight uses Google Drive after a rebuild, macOS asks whether
+  `locktight` may use the "app.locktight.LockTight" Keychain item. Click **Always Allow**. Each
+  rebuild changes the ad-hoc signature, so it asks again.
+- **Touch ID** needs at least one fingerprint in System Settings → Touch ID & Password. Until
+  then the Touch ID switch in Settings is off, with the reason shown.
 
 ## Quick start without Google (local folder stands in for Drive)
 
@@ -52,9 +173,13 @@ anything. `--yes` skips the question (the diff is still printed); `--dry-run` on
 
 | Command | What it does |
 |---|---|
-| `init [--backend drive\|local:PATH]` | Create a vault and print the 24-word recovery kit |
-| `recover [--backend …] [--vault-id HEX]` | Set up this Mac from the recovery kit |
-| `drive login \| status` | Connect your own Google OAuth client |
+| `init [--backend drive\|local:PATH] [--parity 40+2] [--save-kit FILE]` | Create a vault and print the 24-word recovery kit (`--save-kit` also writes it to a text file) |
+| `recover [--backend …] [--kit-file FILE]` | Set up this Mac from the recovery kit: typed, or read from the kit's text file (the 24 words find the vault) |
+| `storage` | Room left on Google Drive, the vault's size, wasted space, the last Full Check, and a warning when Drive is filling up |
+| `inspect` | Show exactly what Google sees in the `LockTight` folder, and what each file is |
+| `destroy [-y]` | Move all of this vault's files to the Drive trash (restorable for 30 days, then `recover`) and remove it from this Mac |
+| `drive login \| status \| space` | Connect your own Google OAuth client; `space` shows the Google account's storage (free, used, in the trash) |
+| `drive old-folders [--trash]` | Find folders an earlier LockTight version left in `My Drive/LockTight`, and move them to the Drive trash |
 | `vaults` / `status` | Vaults on this Mac / statistics for one |
 | `ls [PATH] [-l] [--deleted]` | List a folder |
 | `put SRC… [--to DIR]` | Copy files/folders in (unchanged files are skipped, changed ones overwritten) |
@@ -63,15 +188,68 @@ anything. `--yes` skips the question (the diff is still printed); `--dry-run` on
 | `mkdir PATH` / `mv SRC DST` | Folders and renames (catalog only, instant) |
 | `gc [--older-than 30d]` | Purge deleted files and free Drive space |
 | `defrag [--threshold 0.2] [--path DIR]` | Repack fragmented blobs, verified before commit |
-| `verify [--full]` | Check every blob exists (`--full`: download and hash every file) |
+| `verify [--full]` | Check every blob and parity object exists (`--full`: download and hash every file) |
+| `check [--sample 5%] [--max-rate 5MiB] [--restart] [--pause]` | Full Check of every blob, file and parity object, with a data-use notice first. Ctrl-C pauses; run it again to continue |
+| `repair [--catalog-from-mac]` | Rebuild missing or damaged blobs and parity from the rest of their group. Each rebuilt object is uploaded and checked before the damaged copy goes to the trash, and an interrupted repair is finished or undone next time. `--catalog-from-mac` restores the file list from this Mac's last checked copy when the one on Drive is damaged or missing |
+| `resume` | Finish an upload an interruption left unpublished, after showing what it will publish or remove. Opening and syncing never do this on their own |
+| `writer status` / `writer take-over --other-mac-stopped` | Which Mac may change the vault. A Mac set up from the recovery kit starts read-only; taking over needs you to confirm LockTight has stopped on the other Mac |
+| `parity [K+M\|off]` | Show or change parity (default 40+2: any 2 lost blobs per group of 42 rebuildable, 5% extra space) |
 | `passwd` | Change this Mac's passphrase |
 
-Global options: `--vault ID`, `--home DIR`, `--upload-concurrency N` (default 3),
+**Finder mount (Phase 3).** While a vault is mounted, the commands above that change it refuse
+to run. You make changes in the folder instead and upload them with `commit`.
+
+| Command | What it does |
+|---|---|
+| `mount [--at DIR] [--mode slow\|normal\|fast] [--ssd-cache 10GiB] [--ram-cache 1GiB] [--no-zip-folders]` | Show the vault as a folder (default `~/LockTight`). Runs until Ctrl-C or `unmount` |
+| `unmount` | Unmount it. Changes not yet uploaded are kept on this Mac for the next mount |
+| `changes` | The Pre-Flight Diff of everything changed in the folder and not uploaded yet |
+| `commit [-y] [--dry-run]` | Show that diff and upload the changes |
+| `discard [PATH] [-y]` | Throw away changes not yet uploaded (everything, or one item and what is below it) |
+| `pin PATH` / `unpin PATH` / `pins` | Keep a file or folder on this Mac for offline use (downloads it now), stop keeping it, list what is kept |
+| `mode slow\|normal\|fast` | Change the internet speed while mounted (`--slow` and `standard` still work) |
+| `cache [--ssd 20GiB] [--ram 2GiB] [--clear]` | Show cache use, or change sizes, or empty the caches (pinned data stays and does not count toward the SSD size) |
+| `sync` | Pull changes other Macs made (the mount also does this every 10 minutes) |
+| `status` | While mounted, shows the mount: no passphrase needed |
+
+Global options: `--vault ID`, `--home DIR`, `--upload-concurrency N` (default 4),
 `--download-concurrency N` (default 8), `--zstd-level N` (default 6), `--force-unlock`.
 
 Environment variables for scripting: `LOCKTIGHT_PASSPHRASE`, `LOCKTIGHT_NEW_PASSPHRASE`,
 `LOCKTIGHT_RECOVERY_WORDS`, `LOCKTIGHT_HOME`, `LOCKTIGHT_LOG=debug`. Environment variables are
-visible to other processes of your user, so prefer the prompts for real use.
+visible to other processes of your user, so prefer the prompts for real use. The variables that
+point at a test Drive server or a token file exist only in builds with `--features test-tools`;
+the normal build keeps the Google sign-in in the Keychain and talks only to Google.
+
+## Backups
+
+Backups copy chosen Mac folders to Google Drive (the same `LockTight` folder) or to a disk. They
+have their own key file, separate from the vault's 24 words, and the Mac can write backups but
+not open them. Restoring always needs the key file.
+
+```bash
+locktight backup init --folder ~/Documents          # saves "LockTight Backup Key.txt" in ~/Downloads
+locktight backup verify-key "/Volumes/USB/LockTight Backup Key.txt"   # after moving it to a USB drive
+locktight backup run
+locktight backup restore --key-file "/Volumes/USB/LockTight Backup Key.txt" --to ~/Restored
+```
+
+| Command | What it does |
+|---|---|
+| `backup init --folder DIR… [--target drive\|local:DIR] [--key-folder DIR] [--with-passphrase]` | Set up a backup and save its key file |
+| `backup verify-key FILE [--trash-downloads-copy]` | Check the key file; runs refuse until this has worked once |
+| `backup run` / `status` / `list` | Back up now / show the backup / list backups on this Mac |
+| `backup config [--add-folder] [--remove-folder] [--add-exclude] [--remove-exclude] [--schedule weekly\|daily]` | Change what is backed up and when |
+| `backup pin VERSION` / `unpin` | Keep one version beyond the usual two |
+| `backup versions --key-file FILE` | List the versions the key file opens |
+| `backup restore --key-file FILE [--version latest\|previous\|N] [--to DIR] [--overwrite] [PATHS…]` | Restore files, checking each one's SHA-512 |
+| `backup new-key [--key-folder DIR]` | Make a new key file; the next run uploads everything again under it |
+| `backup delete [-y]` | Move every file of the backup to the trash (Google Drive keeps them 30 days) and stop backing up. Vaults, other backups and your own files are not touched |
+| `backup forget [-y]` | Remove this Mac's record of the backup (nothing on the target is touched; the key file still restores it) |
+
+`--key-file -` reads the key (words or characters) from the `BACKUP_KEY` environment variable.
+In the app: the **Backups** page. Its **More** menu has **Stop Backing Up This Mac…** (keeps the
+backups) and **Delete This Backup…** (moves them to the trash).
 
 ## Tests
 
@@ -83,15 +261,71 @@ cargo test --release -p locktight-core --test large -- --ignored --nocapture   #
 cargo test --release -p locktight-core --lib -- --ignored --nocapture          # AES-GCM benchmark
 ```
 
+The Mac app:
+
+```bash
+(cd app && swift test)                 # app logic + an end-to-end run against the real CLI
+scripts/app-plumbing-test.sh           # the CLI and socket features the app uses
+scripts/build-app.sh && scripts/app-selftest.sh   # the built app's own unlock/status/lock
+app/.build/debug/LockTight --snapshot /tmp/lt-snap   # render every screen to PNG
+```
+
 What each suite proves is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#tests).
+Step-by-step instructions for the two end-to-end scripts are in [docs/TESTING.md](docs/TESTING.md):
+- `scripts/mount-smoke-test.sh` tests the Finder mount.
+- `scripts/feature-tests.sh` runs every command, then damages a throwaway vault about 20 ways to
+  check that LockTight notices and repairs.
+- `scripts/live-repair-test.sh vault|backup` does the same against the real Google Drive with
+  throwaway data, on a separate Google test account (`LIVE_TOKEN_FILE`). It damages only objects
+  the run created, with the hidden `test-damage` command of
+  `cargo build --release -p locktight-cli --features test-tools`, then deletes them to the Drive
+  trash. `LIVE_TARGET=local:/path` dry-runs it on a folder.
+
+- `scripts/live-bigfile-test.py` uploads a 600 MB file to the real Google Drive with a throwaway
+  vault, restores it on a simulated new Mac and compares the two.
+- `scripts/live-pause-test.py` tests Pause, Resume, Stop and Finder tags on the real Google Drive with
+  a throwaway vault, which goes to the Drive trash afterwards.
+- `scripts/live-outage-test.py` drops only LockTight's own connection during an upload and a restore on
+  the real Google Drive, kills an upload half-way and runs Clean Up, then lets the app upload a
+  Finder change by itself. Run it in Terminal, because macOS lets Terminal write into the mount. The
+  throwaway vault goes to the Drive trash.
+- `scripts/live-speed-test.sh [MIB]` measures uploads and downloads on the real Google Drive with a
+  throwaway vault, then moves it to the Drive trash. It uses your normal sign-in and damages
+  nothing.
+
+### Trying the Finder mount
+
+```bash
+scripts/mount-smoke-test.sh
+```
+
+This script tests the whole mount end to end through macOS's own NFS client:
+1. It creates a throwaway vault on a local stand-in for Drive, in a temporary folder.
+2. It mounts the vault, hidden from Finder's sidebar.
+3. It reads the files, and edits them with `cp`, `mv`, `rm`, `ln` and `>>`.
+4. It commits, unmounts, then reads everything back and verifies it.
+
+It touches nothing else, and deletes everything when it finishes.
+
+The first time a terminal app reads a mounted network folder, macOS asks whether to allow it.
+Click Allow, or turn the app on under System Settings → Privacy & Security → Files & Folders →
+Network Volumes. Finder itself needs no permission.
 
 ## Layout
 
 ```
 crates/locktight-core   engine: crypto, blob format, packer, reader, catalog, Drive client, GC/defrag
+crates/locktight-mount  Phase 3: the NFSv3 Finder mount, staging overlay, RAM/SSD caches, zip browsing
 crates/locktight-cli    the `locktight` command
-docs/                   architecture + Google OAuth setup
+app/                    Phase 4: the SwiftUI menu bar app (LockTightKit library + LockTight app)
+vendor/nfsserve         NFSv3 server library (BSD-3-Clause), vendored with LockTight's hardening patches
+scripts/                build-app.sh (builds build/LockTight.app), the test scripts (see Tests)
+docs/                   plan, architecture + Google OAuth setup
 ```
 
 Local data lives in `~/Library/Application Support/LockTight/` (key file, catalog, tail cache;
-folder mode 0700). The Drive refresh token is kept in the macOS Keychain.
+folder mode 0700). The mount adds two folders inside each vault's folder there:
+- `cache/` holds the encrypted page cache.
+- `stage/` holds changes not yet uploaded. These are unencrypted, like any file on your Mac. The Drive refresh token is kept in the macOS Keychain.
+
+The app adds `app/` there: the Touch ID unlock key, sealed to this Mac's Secure Enclave.

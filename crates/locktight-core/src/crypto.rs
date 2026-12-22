@@ -97,7 +97,8 @@ impl std::fmt::Debug for SecretKey32 {
 pub fn hkdf_sha512(ikm: &[u8], salt: &[u8], info: &[&[u8]], out: &mut [u8]) {
     let hk = Hkdf::<Sha512>::new(Some(salt), ikm);
     let info_cat: Vec<u8> = info.concat();
-    hk.expand(&info_cat, out).expect("HKDF output length is valid");
+    hk.expand(&info_cat, out)
+        .expect("HKDF output length is valid");
 }
 
 pub fn hkdf_key(ikm: &[u8], salt: &[u8], info: &[&[u8]]) -> SecretKey32 {
@@ -108,6 +109,26 @@ pub fn hkdf_key(ikm: &[u8], salt: &[u8], info: &[&[u8]]) -> SecretKey32 {
 
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     Sha512::digest(data).into()
+}
+
+/// SHA-512 of a file's contents, streamed.
+pub fn sha512_file_path(path: &std::path::Path) -> crate::error::Result<[u8; 64]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha512::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().into())
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -165,11 +186,25 @@ impl VaultKeys {
     }
 
     pub fn catalog_key(&self, snapshot_salt: &[u8; 32]) -> SecretKey32 {
-        hkdf_key(self.mk.expose(), snapshot_salt, &[KDF_CATALOG, &self.vault_id])
+        hkdf_key(
+            self.mk.expose(),
+            snapshot_salt,
+            &[KDF_CATALOG, &self.vault_id],
+        )
     }
 
     pub fn config_mac_key(&self) -> SecretKey32 {
         hkdf_key(self.mk.expose(), &self.vault_id, &[KDF_CONFIG_MAC])
+    }
+
+    /// Keyed, random-looking names for every object this vault stores on Drive.
+    pub fn names(&self) -> crate::names::Names {
+        crate::names::Names::new(&hkdf_key(self.mk.expose(), &self.vault_id, &[KDF_NAMES]))
+    }
+
+    /// Key for one write of the encrypted lease object (`salt` is fresh per write).
+    pub fn lock_key(&self, salt: &[u8; 32]) -> SecretKey32 {
+        hkdf_key(self.mk.expose(), salt, &[KDF_LOCK, &self.vault_id])
     }
 
     /// The catalog signing keypair is derived from MK, so verification never has to trust a public
@@ -196,7 +231,10 @@ pub struct FrameCipher {
 impl FrameCipher {
     pub fn new(key: &SecretKey32, aad_prefix: &[u8]) -> Self {
         let cipher = Aes256Gcm::new(key.expose().into());
-        FrameCipher { cipher, aad_prefix: aad_prefix.to_vec() }
+        FrameCipher {
+            cipher,
+            aad_prefix: aad_prefix.to_vec(),
+        }
     }
 
     fn nonce_and_aad(&self, index: u64) -> (Nonce<aes_gcm::aead::consts::U12>, Vec<u8>) {
@@ -255,6 +293,36 @@ pub fn open_once(key: &SecretKey32, aad: &[u8], ct: &[u8]) -> Result<Zeroizing<V
     Ok(out)
 }
 
+/// Frame index reserved for small encrypted header fields that share a stream key with the frames
+/// (frames use indices from 0, far below this), so nonces never repeat under one key.
+pub const HEADER_FRAME_INDEX: u64 = u64::MAX;
+/// Frame index reserved for an encrypted trailer (the catalog signature).
+pub const TRAILER_FRAME_INDEX: u64 = u64::MAX - 1;
+
+/// `len (u32 BE) || data || zeros` to exactly `size` bytes, so ciphertext length reveals nothing.
+pub fn pad_to(data: &[u8], size: usize) -> Result<Zeroizing<Vec<u8>>> {
+    if data.len() + 4 > size {
+        return Err(Error::Invalid(format!(
+            "{} bytes do not fit in a {size}-byte padded object",
+            data.len()
+        )));
+    }
+    let mut out = Zeroizing::new(vec![0u8; size]);
+    out[..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    out[4..4 + data.len()].copy_from_slice(data);
+    Ok(out)
+}
+
+pub fn unpad(padded: &[u8]) -> Result<&[u8]> {
+    if padded.len() < 4 {
+        return Err(Error::Integrity("padded object too short".into()));
+    }
+    let n = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
+    padded
+        .get(4..4 + n)
+        .ok_or_else(|| Error::Integrity("padded object length is out of range".into()))
+}
+
 // ------------------------------------------------------------------------------------------------
 // Hybrid KEM: ML-KEM-1024 + X25519
 // ------------------------------------------------------------------------------------------------
@@ -304,7 +372,9 @@ impl HybridKemSecret {
         let ek = self.mlkem.encapsulation_key().to_bytes();
         HybridKemPublic {
             mlkem_ek: ek.to_vec(),
-            x25519_pk: x25519_dalek::PublicKey::from(&self.x25519).as_bytes().to_vec(),
+            x25519_pk: x25519_dalek::PublicKey::from(&self.x25519)
+                .as_bytes()
+                .to_vec(),
         }
     }
 }
@@ -331,9 +401,14 @@ fn hybrid_kek(
 }
 
 /// Seal `plaintext` so only the holder of the matching [`HybridKemSecret`] can open it.
-pub fn hybrid_seal(recipient: &HybridKemPublic, aad: &[u8], plaintext: &[u8]) -> Result<HybridEnvelope> {
-    let ek_arr = ml_kem::Key::<ml_kem::EncapsulationKey<MlKem1024>>::try_from(&recipient.mlkem_ek[..])
-        .map_err(|_| Error::Crypto("bad ML-KEM-1024 public key length".into()))?;
+pub fn hybrid_seal(
+    recipient: &HybridKemPublic,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<HybridEnvelope> {
+    let ek_arr =
+        ml_kem::Key::<ml_kem::EncapsulationKey<MlKem1024>>::try_from(&recipient.mlkem_ek[..])
+            .map_err(|_| Error::Crypto("bad ML-KEM-1024 public key length".into()))?;
     let ek = ml_kem::EncapsulationKey::<MlKem1024>::new(&ek_arr).map_err(crypto_err)?;
     let (ct, ss_mlkem) = ek.encapsulate();
 
@@ -346,10 +421,19 @@ pub fn hybrid_seal(recipient: &HybridKemPublic, aad: &[u8], plaintext: &[u8]) ->
     let eph_pub = x25519_dalek::PublicKey::from(&eph);
     let ss_x = eph.diffie_hellman(&x25519_dalek::PublicKey::from(x_pk_bytes));
     if !ss_x.was_contributory() {
-        return Err(Error::Crypto("X25519 produced a non-contributory shared secret".into()));
+        return Err(Error::Crypto(
+            "X25519 produced a non-contributory shared secret".into(),
+        ));
     }
 
-    let kek = hybrid_kek(&ss_mlkem, ss_x.as_bytes(), &ct, eph_pub.as_bytes(), recipient, aad);
+    let kek = hybrid_kek(
+        &ss_mlkem,
+        ss_x.as_bytes(),
+        &ct,
+        eph_pub.as_bytes(),
+        recipient,
+        aad,
+    );
     Ok(HybridEnvelope {
         suite: SUITE_V1,
         mlkem_ct: ct.to_vec(),
@@ -358,9 +442,16 @@ pub fn hybrid_seal(recipient: &HybridKemPublic, aad: &[u8], plaintext: &[u8]) ->
     })
 }
 
-pub fn hybrid_open(secret: &HybridKemSecret, env: &HybridEnvelope, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub fn hybrid_open(
+    secret: &HybridKemSecret,
+    env: &HybridEnvelope,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     if env.suite != SUITE_V1 {
-        return Err(Error::Crypto(format!("unsupported crypto suite {}", env.suite)));
+        return Err(Error::Crypto(format!(
+            "unsupported crypto suite {}",
+            env.suite
+        )));
     }
     let ct = ml_kem::Ciphertext::<MlKem1024>::try_from(&env.mlkem_ct[..])
         .map_err(|_| Error::Crypto("bad ML-KEM-1024 ciphertext length".into()))?;
@@ -370,8 +461,17 @@ pub fn hybrid_open(secret: &HybridKemSecret, env: &HybridEnvelope, aad: &[u8]) -
         .as_slice()
         .try_into()
         .map_err(|_| Error::Crypto("bad X25519 ephemeral key length".into()))?;
-    let ss_x = secret.x25519.diffie_hellman(&x25519_dalek::PublicKey::from(eph));
-    let kek = hybrid_kek(&ss_mlkem, ss_x.as_bytes(), &env.mlkem_ct, &env.x25519_eph, &secret.public(), aad);
+    let ss_x = secret
+        .x25519
+        .diffie_hellman(&x25519_dalek::PublicKey::from(eph));
+    let kek = hybrid_kek(
+        &ss_mlkem,
+        ss_x.as_bytes(),
+        &env.mlkem_ct,
+        &env.x25519_eph,
+        &secret.public(),
+        aad,
+    );
     open_once(&kek, aad, &env.sealed)
 }
 
@@ -402,7 +502,10 @@ impl HybridSigner {
     }
 
     pub fn verifier(&self) -> HybridVerifier {
-        HybridVerifier { mldsa: self.mldsa.expanded_key().verifying_key(), ed: self.ed.verifying_key() }
+        HybridVerifier {
+            mldsa: self.mldsa.expanded_key().verifying_key(),
+            ed: self.ed.verifying_key(),
+        }
     }
 
     /// Returns `ed25519_sig (64) || ml_dsa_87_sig (4627)`.
@@ -475,7 +578,11 @@ impl RecoverySeed {
     }
 
     pub fn from_words(words: &str) -> Result<Self> {
-        let normalized = words.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let normalized = words
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         let m = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &normalized)
             .map_err(|e| Error::BadRecoveryKit(e.to_string()))?;
         let entropy = Zeroizing::new(m.to_entropy());
@@ -510,16 +617,25 @@ pub struct KdfParams {
 
 impl KdfParams {
     /// 1 GiB, 3 passes, 4 lanes: roughly one second on Apple Silicon.
-    pub const INTERACTIVE: KdfParams = KdfParams { m_cost_kib: 1024 * 1024, t_cost: 3, p_cost: 4 };
+    pub const INTERACTIVE: KdfParams = KdfParams {
+        m_cost_kib: 1024 * 1024,
+        t_cost: 3,
+        p_cost: 4,
+    };
     /// For tests only.
-    pub const INSECURE_FAST: KdfParams = KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+    pub const INSECURE_FAST: KdfParams = KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
 
     pub fn derive(&self, passphrase: &[u8], salt: &[u8]) -> Result<SecretKey32> {
         let params = argon2::Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(crypto_err)?;
         let a2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut out = Zeroizing::new([0u8; 32]);
-        a2.hash_password_into(passphrase, salt, &mut out[..]).map_err(crypto_err)?;
+        a2.hash_password_into(passphrase, salt, &mut out[..])
+            .map_err(crypto_err)?;
         Ok(SecretKey32::from_bytes(&out))
     }
 }
@@ -576,7 +692,10 @@ mod tests {
         let env = hybrid_seal(&pk, b"aad", b"master key bytes").unwrap();
         assert_eq!(env.mlkem_ct.len(), MLKEM1024_CT_LEN);
         let again = RecoverySeed::from_words(&words).unwrap().kem_secret();
-        assert_eq!(&hybrid_open(&again, &env, b"aad").unwrap()[..], b"master key bytes");
+        assert_eq!(
+            &hybrid_open(&again, &env, b"aad").unwrap()[..],
+            b"master key bytes"
+        );
         assert!(hybrid_open(&again, &env, b"other").is_err());
         let wrong = RecoverySeed::generate().kem_secret();
         assert!(hybrid_open(&wrong, &env, b"aad").is_err());
@@ -601,9 +720,15 @@ mod tests {
 
     #[test]
     fn argon2_derives() {
-        let a = KdfParams::INSECURE_FAST.derive(b"pw", b"saltsaltsaltsalt").unwrap();
-        let b = KdfParams::INSECURE_FAST.derive(b"pw", b"saltsaltsaltsalt").unwrap();
-        let c = KdfParams::INSECURE_FAST.derive(b"pw2", b"saltsaltsaltsalt").unwrap();
+        let a = KdfParams::INSECURE_FAST
+            .derive(b"pw", b"saltsaltsaltsalt")
+            .unwrap();
+        let b = KdfParams::INSECURE_FAST
+            .derive(b"pw", b"saltsaltsaltsalt")
+            .unwrap();
+        let c = KdfParams::INSECURE_FAST
+            .derive(b"pw2", b"saltsaltsaltsalt")
+            .unwrap();
         assert_eq!(a.expose(), b.expose());
         assert_ne!(a.expose(), c.expose());
     }

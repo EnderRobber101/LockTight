@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/locktight-core", "crates/locktight-cli"]
+members = ["crates/locktight-core", "crates/locktight-cli", "crates/locktight-mount"]
+exclude = ["vendor/nfsserve"]
 
 [workspace.package]
 version = "0.1.0"

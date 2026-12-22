@@ -8,7 +8,8 @@
 //! 3. Upload the encrypted, signed snapshot (re-attempted on next start if we crash first).
 //! 4. Delete PENDING_GC blobs and old snapshots from the backend.
 
-use crate::backend::{DynBackend, ObjectKind, RetryPolicy, VAULT_CONFIG_NAME, catalog_name, parse_catalog_name, retry};
+use crate::attrs::Attrs;
+use crate::backend::{DynBackend, ObjectInfo, ObjectKind, RetryPolicy, delete_unfinished, retry};
 use crate::catalog::*;
 use crate::consts::*;
 use crate::crypto::{KdfParams, RecoverySeed, SecretKey32, VaultKeys, random_array, sha512};
@@ -16,15 +17,20 @@ use crate::error::{Error, Result};
 use crate::format::{Geometry, decrypt_frames};
 use crate::home::{Home, write_atomic};
 use crate::lease::Lease;
+use crate::lease::LockCodec;
+use crate::local_blob::{LocalBlob, read_local};
+use crate::names::{ObjectName, config_name, object_name};
 use crate::packer::{PackItem, PackOutput, PackSource, Packer, PackerConfig};
-use crate::preflight::{ChangeSet, FileChange, Overwrite};
+use crate::preflight::{ChangeSet, FileChange, LeftOut, Overwrite, Rename};
 use crate::progress::Progress;
-use crate::reader::{BlobLoc, FileSink, FileTarget, ReadCtx, ReadFile, VerifySink, read_files};
+use crate::reader::{BlobLoc, FileSink, FileTarget, ReadCtx, ReadFile, read_files};
+use crate::restore_names::RestoreNames;
 use crate::snapshot::{decode_snapshot, encode_snapshot};
 use crate::vaultfile::{KeyFile, VaultConfig};
+use crate::writer::WRITER_META;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,7 +53,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            upload_concurrency: 3,
+            upload_concurrency: 4,
             download_concurrency: 8,
             zstd_level: 6,
             upload_chunk: DEFAULT_UPLOAD_CHUNK,
@@ -62,10 +68,23 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct LocalState {
-    uploaded_version: u64,
-    high_water: u64,
+pub(crate) struct LocalState {
+    pub(crate) uploaded_version: u64,
+    pub(crate) high_water: u64,
     tail: Option<TailState>,
+    #[serde(default)]
+    pub(crate) parity_cache: Option<crate::stripes::ParityCache>,
+    /// Download speed measured by the last check (bytes per second), for time estimates.
+    #[serde(default)]
+    pub(crate) recent_download_bps: Option<u64>,
+    /// SHA-512 (hex) of the sealed vault config as this Mac uploaded or opened it, so damage to
+    /// the storage copy can be detected without the recovery words.
+    #[serde(default)]
+    pub(crate) config_sha512: Option<String>,
+    /// Set when this Mac joined the vault with the recovery kit. A new installation starts
+    /// read-only until it is made the vault's writer (`Vault::take_over_writer`).
+    #[serde(default)]
+    pub(crate) new_install: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +92,13 @@ struct TailState {
     blob_id: String,
     len: u64,
     sha512: String,
+}
+
+/// What `Vault::destroy` moved to the trash.
+#[derive(Clone, Debug, Default)]
+pub struct DestroyReport {
+    pub files: u64,
+    pub bytes: u64,
 }
 
 pub struct Vault {
@@ -85,9 +111,16 @@ pub struct Vault {
     pub progress: Arc<Progress>,
     pub(crate) geometry: Geometry,
     holder: String,
-    state: LocalState,
-    tail_cache: Option<(String, Arc<Vec<u8>>)>,
+    pub(crate) state: LocalState,
+    tail_cache: Option<(String, Arc<LocalBlob>)>,
     lease: Option<Lease>,
+    /// This Mac's per-vault write gate, held from `acquire_lease` to `release`.
+    gate: Option<crate::write_gate::WriteGate>,
+    /// While set (`hold_write` .. `end_hold`), `release` keeps the gate and the lease, so several
+    /// steps run as one exclusive operation.
+    hold: bool,
+    /// The next commit records this Mac as the vault's writer.
+    pub(crate) claim_writer: bool,
     in_txn: bool,
 }
 
@@ -111,7 +144,13 @@ pub enum EntryKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PutAction {
     Add,
-    Overwrite { old_node: i64 },
+    Overwrite {
+        old_node: i64,
+    },
+    /// The contents are the same; only Finder tags or other attributes differ.
+    UpdateAttrs {
+        node: i64,
+    },
     Unchanged,
     CreateDir,
     ExistingDir,
@@ -125,14 +164,21 @@ pub struct PutEntry {
     pub size: u64,
     pub mtime: i64,
     pub mode: u32,
+    /// Finder tags and other extended attributes (files and folders).
+    pub attrs: Attrs,
     pub action: PutAction,
 }
+
+pub use crate::catalog::CatalogOp;
 
 #[derive(Clone, Debug)]
 pub struct PutPlan {
     pub version: u64,
     pub entries: Vec<PutEntry>,
     pub changes: ChangeSet,
+    /// Fail instead of leaving out a file that cannot be read. Set for the Finder mount's staged
+    /// changes: those are LockTight's own copies, and one that went missing must not be dropped.
+    pub strict: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,6 +188,8 @@ pub struct PutReport {
     pub bytes_stored: u64,
     pub blobs_written: usize,
     pub version: u64,
+    /// Files on this Mac that were not uploaded, and why.
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +204,8 @@ pub struct GetReport {
     pub files: u64,
     pub bytes: u64,
     pub dirs: u64,
+    /// Items written under another name, because the disk sees two names as the same.
+    pub renamed: Vec<Rename>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -165,15 +215,27 @@ pub struct VerifyReport {
     pub wrong_size_blobs: Vec<String>,
     pub orphan_blobs: Vec<String>,
     pub catalog_errors: Vec<String>,
+    /// Parity objects the catalog records that storage does not hold (or holds at a wrong size).
+    pub missing_parity: Vec<String>,
+    /// Parity bookkeeping problems (stripe invariants).
+    pub parity_errors: Vec<String>,
+    /// Sealed blobs no parity covers (normal right after parity is turned on, until the next
+    /// write or `defrag`; also when parity is off).
+    pub unprotected_sealed: u64,
     pub files_verified: u64,
     pub files_corrupt: Vec<String>,
+    /// Damage to the sealed vault config or the newest catalog snapshot on storage.
+    pub control_problems: Vec<String>,
 }
 
 impl VerifyReport {
     pub fn is_clean(&self) -> bool {
-        self.missing_blobs.is_empty()
+        self.control_problems.is_empty()
+            && self.missing_blobs.is_empty()
             && self.wrong_size_blobs.is_empty()
             && self.catalog_errors.is_empty()
+            && self.missing_parity.is_empty()
+            && self.parity_errors.is_empty()
             && self.files_corrupt.is_empty()
     }
 }
@@ -199,6 +261,17 @@ pub struct StatusReport {
     pub garbage_bytes: u64,
 }
 
+/// One deleted file or folder that can still be restored.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeletedItem {
+    pub path: String,
+    pub folder: bool,
+    /// Files deleted with it (1 for a file).
+    pub files: u64,
+    pub bytes: u64,
+    pub deleted_at: i64,
+}
+
 pub fn new_vault_id() -> [u8; 16] {
     random_array()
 }
@@ -212,19 +285,7 @@ pub(crate) fn hex_sha(v: &Option<Vec<u8>>) -> Option<String> {
 }
 
 fn sha512_file(path: &Path) -> Result<[u8; 64]> {
-    use sha2::{Digest, Sha512};
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut h = Sha512::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().into())
+    crate::crypto::sha512_file_path(path)
 }
 
 fn parent_of(path: &str) -> (String, String) {
@@ -251,29 +312,37 @@ impl Vault {
     ) -> Result<(Vault, RecoverySeed)> {
         let dir = home.vault_dir(&vault_id);
         if dir.join("keyfile.json").exists() {
-            return Err(Error::Exists(format!("a local vault {} already exists", hex::encode(vault_id))));
+            return Err(Error::Exists(format!(
+                "a local vault {} already exists",
+                hex::encode(vault_id)
+            )));
         }
         backend.prepare().await?;
-        if backend.get_named(ObjectKind::VaultConfig, VAULT_CONFIG_NAME).await?.is_some() {
-            return Err(Error::Exists("the backend already holds a vault with this id".into()));
-        }
         let keys = VaultKeys::new(SecretKey32::random(), vault_id);
         let seed = RecoverySeed::generate();
         let created = now_unix();
         let config = VaultConfig::new(&keys, geometry, &seed.kem_secret().public(), created)?;
         let cfg_bytes = serde_json::to_vec_pretty(&config)?;
+        let sealed = Bytes::from(config.seal_for_drive()?);
+        let sealed_name = config_name(&config.recovery_public);
         std::fs::create_dir_all(&dir)?;
-        write_atomic(&dir.join("keyfile.json"), &serde_json::to_vec_pretty(&KeyFile::wrap(&keys, passphrase, kdf)?)?)?;
+        write_atomic(
+            &dir.join("keyfile.json"),
+            &serde_json::to_vec_pretty(&KeyFile::wrap(&keys, passphrase, kdf)?)?,
+        )?;
         write_atomic(&dir.join("vault.json"), &cfg_bytes)?;
-        retry(&settings.retry, "upload vault.json", || {
-            backend.put_named(ObjectKind::VaultConfig, VAULT_CONFIG_NAME, Bytes::from(cfg_bytes.clone()))
+        retry(&settings.retry, "upload vault config", || {
+            backend.put_named(ObjectKind::VaultConfig, &sealed_name, sealed.clone())
         })
         .await?;
         let catalog = Catalog::open(&dir.join("catalog.db"))?;
         catalog.meta_set("vault_id", &hex::encode(vault_id))?;
         catalog.meta_set("snapshot_version", "0")?;
         let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
+        v.state.config_sha512 = Some(hex::encode(sha512(&sealed)));
+        v.save_state()?;
         v.acquire_lease().await?;
+        v.claim_writer = true;
         v.txn_begin()?;
         v.txn_commit()?;
         v.upload_snapshot().await?;
@@ -289,23 +358,81 @@ impl Vault {
         passphrase: &[u8],
         settings: Settings,
     ) -> Result<Vault> {
-        let dir = home.vault_dir(&vault_id);
-        let kf: KeyFile = serde_json::from_slice(
-            &std::fs::read(dir.join("keyfile.json"))
-                .map_err(|_| Error::NotFound(format!("no key file for vault {}", hex::encode(vault_id))))?,
-        )?;
+        let keys = Self::read_key_file(home, &vault_id)?.unwrap(passphrase)?;
+        Self::open_unlocked(home, vault_id, backend, keys, settings).await
+    }
+
+    /// Unlock with the quick-unlock key (Touch ID in the Mac app) instead of the passphrase.
+    pub async fn unlock_quick(
+        home: &Home,
+        vault_id: [u8; 16],
+        backend: DynBackend,
+        quick_key: &SecretKey32,
+        settings: Settings,
+    ) -> Result<Vault> {
+        let keys = Self::read_key_file(home, &vault_id)?.unwrap_quick(quick_key)?;
+        Self::open_unlocked(home, vault_id, backend, keys, settings).await
+    }
+
+    fn read_key_file(home: &Home, vault_id: &[u8; 16]) -> Result<KeyFile> {
+        let dir = home.vault_dir(vault_id);
+        Ok(serde_json::from_slice(
+            &std::fs::read(dir.join("keyfile.json")).map_err(|_| {
+                Error::NotFound(format!("no key file for vault {}", hex::encode(vault_id)))
+            })?,
+        )?)
+    }
+
+    /// Add a quick-unlock slot to this Mac's key file (needs the passphrase) and return its key.
+    /// Only the local key file changes; nothing is uploaded.
+    pub fn enable_quick_unlock(
+        home: &Home,
+        vault_id: [u8; 16],
+        passphrase: &[u8],
+    ) -> Result<SecretKey32> {
+        let mut kf = Self::read_key_file(home, &vault_id)?;
         let keys = kf.unwrap(passphrase)?;
-        let config: VaultConfig = match std::fs::read(dir.join("vault.json")) {
-            Ok(b) => serde_json::from_slice(&b)?,
-            Err(_) => {
-                let b = backend
-                    .get_named(ObjectKind::VaultConfig, VAULT_CONFIG_NAME)
-                    .await?
-                    .ok_or_else(|| Error::NotFound("vault.json on backend".into()))?;
-                write_atomic(&dir.join("vault.json"), &b)?;
-                serde_json::from_slice(&b)?
-            }
-        };
+        let k = kf.add_quick(&keys, now_unix());
+        write_atomic(
+            &home.vault_dir(&vault_id).join("keyfile.json"),
+            &serde_json::to_vec_pretty(&kf)?,
+        )?;
+        Ok(k)
+    }
+
+    /// Remove the quick-unlock slot. Returns whether there was one.
+    pub fn disable_quick_unlock(home: &Home, vault_id: [u8; 16]) -> Result<bool> {
+        let mut kf = Self::read_key_file(home, &vault_id)?;
+        let had = kf.quick.take().is_some();
+        if had {
+            write_atomic(
+                &home.vault_dir(&vault_id).join("keyfile.json"),
+                &serde_json::to_vec_pretty(&kf)?,
+            )?;
+        }
+        Ok(had)
+    }
+
+    pub fn quick_unlock_enabled(home: &Home, vault_id: [u8; 16]) -> Result<bool> {
+        Ok(Self::read_key_file(home, &vault_id)?.quick.is_some())
+    }
+
+    async fn open_unlocked(
+        home: &Home,
+        vault_id: [u8; 16],
+        backend: DynBackend,
+        keys: VaultKeys,
+        settings: Settings,
+    ) -> Result<Vault> {
+        let dir = home.vault_dir(&vault_id);
+        // The Drive copy of the config is sealed to the recovery kit, so it cannot stand in here.
+        let config: VaultConfig =
+            serde_json::from_slice(&std::fs::read(dir.join("vault.json")).map_err(|_| {
+                Error::NotFound(format!(
+                    "{} is missing; set this Mac up again with `locktight recover`",
+                    dir.join("vault.json").display()
+                ))
+            })?)?;
         config.verify(&keys)?;
         let catalog = Catalog::open(&dir.join("catalog.db"))?;
         let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
@@ -315,16 +442,43 @@ impl Vault {
 
     /// Set up this Mac from the printed recovery kit.
     #[allow(clippy::too_many_arguments)]
+    /// The vault is found from the words alone: its sealed config's name is derived from them.
     pub async fn recover(
         home: &Home,
         spec: crate::backend::BackendSpec,
         backend: DynBackend,
-        vault_id: [u8; 16],
         words: &str,
         passphrase: &[u8],
         kdf: KdfParams,
         settings: Settings,
     ) -> Result<Vault> {
+        let seed = RecoverySeed::from_words(words)?;
+        let name = config_name(&seed.kem_secret().public());
+        let b = retry(&settings.retry, "fetch vault config", || {
+            backend.get_named(ObjectKind::VaultConfig, &name)
+        })
+        .await?
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "no vault for these recovery words was found in {}",
+                backend.describe()
+            ))
+        })?;
+        // The file's name is derived from the words, so finding it proves the words are right:
+        // failing to open it means the file is damaged.
+        let (config, keys) = VaultConfig::open_from_drive(&seed, &b).map_err(|e| match e {
+            Error::BadRecoveryKit(_) | Error::Json(_) | Error::Integrity(_) => {
+                Error::Integrity(format!(
+                    "the vault settings file for these words is in {} but it is damaged (the \
+                     words themselves are right). On a Mac that still has this vault, run \
+                     `locktight check` and then `locktight repair` to upload a fresh copy",
+                    backend.describe()
+                ))
+            }
+            e => e,
+        })?;
+        let config_sha512 = hex::encode(sha512(&b));
+        let vault_id = config.vault_id_bytes()?;
         let dir = home.vault_dir(&vault_id);
         if dir.join("keyfile.json").exists() {
             return Err(Error::Exists(format!(
@@ -333,30 +487,53 @@ impl Vault {
                 dir.display()
             )));
         }
-        let seed = RecoverySeed::from_words(words)?;
-        let b = retry(&settings.retry, "fetch vault.json", || {
-            backend.get_named(ObjectKind::VaultConfig, VAULT_CONFIG_NAME)
-        })
-        .await?
-        .ok_or_else(|| Error::NotFound("no vault.json found on the backend for this vault".into()))?;
-        let config: VaultConfig = serde_json::from_slice(&b)?;
-        if config.vault_id_bytes()? != vault_id {
-            return Err(Error::Integrity("vault.json describes a different vault".into()));
-        }
-        let keys = config.open_with_recovery(&seed)?;
         std::fs::create_dir_all(&dir)?;
-        write_atomic(&dir.join("keyfile.json"), &serde_json::to_vec_pretty(&KeyFile::wrap(&keys, passphrase, kdf)?)?)?;
-        write_atomic(&dir.join("vault.json"), &b)?;
-        for f in ["catalog.db", "catalog.db-wal", "catalog.db-shm", "tail.bin", "state.json"] {
+        write_atomic(
+            &dir.join("keyfile.json"),
+            &serde_json::to_vec_pretty(&KeyFile::wrap(&keys, passphrase, kdf)?)?,
+        )?;
+        write_atomic(
+            &dir.join("vault.json"),
+            &serde_json::to_vec_pretty(&config)?,
+        )?;
+        for f in [
+            "catalog.db",
+            "catalog.db-wal",
+            "catalog.db-shm",
+            "tail.bin",
+            "state.json",
+        ] {
             let _ = std::fs::remove_file(dir.join(f));
         }
         let catalog = Catalog::open(&dir.join("catalog.db"))?;
         catalog.meta_set("vault_id", &hex::encode(vault_id))?;
         catalog.meta_set("snapshot_version", "0")?;
-        let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
-        match v.sync_down(false).await? {
-            SyncOutcome::Downloaded(_) => {}
-            _ => return Err(Error::NotFound("no catalog snapshot found on the backend".into())),
+        let mut v = Vault::assemble(home, dir.clone(), config, keys, catalog, backend, settings)?;
+        v.state.config_sha512 = Some(config_sha512);
+        v.state.new_install = true;
+        v.save_state()?;
+        let synced = match v.sync_down(false).await {
+            Ok(SyncOutcome::Downloaded(_)) => Ok(()),
+            Ok(_) => Err(Error::NotFound(
+                "no catalog snapshot found on the backend".into(),
+            )),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = synced {
+            // Leave nothing half set up, so recovery can simply be run again once fixed.
+            drop(v);
+            for f in [
+                "keyfile.json",
+                "vault.json",
+                "catalog.db",
+                "catalog.db-wal",
+                "catalog.db-shm",
+                "tail.bin",
+                "state.json",
+            ] {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            return Err(e);
         }
         home.register_vault(&vault_id, spec, v.config.created_at)?;
         Ok(v)
@@ -389,19 +566,43 @@ impl Vault {
             state,
             tail_cache: None,
             lease: None,
+            gate: None,
+            hold: false,
+            claim_writer: false,
             in_txn: false,
         })
     }
 
+    /// Re-wrap the master key under a new passphrase. A quick-unlock slot (Touch ID) is kept:
+    /// it is sealed under its own key, not the passphrase.
     pub fn change_passphrase(&self, new_passphrase: &[u8], kdf: KdfParams) -> Result<()> {
-        write_atomic(
-            &self.dir.join("keyfile.json"),
-            &serde_json::to_vec_pretty(&KeyFile::wrap(&self.keys, new_passphrase, kdf)?)?,
-        )
+        let path = self.dir.join("keyfile.json");
+        let quick = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<KeyFile>(&b).ok())
+            .and_then(|k| k.quick);
+        let mut kf = KeyFile::wrap(&self.keys, new_passphrase, kdf)?;
+        kf.quick = quick;
+        write_atomic(&path, &serde_json::to_vec_pretty(&kf)?)
     }
 
     pub fn vault_id(&self) -> [u8; 16] {
         self.keys.vault_id()
+    }
+
+    /// A private in-memory copy of the catalog as it is now.
+    pub fn catalog_copy(&mut self) -> Result<Catalog> {
+        let bytes = self.catalog.serialize()?;
+        Catalog::from_serialized(&bytes)
+    }
+
+    /// This vault's folder on this Mac.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -426,17 +627,25 @@ impl Vault {
         Ok(())
     }
 
-    fn save_state(&self) -> Result<()> {
-        write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&self.state)?)
+    pub(crate) fn save_state(&self) -> Result<()> {
+        write_atomic(
+            &self.dir.join("state.json"),
+            &serde_json::to_vec_pretty(&self.state)?,
+        )
     }
 
     // ================================================================ lease & sync
 
     pub(crate) async fn acquire_lease(&mut self) -> Result<()> {
+        // This Mac first (before anything is written to storage), then the other Macs.
+        if self.gate.is_none() {
+            self.gate = Some(crate::write_gate::WriteGate::try_acquire(&self.dir)?);
+        }
         if self.lease.is_none() {
             self.lease = Some(
                 Lease::acquire(
                     self.backend.clone(),
+                    self.lock_codec(),
                     &self.holder,
                     self.settings.lease_secs,
                     self.settings.lease_settle,
@@ -449,43 +658,488 @@ impl Vault {
         Ok(())
     }
 
-    /// Take the single-writer lease and bring local and remote state in line before a mutation.
+    /// Take this Mac's write gate and the single-writer lease, and bring the local catalog up to
+    /// date (read-only) before a mutation. Refuses, before writing any vault object, if this Mac
+    /// is not the vault's writer or an earlier upload is still unfinished (that one is finished
+    /// only by an explicit, reviewed `resume`).
     pub(crate) async fn begin_write(&mut self) -> Result<()> {
-        self.acquire_lease().await?;
-        self.sync_down(true).await?;
-        self.process_pending_gc().await?;
-        Ok(())
-    }
-
-    /// Release the lease (call after mutating commands).
-    pub async fn release(&mut self) -> Result<()> {
-        if let Some(l) = self.lease.take() {
-            l.release().await?;
+        if self.hold {
+            return Ok(());
         }
+        let r = self.begin_write_checked(false).await;
+        if r.is_err() {
+            let _ = self.release().await;
+        }
+        r
+    }
+
+    pub(crate) async fn begin_write_checked(&mut self, allow_pending: bool) -> Result<()> {
+        self.acquire_lease().await?;
+        if let SyncOutcome::LocalAheadReadOnly(v) = self.sync_down(false).await?
+            && !allow_pending
+        {
+            return Err(Error::PendingUpload(format!(
+                "catalog v{v} on this Mac was never published. Review it with Resume Upload \
+                 (`locktight resume`) before making other changes"
+            )));
+        }
+        self.check_writer()?;
         Ok(())
     }
 
-    async fn remote_versions(&self) -> Result<Vec<u64>> {
-        let list = retry(&self.settings.retry, "list catalog", || self.backend.list(ObjectKind::Catalog)).await?;
-        let mut v: Vec<u64> = list.iter().filter_map(|o| parse_catalog_name(&o.name)).collect();
-        v.sort_unstable();
+    /// Run several mutating steps as one exclusive operation: take the gate and the lease and
+    /// sync (read-only) now, keep them until [`Vault::end_hold`]. Returns the catalog's commit id
+    /// after the sync, for binding an approval to the exact vault state.
+    pub async fn hold_write(&mut self) -> Result<Option<String>> {
+        if let Err(e) = self.begin_write_checked(false).await {
+            let _ = self.release().await;
+            return Err(e);
+        }
+        self.hold = true;
+        self.catalog.meta_get("commit_id")
+    }
+
+    /// End a [`Vault::hold_write`]: release the lease and the gate.
+    pub async fn end_hold(&mut self) -> Result<()> {
+        self.hold = false;
+        self.release().await
+    }
+
+    /// This installation's random id (the lease holder and, when designated, the writer).
+    pub(crate) fn holder(&self) -> String {
+        self.holder.clone()
+    }
+
+    /// The commit id of the local catalog (changes with every commit, ours or another Mac's).
+    pub fn commit_id(&self) -> Result<Option<String>> {
+        self.catalog.meta_get("commit_id")
+    }
+
+    /// Release the lease and this Mac's write gate (call after mutating commands). A no-op while
+    /// a [`Vault::hold_write`] is active.
+    pub async fn release(&mut self) -> Result<()> {
+        if self.hold {
+            return Ok(());
+        }
+        let r = match self.lease.take() {
+            // A stopped job does not wait for a lost connection: the lease runs out by itself.
+            Some(l) => {
+                let ctl = &self.progress.control;
+                ctl.unless_stopped_offline(l.release()).await
+            }
+            None => Ok(()),
+        };
+        self.gate = None;
+        r
+    }
+
+    /// The vault's keyed object names: which files in the folder are this vault's, and what each
+    /// is. (Tests use it to make stray files.)
+    pub fn object_names(&self) -> crate::names::Names {
+        self.keys.names()
+    }
+
+    /// Encrypts the lease record and names the lease object.
+    pub fn lock_codec(&self) -> LockCodec {
+        LockCodec::new(self.keys.clone())
+    }
+
+    /// This vault's objects in the LockTight folder, classified by their keyed names. Files of
+    /// other vaults (and anything else) do not decode and are left out.
+    pub async fn remote_objects(&self) -> Result<Vec<(ObjectName, ObjectInfo)>> {
+        let names = self.keys.names();
+        let list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        Ok(list
+            .into_iter()
+            .filter_map(|o| names.decode(&o.name).map(|n| (n, o)))
+            .collect())
+    }
+
+    /// Every file in the LockTight folder, exactly as the storage provider sees it (name and
+    /// size), with what it is to this vault, decoded locally with the vault's keys. `None` means
+    /// the file is not this vault's (another vault's, or not LockTight's at all).
+    pub async fn inspect_remote(&self) -> Result<Vec<(ObjectInfo, Option<String>)>> {
+        let names = self.keys.names();
+        let cfg = config_name(&self.config.recovery_public);
+        let mut list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list
+            .into_iter()
+            .map(|o| {
+                let what = if o.name == cfg {
+                    Some("vault config (sealed to the recovery kit)".to_string())
+                } else {
+                    names.decode(&o.name).map(|n| match n {
+                        ObjectName::Blob(id) => match self.catalog.blob(&id).ok().flatten() {
+                            None => "blob (orphan; removable with gc)".to_string(),
+                            Some(b) => {
+                                match (b.state, self.catalog.member_of(&id).ok().flatten()) {
+                                    (_, Some((sid, pos))) => {
+                                        format!("blob (group {sid}, slot {})", pos + 1)
+                                    }
+                                    (BlobState::ActiveTail, None) => {
+                                        "blob (active tail; not yet in a parity group)".to_string()
+                                    }
+                                    (BlobState::PendingGc, None) => {
+                                        "blob (queued for deletion)".to_string()
+                                    }
+                                    _ => "blob (not in a parity group)".to_string(),
+                                }
+                            }
+                        },
+                        ObjectName::Snapshot(v) => format!("catalog snapshot v{v}"),
+                        ObjectName::Lock => "lease".to_string(),
+                        ObjectName::Config => "vault config".to_string(),
+                        ObjectName::Parity(id) => match self.catalog.parity_by_object(&id) {
+                            Ok(Some(r)) => {
+                                format!("parity {} of group {}", r.idx.letter(), r.stripe_id)
+                            }
+                            _ => "parity (orphan; removable with gc)".to_string(),
+                        },
+                    })
+                };
+                (o, what)
+            })
+            .collect())
+    }
+
+    /// Every file in the LockTight folder as the provider sees it, and in detail what it is
+    /// responsible for: which files' data a blob holds and how full it is, which blobs a parity
+    /// file protects, which file list a snapshot is, and what Clean Up would do with leftovers.
+    /// Worked out on this Mac from the catalog and the keys; nothing is downloaded.
+    pub async fn inspect_entries(&self) -> Result<Vec<InspectEntry>> {
+        const MAX_FILES: usize = 50;
+        let names = self.keys.names();
+        let cfg = config_name(&self.config.recovery_public);
+        let left = self.classify_leftovers().await?;
+        let orphan_ids: HashSet<String> = left.orphans.iter().map(|o| o.id.clone()).collect();
+        let strays: HashMap<String, crate::maintenance::Stray> = left
+            .strays
+            .into_iter()
+            .map(|s| (s.object.id.clone(), s))
+            .collect();
+        let queued: HashSet<String> = self.catalog.pending_deletes()?.into_iter().collect();
+        let mut list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        let version = self.version();
+        let retention = self.settings.snapshot_retention.max(1) as u64;
+        let (_, parity_m) = self.catalog.parity_params()?;
+        let mut out = Vec::with_capacity(list.len());
+        for o in list {
+            let mut e = InspectEntry {
+                name: o.name.clone(),
+                size: o.size,
+                ours: true,
+                kind: "other",
+                what: String::new(),
+                role: String::new(),
+                files: Vec::new(),
+                file_count: 0,
+                deleted_count: 0,
+                live_bytes: None,
+                protects: Vec::new(),
+                group: None,
+            };
+            if o.name == cfg {
+                e.kind = "recovery";
+                e.what = "vault config (sealed to the recovery kit)".into();
+                e.role = "The vault's keys, sealed so that only your 24-word recovery kit can open them (post-quantum ML-KEM-1024 together with X25519). A new Mac reads it to recover the vault; day to day this Mac uses its own copy.".into();
+                out.push(e);
+                continue;
+            }
+            let Some(name) = names.decode(&o.name) else {
+                e.ours = false;
+                e.what = "not this vault's".into();
+                e.role = "Not this vault's: another vault in the same folder, a backup, or a file that isn't LockTight's. This vault's keys can't read it, and LockTight never changes it from here.".into();
+                out.push(e);
+                continue;
+            };
+            if let Some(st) = strays.get(&o.id) {
+                e.kind = "stray";
+                e.what = "stray file".into();
+                e.role = format!(
+                    "Left over: {}. Nothing in the vault uses it; Clean Up moves it to the Drive trash.",
+                    st.detail()
+                );
+                out.push(e);
+                continue;
+            }
+            if orphan_ids.contains(&o.id) {
+                e.kind = "orphan";
+                e.what = "orphan (left by an interrupted upload)".into();
+                e.role = "Left over from an upload that was interrupted before it was recorded. Nothing in the vault uses it; Clean Up deletes it.".into();
+                out.push(e);
+                continue;
+            }
+            if queued.contains(&o.id) {
+                e.kind = "queued";
+                e.what = "queued for deletion".into();
+                e.role = "Replaced by a newer upload and no longer used. It is deleted with the next upload or Clean Up.".into();
+                out.push(e);
+                continue;
+            }
+            match name {
+                ObjectName::Blob(id) => {
+                    let b = self.catalog.blob(&id)?;
+                    let mut live: BTreeSet<String> = BTreeSet::new();
+                    let mut deleted: HashSet<i64> = HashSet::new();
+                    let mut seen: HashSet<i64> = HashSet::new();
+                    for x in self.catalog.extents_in_blob(&id)? {
+                        if !seen.insert(x.node_id) {
+                            continue;
+                        }
+                        match self.catalog.node(x.node_id)? {
+                            Some(n) if n.deleted_at.is_none() => {
+                                live.insert(self.catalog.path_of(x.node_id)?);
+                            }
+                            Some(_) => {
+                                deleted.insert(x.node_id);
+                            }
+                            None => {}
+                        }
+                    }
+                    e.file_count = live.len() as u64;
+                    e.deleted_count = deleted.len() as u64;
+                    e.files = live.into_iter().take(MAX_FILES).collect();
+                    let Some(b) = b else {
+                        e.kind = "orphan";
+                        e.what = "blob not in the catalog".into();
+                        e.role =
+                            "A blob the file list doesn't record. Nothing in the vault uses it."
+                                .into();
+                        out.push(e);
+                        continue;
+                    };
+                    e.live_bytes = Some(b.live_bytes);
+                    let holds =
+                        holds_text(e.file_count, e.deleted_count, b.live_bytes, b.total_bytes);
+                    let member = self.catalog.member_of(&id)?;
+                    match (b.state, member) {
+                        (BlobState::PendingGc, _) => {
+                            e.kind = "queued";
+                            e.what = "blob (queued for deletion)".into();
+                            e.role = "No longer holds anything the vault uses. It is deleted with the next upload or Clean Up.".into();
+                        }
+                        (BlobState::ActiveTail, _) => {
+                            e.kind = "tail";
+                            e.what = "blob (active tail; not yet in a parity group)".into();
+                            e.role = format!(
+                                "Your newest small files, packed together: {holds} It is rewritten as you add files and sealed once full; until then parity doesn't cover it."
+                            );
+                        }
+                        (_, Some((sid, pos))) => {
+                            let k = self.catalog.stripe_members(sid)?.len();
+                            let par: Vec<String> = self
+                                .catalog
+                                .parity_of(sid)?
+                                .iter()
+                                .map(|r| object_name(&r.object_id))
+                                .collect();
+                            e.kind = "blob";
+                            e.group = Some(sid);
+                            e.what = format!("blob (group {sid}, slot {})", pos + 1);
+                            e.role = format!(
+                                "Encrypted, compressed pieces of your files: {holds} One of {} in parity group {sid}; its {} can rebuild it if it is damaged or lost.",
+                                count(k as u64, "blob"),
+                                count(par.len() as u64, "parity file")
+                            );
+                            e.protects = par;
+                        }
+                        _ => {
+                            e.kind = "blob";
+                            e.what = "blob (not in a parity group)".into();
+                            e.role = format!(
+                                "Encrypted, compressed pieces of your files: {holds} {}",
+                                if parity_m == 0 {
+                                    "Parity is off, so a damaged copy can't be rebuilt."
+                                } else {
+                                    "Not covered by parity yet: it joins a group with an upload."
+                                }
+                            );
+                        }
+                    }
+                }
+                ObjectName::Parity(oid) => match self.catalog.parity_by_object(&oid)? {
+                    Some(r) => {
+                        let members = self.catalog.stripe_members(r.stripe_id)?;
+                        let m = self.catalog.parity_of(r.stripe_id)?.len();
+                        e.kind = "parity";
+                        e.group = Some(r.stripe_id);
+                        e.what = format!("parity {} of group {}", r.idx.letter(), r.stripe_id);
+                        e.role = format!(
+                            "Parity for group {}: with the group's {}, LockTight can rebuild up to {} that {} damaged or missing among its {}, listed below. It is computed from the encrypted blobs, so it reveals nothing they don't.",
+                            r.stripe_id,
+                            count(m as u64, "parity file"),
+                            count(m as u64, "blob"),
+                            if m == 1 { "is" } else { "are" },
+                            count(members.len() as u64, "data blob")
+                        );
+                        e.protects = members.iter().map(|(_, b)| object_name(b)).collect();
+                    }
+                    None => {
+                        e.kind = "orphan";
+                        e.what = "parity not in the catalog".into();
+                        e.role = "A parity file the file list doesn't record. Nothing in the vault uses it.".into();
+                    }
+                },
+                ObjectName::Snapshot(v) => {
+                    e.kind = "catalog";
+                    e.what = format!("catalog snapshot v{v}");
+                    e.role = if v == version {
+                        format!(
+                            "The file list, version {v}: every file and folder name, size, checksum and where each file's pieces are, encrypted and signed (ML-DSA-87 with Ed25519) so any change to it is noticed. This is the copy in use."
+                        )
+                    } else if v > version {
+                        format!(
+                            "A newer file list (version {v}) from another Mac. This Mac picks it up with Check for Changes from Other Macs."
+                        )
+                    } else {
+                        format!(
+                            "An earlier version of the file list (version {v}), kept so a rolled-back or damaged list is noticed and can be recovered. The last {retention} are kept."
+                        )
+                    };
+                }
+                ObjectName::Lock => {
+                    e.kind = "lease";
+                    e.what = "lease".into();
+                    e.role = "The write lock: while a Mac uploads or cleans up, it says which one (encrypted), so two Macs never change the vault at the same time.".into();
+                }
+                ObjectName::Config => {
+                    e.kind = "config";
+                    e.what = "vault settings".into();
+                    e.role = "The vault's settings, encrypted.".into();
+                }
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// Moves every file of this vault in the LockTight folder to the provider's trash, then
+    /// forgets the vault on this Mac. Only files whose names decode with this vault's keys, and
+    /// the config sealed to this vault's recovery kit, are touched: other vaults' files and the
+    /// user's own files stay. Until Drive empties its trash (30 days), restoring the files and
+    /// running `recover` with the recovery kit brings the vault back.
+    ///
+    /// Blobs and snapshots go first, then the config, then the lease, so an interrupted run
+    /// leaves a vault that `destroy` can finish (the local state is removed last).
+    pub async fn destroy(mut self, home: &Home) -> Result<DestroyReport> {
+        self.check_writer()?;
+        self.acquire_lease().await?;
+        let cfg = config_name(&self.config.recovery_public);
+        let names = self.keys.names();
+        let listed = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        let mut ours: Vec<(u8, ObjectInfo)> = listed
+            .into_iter()
+            .filter_map(|o| {
+                let rank = if o.name == cfg {
+                    1
+                } else {
+                    match names.decode(&o.name)? {
+                        ObjectName::Lock => 2,
+                        _ => 0,
+                    }
+                };
+                Some((rank, o))
+            })
+            .collect();
+        ours.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+
+        let lease = self.lease.take();
+        let mut report = DestroyReport::default();
+        // Everything but the lease, while still holding it.
+        for (_, o) in ours.iter().filter(|(r, _)| *r < 2) {
+            if let Err(e) = retry(&self.settings.retry, "move to trash", || {
+                self.backend.trash(&o.id)
+            })
+            .await
+            {
+                if let Some(l) = lease {
+                    let _ = l.release().await;
+                }
+                return Err(e);
+            }
+            report.files += 1;
+            report.bytes += o.size;
+        }
+        // The lease object last, after its refresher has stopped (or it would be written again).
+        if let Some(l) = lease {
+            l.abandon().await;
+        }
+        for (_, o) in ours.iter().filter(|(r, _)| *r == 2) {
+            retry(&self.settings.retry, "move to trash", || {
+                self.backend.trash(&o.id)
+            })
+            .await?;
+            report.files += 1;
+            report.bytes += o.size;
+        }
+        let id = self.vault_id();
+        drop(self);
+        home.forget_vault(&id)?;
+        Ok(report)
+    }
+
+    /// This vault's blobs in the LockTight folder.
+    pub async fn remote_blobs(&self) -> Result<Vec<([u8; 16], ObjectInfo)>> {
+        Ok(self
+            .remote_objects()
+            .await?
+            .into_iter()
+            .filter_map(|(n, o)| match n {
+                ObjectName::Blob(id) => Some((id, o)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn remote_snapshots(&self) -> Result<Vec<(u64, ObjectInfo)>> {
+        let mut v: Vec<(u64, ObjectInfo)> = self
+            .remote_objects()
+            .await?
+            .into_iter()
+            .filter_map(|(n, o)| match n {
+                ObjectName::Snapshot(v) => Some((v, o)),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable_by_key(|(v, _)| *v);
         Ok(v)
     }
 
+    pub(crate) async fn remote_versions(&self) -> Result<Vec<u64>> {
+        Ok(self
+            .remote_snapshots()
+            .await?
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect())
+    }
+
     /// Reconcile the local catalog with the newest snapshot on the backend.
-    async fn download_snapshot(&self, r: u64) -> Result<Vec<u8>> {
-        let snap_name = catalog_name(r);
+    pub(crate) async fn download_snapshot(&self, r: u64) -> Result<Vec<u8>> {
+        let snap_name = self.keys.names().snapshot(r);
         let data = retry(&self.settings.retry, "download catalog", || {
             self.backend.get_named(ObjectKind::Catalog, &snap_name)
         })
         .await?
         .ok_or_else(|| Error::NotFound(format!("catalog snapshot v{r}")))?;
         let keys = self.keys.clone();
+        let damaged = |why: String| {
+            Error::Integrity(format!(
+                "catalog snapshot v{r} on storage is damaged ({why}). On a Mac that still has \
+                 this vault, `locktight check` and then `locktight repair` upload a fresh copy"
+            ))
+        };
         let (info, sqlite) = tokio::task::spawn_blocking(move || decode_snapshot(&keys, &data))
             .await
-            .map_err(|e| Error::Backend(e.to_string()))??;
+            .map_err(|e| Error::Backend(e.to_string()))?
+            .map_err(|e| damaged(e.to_string()))?;
         if info.version != r {
-            return Err(Error::Integrity(format!("snapshot file v{r} contains version {}", info.version)));
+            return Err(damaged(format!(
+                "the file contains version {}",
+                info.version
+            )));
         }
         Ok(sqlite)
     }
@@ -530,8 +1184,19 @@ impl Vault {
                 self.upload_snapshot().await?;
                 return Ok(SyncOutcome::UploadedPending(l));
             }
+            if r == 0 {
+                return Err(Error::Rollback(format!(
+                    "this Mac uploaded catalog v{l}, but {} holds no catalog for this vault at \
+                     all: the LockTight folder may have been emptied, moved or deleted (check \
+                     the Drive trash). Nothing was changed. If only the catalog is gone, \
+                     `locktight repair --catalog-from-mac` reviews publishing this Mac's copy",
+                    self.backend.describe()
+                )));
+            }
             return Err(Error::Rollback(format!(
-                "this Mac uploaded catalog v{l} but Drive's newest is v{r}; snapshots were removed or rolled back"
+                "this Mac uploaded catalog v{l} but Drive's newest is v{r}; snapshots were removed \
+                 or rolled back. Nothing was changed. `locktight repair --catalog-from-mac` reviews \
+                 publishing this Mac's verified copy of v{l}"
             )));
         }
         Ok(SyncOutcome::UpToDate)
@@ -539,13 +1204,23 @@ impl Vault {
 
     /// Replace the local catalog with a verified remote snapshot of version `r`.
     fn adopt_remote(&mut self, sqlite: &[u8], r: u64) -> Result<()> {
-        if Catalog::meta_from_bytes(sqlite, "vault_id")?.as_deref() != Some(&hex::encode(self.vault_id())) {
-            return Err(Error::Integrity("downloaded catalog belongs to another vault".into()));
+        if Catalog::meta_from_bytes(sqlite, "vault_id")?.as_deref()
+            != Some(&hex::encode(self.vault_id()))
+        {
+            return Err(Error::Integrity(
+                "downloaded catalog belongs to another vault".into(),
+            ));
+        }
+        // Everything that can refuse it comes before this Mac's own copy is replaced.
+        Catalog::check_bytes(sqlite)?;
+        if Catalog::meta_from_bytes(sqlite, "snapshot_version")?.as_deref()
+            != Some(r.to_string().as_str())
+        {
+            return Err(Error::Integrity(
+                "downloaded catalog has an inconsistent version".into(),
+            ));
         }
         self.replace_catalog(sqlite)?;
-        if self.version() != r {
-            return Err(Error::Integrity("downloaded catalog has an inconsistent version".into()));
-        }
         self.state.uploaded_version = r;
         self.state.high_water = self.state.high_water.max(r);
         self.tail_cache = None;
@@ -592,14 +1267,20 @@ impl Vault {
             let mut cid = [0u8; 16];
             crate::crypto::fill_random(&mut cid);
             self.catalog.meta_set("commit_id", &hex::encode(cid))?;
-            self.catalog.insert_snapshot(v, (old > 0).then_some(old), now_unix())?;
-            self.catalog.recompute_blob_stats(self.geometry.capacity())?;
+            if self.claim_writer {
+                self.catalog.meta_set(WRITER_META, &self.holder)?;
+            }
+            self.catalog
+                .insert_snapshot(v, (old > 0).then_some(old), now_unix())?;
+            self.catalog
+                .recompute_blob_stats(self.geometry.capacity())?;
             self.catalog.conn().execute_batch("COMMIT")?;
             Ok(v)
         })();
         match r {
             Ok(v) => {
                 self.in_txn = false;
+                self.claim_writer = false;
                 Ok(v)
             }
             Err(e) => {
@@ -611,26 +1292,33 @@ impl Vault {
 
     /// Encrypt, sign and upload the current catalog, then delete superseded objects.
     pub(crate) async fn upload_snapshot(&mut self) -> Result<()> {
+        if let Some(l) = &self.lease {
+            l.confirm().await?;
+        }
         let version = self.version();
         // Single-writer check: nobody else may have published a newer snapshot meanwhile.
         if let Some(&newest) = self.remote_versions().await?.last()
             && newest >= version
             && self.state.uploaded_version < newest
         {
-            return Err(Error::Locked(format!("another Mac published catalog v{newest} concurrently")));
+            return Err(Error::Locked(format!(
+                "another Mac published catalog v{newest} concurrently"
+            )));
         }
         let sqlite = self.catalog.serialize()?;
         let keys = self.keys.clone();
         let parent = version.checked_sub(1).filter(|&p| p > 0);
         let level = self.settings.zstd_level;
-        let (data, sig) =
-            tokio::task::spawn_blocking(move || encode_snapshot(&keys, version, parent, now_unix(), &sqlite, level))
-                .await
-                .map_err(|e| Error::Backend(e.to_string()))??;
+        let (data, sig) = tokio::task::spawn_blocking(move || {
+            encode_snapshot(&keys, version, parent, now_unix(), &sqlite, level)
+        })
+        .await
+        .map_err(|e| Error::Backend(e.to_string()))??;
         let data = Bytes::from(data);
-        let name = catalog_name(version);
+        let name = self.keys.names().snapshot(version);
         let id = retry(&self.settings.retry, "upload catalog", || {
-            self.backend.put_named(ObjectKind::Catalog, &name, data.clone())
+            self.backend
+                .put_named(ObjectKind::Catalog, &name, data.clone())
         })
         .await?;
         self.catalog.set_snapshot_uploaded(version, &sig, &id)?;
@@ -640,12 +1328,12 @@ impl Vault {
         self.process_pending_gc().await?;
         // Snapshot retention.
         let keep_from = version.saturating_sub(self.settings.snapshot_retention.max(1) as u64 - 1);
-        let list = retry(&self.settings.retry, "list catalog", || self.backend.list(ObjectKind::Catalog)).await?;
-        for o in list {
-            if let Some(v) = parse_catalog_name(&o.name)
-                && v < keep_from
-            {
-                retry(&self.settings.retry, "delete old catalog", || self.backend.delete(&o.id)).await?;
+        for (v, o) in self.remote_snapshots().await? {
+            if v < keep_from {
+                retry(&self.settings.retry, "delete old catalog", || {
+                    self.backend.delete(&o.id)
+                })
+                .await?;
             }
         }
         Ok(())
@@ -656,9 +1344,13 @@ impl Vault {
         if self.state.uploaded_version < self.version() {
             return Ok(0);
         }
+        self.process_pending_deletes().await?;
         let pending = self.catalog.blobs_in_state(BlobState::PendingGc)?;
         for b in &pending {
-            retry(&self.settings.retry, "delete blob", || self.backend.delete(&b.drive_file_id)).await?;
+            retry(&self.settings.retry, "delete blob", || {
+                self.backend.delete(&b.drive_file_id)
+            })
+            .await?;
             self.catalog.delete_blob_row(&b.blob_id)?;
         }
         Ok(pending.len())
@@ -667,18 +1359,28 @@ impl Vault {
     // ================================================================ tail cache & reading
 
     pub(crate) fn packer_config(&self) -> PackerConfig {
+        // Parallel uploads need a spool for finished blobs: room for one more blob than run
+        // at once, plus 1 GiB to spare. Without the room, blobs stream from RAM one at a time.
+        let n = self.settings.upload_concurrency.max(1) as u64;
+        let dir = self.dir.join("upload-spool");
+        let need = (n + 1) * self.geometry.blob_size + (1 << 30);
+        let spool = (n > 1
+            && crate::safe_write::disk_free(&self.dir).is_none_or(|free| free >= need))
+        .then_some(dir);
         PackerConfig {
             geometry: self.geometry,
             upload_chunk: self.settings.upload_chunk,
             upload_concurrency: self.settings.upload_concurrency,
             zstd_level: self.settings.zstd_level,
             retry: self.settings.retry,
+            spool,
+            clones: Some(self.dir.join("clones")),
         }
     }
 
     /// Make sure the Active Tail's plaintext is cached locally, downloading it only if the local
     /// copy is missing or stale (e.g. right after recovery on a new Mac).
-    pub(crate) async fn ensure_tail_cache(&mut self) -> Result<Option<(BlobRow, Arc<Vec<u8>>)>> {
+    pub async fn ensure_tail_cache(&mut self) -> Result<Option<(BlobRow, Arc<LocalBlob>)>> {
         let Some(tail) = self.catalog.active_tail()? else {
             self.tail_cache = None;
             return Ok(None);
@@ -686,6 +1388,7 @@ impl Vault {
         let id_hex = hex::encode(tail.blob_id);
         if let Some((id, data)) = &self.tail_cache
             && *id == id_hex
+            && !data.is_damaged()
         {
             return Ok(Some((tail, data.clone())));
         }
@@ -694,9 +1397,7 @@ impl Vault {
         if let Some(ts) = &self.state.tail
             && ts.blob_id == id_hex
             && ts.len == used
-            && let Ok(b) = std::fs::read(&path)
-            && b.len() as u64 == used
-            && hex::encode(sha512(&b)) == ts.sha512
+            && let Some(b) = LocalBlob::open(&path, used, &ts.sha512)
         {
             let data = Arc::new(b);
             self.tail_cache = Some((id_hex, data.clone()));
@@ -716,17 +1417,49 @@ impl Vault {
             .await
             .map_err(|e| Error::Backend(e.to_string()))??;
         pt.truncate(used as usize);
-        self.store_tail_cache(&tail.blob_id, pt.clone())?;
-        Ok(Some((tail, Arc::new(pt))))
+        let data = self.store_tail_cache(&tail.blob_id, &pt)?;
+        Ok(Some((tail, data)))
     }
 
-    fn store_tail_cache(&mut self, blob_id: &[u8; 16], pt: Vec<u8>) -> Result<()> {
-        write_atomic(&self.dir.join("tail.bin"), &pt)?;
-        self.state.tail =
-            Some(TailState { blob_id: hex::encode(blob_id), len: pt.len() as u64, sha512: hex::encode(sha512(&pt)) });
+    /// The Active Tail and all of its plaintext, to continue it in a new blob.
+    async fn take_tail(&mut self) -> Result<Option<(BlobRow, Vec<u8>)>> {
+        let mut tries = 0;
+        while let Some((row, data)) = self.ensure_tail_cache().await? {
+            match read_local(&data, 0, data.len()).await {
+                Some(pt) => return Ok(Some((row, pt))),
+                // Damaged since it was opened: the next round downloads it again.
+                None if tries == 0 => tries += 1,
+                None => {
+                    return Err(Error::Integrity(
+                        "this Mac's copy of the Active Tail cannot be read back from the disk"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn store_tail_cache(&mut self, blob_id: &[u8; 16], pt: &[u8]) -> Result<Arc<LocalBlob>> {
+        let path = self.dir.join("tail.bin");
+        write_atomic(&path, pt)?;
+        self.state.tail = Some(TailState {
+            blob_id: hex::encode(blob_id),
+            len: pt.len() as u64,
+            sha512: hex::encode(sha512(pt)),
+        });
         self.save_state()?;
-        self.tail_cache = Some((hex::encode(blob_id), Arc::new(pt)));
-        Ok(())
+        let data = Arc::new(LocalBlob::written(&path, pt)?);
+        self.tail_cache = Some((hex::encode(blob_id), data.clone()));
+        Ok(data)
+    }
+
+    /// The cached Active Tail's (blob id hex, length, SHA-512 hex), if any.
+    pub(crate) fn state_tail(&self) -> Option<(String, u64, String)> {
+        self.state
+            .tail
+            .as_ref()
+            .map(|t| (t.blob_id.clone(), t.len, t.sha512.clone()))
     }
 
     pub(crate) fn clear_tail_cache(&mut self) -> Result<()> {
@@ -738,13 +1471,13 @@ impl Vault {
 
     pub(crate) fn set_tail_after_pack(&mut self, out: &PackOutput) -> Result<()> {
         if let Some((idx, pt)) = &out.tail {
-            self.store_tail_cache(&out.blobs[*idx].blob_id, pt.clone())
-        } else {
-            Ok(())
+            self.store_tail_cache(&out.blobs[*idx].blob_id, pt)?;
         }
+        Ok(())
     }
 
-    pub(crate) fn read_ctx(&self, extra_local: Option<([u8; 16], Arc<Vec<u8>>)>) -> Result<ReadCtx> {
+    /// Everything needed to read file data (blob locations, keys, backend), as of now.
+    pub fn read_ctx(&self, extra_local: Option<([u8; 16], Arc<LocalBlob>)>) -> Result<ReadCtx> {
         let mut map = HashMap::new();
         for b in self.catalog.blobs()? {
             let mut local = None;
@@ -758,7 +1491,14 @@ impl Vault {
             {
                 local = Some(data.clone());
             }
-            map.insert(b.blob_id, BlobLoc { drive_file_id: b.drive_file_id, seq: b.seq, local });
+            map.insert(
+                b.blob_id,
+                BlobLoc {
+                    drive_file_id: b.drive_file_id,
+                    seq: b.seq,
+                    local,
+                },
+            );
         }
         Ok(ReadCtx {
             keys: self.keys.clone(),
@@ -792,7 +1532,11 @@ impl Vault {
             self.catalog.insert_blob(&BlobRow {
                 blob_id: b.blob_id,
                 drive_file_id: b.drive_file_id.clone(),
-                state: if is_tail { BlobState::ActiveTail } else { BlobState::Sealed },
+                state: if is_tail {
+                    BlobState::ActiveTail
+                } else {
+                    BlobState::Sealed
+                },
                 seq,
                 total_bytes: self.geometry.blob_size,
                 live_bytes: 0,
@@ -812,21 +1556,25 @@ impl Vault {
         if let Some(n) = self.catalog.resolve(dest_dir)?
             && !n.is_dir()
         {
-            return Err(Error::Invalid(format!("{dest_dir} is a file, not a folder")));
+            return Err(Error::Invalid(format!(
+                "{dest_dir} is a file, not a folder"
+            )));
         }
-        let mut entries = Vec::new();
-        let mut skipped = 0u64;
+        let mut scan = Scan::default();
         for src in sources {
-            let md = std::fs::symlink_metadata(src)
-                .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", src.display()))))?;
+            let md = std::fs::symlink_metadata(src).map_err(|e| {
+                Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", src.display()),
+                ))
+            })?;
             let name = src
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| Error::Invalid(format!("cannot copy {}", src.display())))?
                 .to_string();
-            walk(src, &md, &join_path(dest_dir, &name), &mut entries, &mut skipped)?;
+            scan.walk(src, &md, &join_path(dest_dir, &name));
         }
-        let mut changes = ChangeSet::new(format!("copy into {dest_dir}"));
         // Parent folders of dest_dir that do not exist yet.
         let mut missing = Vec::new();
         let mut p = dest_dir.to_string();
@@ -835,74 +1583,47 @@ impl Vault {
             p = parent_of(&p).0;
         }
         missing.reverse();
-        changes.dirs_created.extend(missing);
-        for e in &mut entries {
-            let existing = self.catalog.resolve(&e.vault_path)?;
-            e.action = match (&e.kind, existing) {
-                (EntryKind::Dir, None) => PutAction::CreateDir,
-                (EntryKind::Dir, Some(n)) if n.is_dir() => PutAction::ExistingDir,
-                (_, None) => PutAction::Add,
-                (EntryKind::Dir, Some(_)) | (_, Some(NodeRow { node_type: NodeType::Dir, .. })) => {
-                    return Err(Error::Exists(format!(
-                        "{} exists with a different type (file vs folder); remove it first",
-                        e.vault_path
-                    )));
-                }
-                (EntryKind::Symlink(t), Some(n)) => {
-                    if n.symlink_target.as_deref() == Some(t.as_str()) {
-                        PutAction::Unchanged
-                    } else {
-                        PutAction::Overwrite { old_node: n.node_id }
-                    }
-                }
-                (EntryKind::File, Some(n)) => {
-                    let new_sha = sha512_file(&e.local)?;
-                    if n.size_bytes == e.size && n.sha512.as_deref() == Some(&new_sha[..]) {
-                        PutAction::Unchanged
-                    } else {
-                        changes.overwritten.push(Overwrite {
-                            path: e.vault_path.clone(),
-                            old_size: n.size_bytes,
-                            new_size: e.size,
-                            old_sha512: hex_sha(&n.sha512),
-                            new_sha512: Some(hex::encode(new_sha)),
-                        });
-                        PutAction::Overwrite { old_node: n.node_id }
-                    }
-                }
-            };
-            match (&e.action, &e.kind) {
-                (PutAction::CreateDir, _) => changes.dirs_created.push(e.vault_path.clone()),
-                (PutAction::Add, _) => {
-                    changes.added.push(FileChange { path: e.vault_path.clone(), size: e.size, sha512: None })
-                }
-                (PutAction::Overwrite { old_node }, EntryKind::Symlink(_)) => {
-                    let n = self.catalog.node(*old_node)?.unwrap();
-                    changes.overwritten.push(Overwrite {
-                        path: e.vault_path.clone(),
-                        old_size: n.size_bytes,
-                        new_size: 0,
-                        old_sha512: None,
-                        new_sha512: None,
-                    });
-                }
-                (PutAction::Unchanged, _) => changes.unchanged.push(e.vault_path.clone()),
-                _ => {}
-            }
-        }
-        if skipped > 0 {
-            changes.notes.push(format!("{skipped} macOS metadata files (.DS_Store, ._*) and special files skipped"));
-        }
-        Ok(PutPlan { version: self.version(), entries, changes })
+        resolve_put(
+            &self.catalog,
+            self.version(),
+            scan,
+            format!("copy into {dest_dir}"),
+            missing,
+            false,
+        )
+    }
+
+    /// Build the Pre-Flight Diff for copying individual local files (or symlinks, or empty
+    /// folders) to explicit vault paths, e.g. the Finder mount's staged changes. Missing parent
+    /// folders are created.
+    pub fn plan_put_files(&self, items: &[(PathBuf, String)], label: &str) -> Result<PutPlan> {
+        plan_put_files_in(&self.catalog, self.version(), items, label)
     }
 
     /// Execute a confirmed put plan.
     pub async fn execute_put(&mut self, plan: PutPlan) -> Result<PutReport> {
         if plan.changes.is_empty() {
-            return Ok(PutReport { version: self.version(), ..Default::default() });
+            return Ok(PutReport {
+                version: self.version(),
+                left_out: plan.changes.left_out,
+                ..Default::default()
+            });
         }
-        self.begin_write().await?;
-        let r = self.execute_put_inner(plan).await;
+        let _awake = crate::power::stay_awake();
+        let progress = self.progress.clone();
+        if let Err(e) = progress
+            .control
+            .unless_stopped_offline(self.begin_write())
+            .await
+        {
+            let _ = self.release().await;
+            return Err(e);
+        }
+        let mut r = self.execute_put_inner(plan).await;
+        if r.is_err() && progress.control.is_stopping() {
+            // Whatever a stopped upload tripped over, it ended because it was stopped.
+            r = Err(Error::Cancelled);
+        }
         let rel = self.release().await;
         let rep = r?;
         rel?;
@@ -918,7 +1639,8 @@ impl Vault {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                matches!(e.kind, EntryKind::File) && matches!(e.action, PutAction::Add | PutAction::Overwrite { .. })
+                matches!(e.kind, EntryKind::File)
+                    && matches!(e.action, PutAction::Add | PutAction::Overwrite { .. })
             })
             .map(|(i, _)| i)
             .collect();
@@ -929,16 +1651,29 @@ impl Vault {
             (pa.0, pa.1).cmp(&(pb.0, pb.1))
         });
         let total: u64 = file_idx.iter().map(|&i| plan.entries[i].size).sum();
-        self.progress.total_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
-        self.progress.total_files.store(file_idx.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.progress
+            .total_bytes
+            .store(total, std::sync::atomic::Ordering::Relaxed);
+        self.progress
+            .total_files
+            .store(file_idx.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
-        let old_tail = if file_idx.is_empty() { None } else { self.ensure_tail_cache().await? };
+        let (old_tail, seed) = if file_idx.is_empty() {
+            (None, None)
+        } else {
+            self.take_tail().await?.unzip()
+        };
         let items: Vec<PackItem> = file_idx
             .iter()
-            .map(|&i| PackItem { key: i as u64, source: PackSource::File { path: plan.entries[i].local.clone() } })
+            .map(|&i| PackItem {
+                key: i as u64,
+                source: PackSource::File {
+                    path: plan.entries[i].local.clone(),
+                },
+            })
             .collect();
 
-        let out = if items.is_empty() {
+        let mut out = if items.is_empty() {
             None
         } else {
             let mut packer = Packer::new(
@@ -948,8 +1683,9 @@ impl Vault {
                 tokio::runtime::Handle::current(),
                 self.progress.clone(),
             );
-            if let Some((_, data)) = &old_tail {
-                packer.seed_tail(data.as_ref().clone());
+            packer.set_parity(self.begin_parity(true)?);
+            if let Some(plaintext) = seed {
+                packer.seed_tail(plaintext);
             }
             Some(
                 tokio::task::spawn_blocking(move || -> Result<PackOutput> {
@@ -964,21 +1700,95 @@ impl Vault {
             )
         };
 
+        let mut left_out = plan.changes.left_out.clone();
+        let sent = |o: &PackOutput| -> Vec<String> {
+            o.blobs.iter().map(|b| b.drive_file_id.clone()).collect()
+        };
+        if let Some(o) = out.take_if(|o| !o.left_out.is_empty()) {
+            for (key, reason) in &o.left_out {
+                left_out.push(LeftOut {
+                    path: plan.entries[*key as usize].local.display().to_string(),
+                    reason: reason.clone(),
+                });
+            }
+            if plan.strict {
+                delete_unfinished(&self.backend, &sent(&o)).await;
+                let l = left_out.last().expect("just added");
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "{}: {}",
+                    l.path, l.reason
+                ))));
+            }
+            if o.files.is_empty() {
+                // Nothing in these blobs is of use.
+                delete_unfinished(&self.backend, &sent(&o)).await;
+            } else {
+                out = Some(o);
+            }
+        }
+        let other_changes = plan.entries.iter().any(|e| match (&e.action, &e.kind) {
+            (PutAction::UpdateAttrs { .. }, _) => true,
+            (PutAction::Unchanged | PutAction::ExistingDir, _) => false,
+            (_, kind) => !matches!(kind, EntryKind::File),
+        });
+        if out.is_none() && !other_changes {
+            return Ok(PutReport {
+                version: self.version(),
+                left_out,
+                ..Default::default()
+            });
+        }
+
+        // Parity of the stripes the new sealed blobs joined, uploaded under fresh names.
+        let ptxn = out.as_mut().and_then(|o| o.parity.take());
+        let uploaded = match &ptxn {
+            Some(t) if t.any_changes() => match self.upload_parity(t).await {
+                Ok(u) => u,
+                Err(e) => {
+                    if let Some(o) = &out {
+                        delete_unfinished(&self.backend, &sent(o)).await;
+                    }
+                    return Err(e);
+                }
+            },
+            _ => Vec::new(),
+        };
+        let new_ids: Vec<[u8; 16]> = out
+            .as_ref()
+            .map(|o| o.blobs.iter().map(|b| b.blob_id).collect())
+            .unwrap_or_default();
+
+        // The last chance to pause or stop: from here on the upload only finishes.
+        if let Err(e) = self.progress.control.close().await {
+            if let Some(o) = &out {
+                delete_unfinished(&self.backend, &sent(o)).await;
+            }
+            self.delete_new_parity(&uploaded).await;
+            return Err(e);
+        }
         self.progress.set_phase("committing");
         self.txn_begin()?;
-        let applied = self.apply_put(&plan, out.as_ref(), old_tail.as_ref().map(|t| &t.0));
-        let version = match applied.and_then(|_| self.txn_commit()) {
-            Ok(v) => v,
-            Err(e) => {
-                self.txn_rollback();
-                if let Some(o) = &out {
-                    for b in &o.blobs {
-                        let _ = self.backend.delete(&b.drive_file_id).await;
+        let applied = self
+            .apply_put(&plan, out.as_ref(), old_tail.as_ref())
+            .and_then(|_| match &ptxn {
+                Some(t) if t.any_changes() => self.apply_parity(t, &uploaded, &new_ids),
+                _ => Ok(HashMap::new()),
+            });
+        let (version, stripe_ids) =
+            match applied.and_then(|ids| self.txn_commit().map(|v| (v, ids))) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.txn_rollback();
+                    if let Some(o) = &out {
+                        delete_unfinished(&self.backend, &sent(o)).await;
                     }
+                    self.delete_new_parity(&uploaded).await;
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
+        if let Some(t) = ptxn {
+            self.finish_parity(t, &stripe_ids, &uploaded)?;
+        }
         if let Some(o) = &out {
             self.set_tail_after_pack(o)?;
             if o.tail.is_none() && o.seeded.is_some() {
@@ -989,16 +1799,35 @@ impl Vault {
         self.upload_snapshot().await?;
         let (bytes_in, bytes_stored, files, blobs) = out
             .as_ref()
-            .map(|o| (o.stats.bytes_in, o.stats.bytes_stored, o.stats.files, o.blobs.len()))
+            .map(|o| {
+                (
+                    o.stats.bytes_in,
+                    o.stats.bytes_stored,
+                    o.stats.files,
+                    o.blobs.len(),
+                )
+            })
             .unwrap_or_default();
-        Ok(PutReport { files, bytes_in, bytes_stored, blobs_written: blobs, version })
+        Ok(PutReport {
+            files,
+            bytes_in,
+            bytes_stored,
+            blobs_written: blobs,
+            version,
+            left_out,
+        })
     }
 
-    fn apply_put(&mut self, plan: &PutPlan, out: Option<&PackOutput>, old_tail: Option<&BlobRow>) -> Result<()> {
+    fn apply_put(
+        &mut self,
+        plan: &PutPlan,
+        out: Option<&PackOutput>,
+        old_tail: Option<&BlobRow>,
+    ) -> Result<()> {
         let now = now_unix();
         let mut del_stamp: Option<i64> = None;
         let mut blob_ids = Vec::new();
-        let mut files: HashMap<u64, (u64, [u8; 64])> = HashMap::new();
+        let mut files: HashMap<u64, &crate::packer::PackedFile> = HashMap::new();
         let mut extents: HashMap<u64, Vec<&crate::packer::PackedExtent>> = HashMap::new();
         if let Some(o) = out {
             blob_ids = self.insert_packed_blobs(o)?;
@@ -1007,10 +1836,11 @@ impl Vault {
                     "UPDATE extents SET blob_id = ?1 WHERE blob_id = ?2",
                     rusqlite::params![&blob_ids[seeded][..], &t.blob_id[..]],
                 )?;
-                self.catalog.set_blob_state(&t.blob_id, BlobState::PendingGc)?;
+                self.catalog
+                    .set_blob_state(&t.blob_id, BlobState::PendingGc)?;
             }
             for f in &o.files {
-                files.insert(f.key, (f.size, f.sha512));
+                files.insert(f.key, f);
             }
             for e in &o.extents {
                 extents.entry(e.key).or_default().push(e);
@@ -1020,8 +1850,14 @@ impl Vault {
             let (parent_path, name) = parent_of(&e.vault_path);
             match (&e.action, &e.kind) {
                 (PutAction::CreateDir, _) => {
-                    self.catalog.mkdirs(&e.vault_path, e.mtime)?;
+                    let node = self.catalog.mkdirs(&e.vault_path, e.mtime)?;
+                    self.catalog.set_attrs(node, &e.attrs)?;
                 }
+                (PutAction::UpdateAttrs { node }, _) => self.catalog.set_attrs(*node, &e.attrs)?,
+                // Left out: the vault keeps the copy it has, if any.
+                (_, EntryKind::File)
+                    if !matches!(e.action, PutAction::Unchanged)
+                        && !files.contains_key(&(i as u64)) => {}
                 (PutAction::Add | PutAction::Overwrite { .. }, kind) => {
                     if let PutAction::Overwrite { old_node } = e.action {
                         let stamp = *del_stamp.get_or_insert(self.catalog.next_deletion_stamp()?);
@@ -1030,14 +1866,22 @@ impl Vault {
                     let parent = self.catalog.mkdirs(&parent_path, now)?;
                     match kind {
                         EntryKind::File => {
-                            let (size, sha) = files
-                                .get(&(i as u64))
-                                .copied()
-                                .ok_or_else(|| Error::Integrity(format!("{} was not packed", e.vault_path)))?;
+                            // As it was when its contents were read, not when it was planned.
+                            let f = files[&(i as u64)];
                             let node = self.catalog.insert_node(
-                                parent, &name, NodeType::File, size, e.mtime, e.mode, Some(&sha), None,
+                                parent,
+                                &name,
+                                NodeType::File,
+                                f.size,
+                                f.mtime,
+                                f.mode,
+                                Some(&f.sha512),
+                                None,
                             )?;
-                            for (k, pe) in extents.get(&(i as u64)).into_iter().flatten().enumerate() {
+                            self.catalog.set_attrs(node, &e.attrs)?;
+                            for (k, pe) in
+                                extents.get(&(i as u64)).into_iter().flatten().enumerate()
+                            {
                                 self.catalog.insert_extent(&ExtentRow {
                                     node_id: node,
                                     extent_index: k as u32,
@@ -1051,7 +1895,16 @@ impl Vault {
                             }
                         }
                         EntryKind::Symlink(t) => {
-                            self.catalog.insert_node(parent, &name, NodeType::Symlink, 0, e.mtime, e.mode, None, Some(t))?;
+                            self.catalog.insert_node(
+                                parent,
+                                &name,
+                                NodeType::Symlink,
+                                0,
+                                e.mtime,
+                                e.mode,
+                                None,
+                                Some(t),
+                            )?;
                         }
                         EntryKind::Dir => unreachable!(),
                     }
@@ -1073,18 +1926,28 @@ impl Vault {
                 return Err(Error::Invalid("refusing to delete the vault root".into()));
             }
             if n.is_dir() && !recursive && !self.catalog.children(n.node_id, false)?.is_empty() {
-                return Err(Error::Invalid(format!("{p} is a non-empty folder (use -r)")));
+                return Err(Error::Invalid(format!(
+                    "{p} is a non-empty folder (use -r)"
+                )));
             }
             for (path, node) in self.catalog.subtree(n.node_id, false)? {
                 if node.node_type != NodeType::Dir {
-                    changes.deleted.push(FileChange { path, size: node.size_bytes, sha512: hex_sha(&node.sha512) });
+                    changes.deleted.push(FileChange {
+                        path,
+                        size: node.size_bytes,
+                        sha512: hex_sha(&node.sha512),
+                    });
                 } else if node.node_id == n.node_id && changes.deleted.is_empty() {
                     changes.notes.push(format!("folder {path} will be removed"));
                 }
                 nodes.push(node.node_id);
             }
         }
-        Ok(RmPlan { version: self.version(), nodes, changes })
+        Ok(RmPlan {
+            version: self.version(),
+            nodes,
+            changes,
+        })
     }
 
     pub async fn execute_rm(&mut self, plan: RmPlan) -> Result<u64> {
@@ -1095,10 +1958,11 @@ impl Vault {
         let r = async {
             self.check_plan_version(plan.version)?;
             self.txn_begin()?;
-            let res = self
-                .catalog
-                .next_deletion_stamp()
-                .and_then(|ts| plan.nodes.iter().try_for_each(|&n| self.catalog.soft_delete(n, ts)));
+            let res = self.catalog.next_deletion_stamp().and_then(|ts| {
+                plan.nodes
+                    .iter()
+                    .try_for_each(|&n| self.catalog.soft_delete(n, ts))
+            });
             let v = match res.and_then(|_| self.txn_commit()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1117,6 +1981,63 @@ impl Vault {
     }
 
     /// Restore the most recently soft-deleted item at `path`. Returns the restored path.
+    /// Deleted items that can still be restored (until `gc` removes them for good), newest first:
+    /// each deleted file or folder once, not everything inside a deleted folder.
+    pub fn deleted_items(&self, limit: usize) -> Result<Vec<DeletedItem>> {
+        let rows: Vec<(i64, String, u64, i64)> = {
+            let mut st = self.catalog.conn().prepare(
+                "SELECT n.node_id, n.node_type, n.size_bytes, n.deleted_at FROM nodes n
+                 LEFT JOIN nodes p ON p.node_id = n.parent_id
+                 WHERE n.deleted_at IS NOT NULL
+                   AND (p.node_id IS NULL OR p.deleted_at IS NULL OR p.deleted_at != n.deleted_at)
+                 ORDER BY n.deleted_at DESC, n.node_id DESC LIMIT ?1",
+            )?;
+            let it = st.query_map([limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?))
+            })?;
+            it.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (node_id, kind, size, at) in rows {
+            let folder = kind == NodeType::Dir.as_str();
+            let (files, bytes) = if folder {
+                let mut f = 0;
+                let mut b = 0;
+                for (_, n) in self.catalog.subtree(node_id, true)? {
+                    if n.node_type == NodeType::File && n.deleted_at == Some(at) {
+                        f += 1;
+                        b += n.size_bytes;
+                    }
+                }
+                (f, b)
+            } else {
+                (1, size)
+            };
+            out.push(DeletedItem {
+                path: self.catalog.path_of(node_id)?,
+                folder,
+                files,
+                bytes,
+                deleted_at: at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Change this Mac's passphrase after checking the current one. The new one must meet the
+    /// passphrase rule; the key file keeps its Argon2id settings and its Touch ID slot.
+    pub fn change_passphrase_checked(&self, current: &[u8], new: &str) -> Result<()> {
+        let kf: KeyFile = serde_json::from_slice(&std::fs::read(self.dir.join("keyfile.json"))?)
+            .map_err(|e| Error::Invalid(format!("this Mac's key file can't be read: {e}")))?;
+        kf.unwrap(current)?;
+        if let Some(m) = crate::passphrase::problem(new) {
+            return Err(Error::Invalid(format!(
+                "the new passphrase doesn't meet the rule: {m}"
+            )));
+        }
+        self.change_passphrase(new.as_bytes(), kf.kdf)
+    }
+
     pub async fn undelete(&mut self, path: &str) -> Result<String> {
         let (parent_path, name) = parent_of(path);
         self.begin_write().await?;
@@ -1170,7 +2091,22 @@ impl Vault {
         if self.catalog.resolve(path)?.is_some() {
             return Err(Error::Exists(path.to_string()));
         }
-        self.simple_mutation(|c| c.mkdirs(path, now_unix()).map(|_| ())).await
+        self.simple_mutation(|c| c.mkdirs(path, now_unix()).map(|_| ()))
+            .await
+    }
+
+    /// Apply catalog-only operations (folders, moves, soft deletes) in order, in one commit.
+    /// Used by the Finder mount, whose staged renames and deletions can depend on each other
+    /// (rename B over a deleted A, move a file out of a folder that is then deleted, swap two
+    /// names): detach every moved node first, then delete, then create folders and place the
+    /// moved nodes, parents first.
+    pub async fn apply_catalog_ops(&mut self, ops: &[CatalogOp]) -> Result<u64> {
+        if ops.is_empty() {
+            return Ok(self.version());
+        }
+        let ops = ops.to_vec();
+        self.simple_mutation(move |c| c.apply_ops(&ops)).await?;
+        Ok(self.version())
     }
 
     /// Rename or move within the vault (catalog only; no data is rewritten).
@@ -1184,7 +2120,10 @@ impl Vault {
             Some(_) => return Err(Error::Exists(format!("{dst} already exists"))),
             None => {
                 let (pp, nm) = parent_of(dst);
-                let p = self.catalog.resolve(&pp)?.ok_or_else(|| Error::NotFound(pp.clone()))?;
+                let p = self
+                    .catalog
+                    .resolve(&pp)?
+                    .ok_or_else(|| Error::NotFound(pp.clone()))?;
                 if !p.is_dir() {
                     return Err(Error::Invalid(format!("{pp} is not a folder")));
                 }
@@ -1192,7 +2131,9 @@ impl Vault {
             }
         };
         if self.catalog.child(new_parent, &new_name)?.is_some() {
-            return Err(Error::Exists(format!("{new_name} already exists in the destination")));
+            return Err(Error::Exists(format!(
+                "{new_name} already exists in the destination"
+            )));
         }
         // Refuse moving a folder into itself.
         let mut cur = Some(new_parent);
@@ -1203,11 +2144,15 @@ impl Vault {
             cur = self.catalog.node(id)?.and_then(|x| x.parent_id);
         }
         let nid = n.node_id;
-        self.simple_mutation(move |c| c.rename(nid, new_parent, &new_name)).await?;
+        self.simple_mutation(move |c| c.rename(nid, new_parent, &new_name))
+            .await?;
         self.catalog.path_of(nid)
     }
 
-    async fn simple_mutation(&mut self, f: impl FnOnce(&Catalog) -> Result<()>) -> Result<()> {
+    pub(crate) async fn simple_mutation(
+        &mut self,
+        f: impl FnOnce(&Catalog) -> Result<()>,
+    ) -> Result<()> {
         self.begin_write().await?;
         let r = async {
             self.txn_begin()?;
@@ -1234,55 +2179,120 @@ impl Vault {
     }
 
     /// Download a file or folder to `local_dest` (like `cp -R`), verifying every SHA-512.
-    pub async fn get(&mut self, vault_path: &str, local_dest: &Path, overwrite: bool) -> Result<GetReport> {
+    ///
+    /// Nothing is written through a symbolic link below the chosen folder, an existing file is
+    /// never replaced unless `overwrite`, and a failed download leaves no partial file.
+    pub async fn get(
+        &mut self,
+        vault_path: &str,
+        local_dest: &Path,
+        overwrite: bool,
+    ) -> Result<GetReport> {
+        use crate::safe_write::{DestRoot, Existing};
         let node = self.catalog.resolve_required(vault_path)?;
-        let root = if local_dest.is_dir() && node.parent_id.is_some() {
-            local_dest.join(&node.name)
+        // The folder the person chose, and the name of the copy inside it.
+        let (base, prefix) = if local_dest.is_dir() {
+            if node.parent_id.is_some() {
+                (local_dest.to_path_buf(), PathBuf::from(&node.name))
+            } else {
+                (local_dest.to_path_buf(), PathBuf::new())
+            }
         } else {
-            local_dest.to_path_buf()
+            let name = local_dest.file_name().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{} is not a usable destination",
+                    local_dest.display()
+                ))
+            })?;
+            let parent = match local_dest.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            (parent, PathBuf::from(name))
         };
         self.ensure_tail_cache().await?;
+        let mut root = DestRoot::open(&base)?;
         let mut report = GetReport::default();
         let mut targets = HashMap::new();
         let mut files = Vec::new();
-        let base = self.catalog.path_of(node.node_id)?;
-        for (path, n) in self.catalog.subtree(node.node_id, false)? {
-            let rel = path.strip_prefix(&base).unwrap_or("").trim_start_matches('/');
-            let dest = if rel.is_empty() { root.clone() } else { root.join(rel) };
+        let mut links = Vec::new();
+        let catalog_base = self.catalog.path_of(node.node_id)?;
+        let tree = self.catalog.subtree(node.node_id, false)?;
+        let rel_of = |path: &str| -> String {
+            path.strip_prefix(&catalog_base)
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_string()
+        };
+        let rels: Vec<String> = tree.iter().map(|(p, _)| rel_of(p)).collect();
+        let mut names = RestoreNames::new(root.ignores_case(), rels.iter().map(|r| r.as_str()));
+        for ((_, n), rel) in tree.into_iter().zip(&rels) {
+            let dest = prefix.join(names.place(rel));
+            // `join("")` leaves a trailing separator; the item itself has none.
+            let dest: PathBuf = dest.components().collect();
+            let attrs = self.catalog.attrs_of(n.node_id)?;
             match n.node_type {
                 NodeType::Dir => {
-                    std::fs::create_dir_all(&dest)?;
+                    if !dest.as_os_str().is_empty() && root.mkdirs(&dest)? {
+                        root.set_dir_attrs(&dest, &attrs)?;
+                    }
                     report.dirs += 1;
                 }
                 NodeType::Symlink => {
-                    if let Some(p) = dest.parent() {
-                        std::fs::create_dir_all(p)?;
+                    if !overwrite && root.existing(&dest)?.is_some() {
+                        return Err(Error::Exists(base.join(&dest).display().to_string()));
                     }
-                    if dest.symlink_metadata().is_ok() {
-                        if !overwrite {
-                            return Err(Error::Exists(dest.display().to_string()));
-                        }
-                        std::fs::remove_file(&dest)?;
-                    }
-                    std::os::unix::fs::symlink(n.symlink_target.clone().unwrap_or_default(), &dest)?;
+                    links.push((dest, n.symlink_target.clone().unwrap_or_default()));
                 }
                 NodeType::File => {
-                    if dest.exists() && !overwrite {
-                        return Err(Error::Exists(format!("{} (use --force to overwrite)", dest.display())));
+                    match root.existing(&dest)? {
+                        Some(Existing::Dir) => {
+                            return Err(Error::Exists(format!(
+                                "{} is a folder",
+                                base.join(&dest).display()
+                            )));
+                        }
+                        Some(_) if !overwrite => {
+                            return Err(Error::Exists(format!(
+                                "{} (use --force to overwrite)",
+                                base.join(&dest).display()
+                            )));
+                        }
+                        _ => {}
                     }
                     report.files += 1;
                     report.bytes += n.size_bytes;
-                    targets.insert(n.node_id as u64, FileTarget { path: dest, mode: n.mode, mtime: n.mtime });
+                    targets.insert(
+                        n.node_id as u64,
+                        FileTarget {
+                            rel: dest,
+                            mode: n.mode,
+                            mtime: n.mtime,
+                            sha512: n.sha512.clone(),
+                            attrs,
+                        },
+                    );
                     files.push(self.read_file_of(&n)?);
                 }
             }
         }
+        report.renamed = std::mem::take(&mut names.renamed);
+        let _awake = crate::power::stay_awake();
         self.progress.reset();
         self.progress.set_phase("downloading");
-        self.progress.total_bytes.store(report.bytes, std::sync::atomic::Ordering::Relaxed);
-        self.progress.total_files.store(report.files, std::sync::atomic::Ordering::Relaxed);
+        self.progress
+            .total_bytes
+            .store(report.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.progress
+            .total_files
+            .store(report.files, std::sync::atomic::Ordering::Relaxed);
         let ctx = self.read_ctx(None)?;
-        read_files(&ctx, files, FileSink::new(targets)).await?;
+        let sink = read_files(&ctx, files, FileSink::new(root, targets, overwrite)).await?;
+        drop(sink);
+        let mut root = DestRoot::open(&base)?;
+        for (dest, target) in links {
+            root.symlink(&dest, std::ffi::OsStr::new(&target), overwrite)?;
+        }
         Ok(report)
     }
 
@@ -1297,9 +2307,15 @@ impl Vault {
         let rf = self.read_file_of(&node)?;
         let sink = read_files(&ctx, vec![rf], crate::reader::MemSink::default()).await?;
         if !sink.bad.is_empty() {
-            return Err(Error::Integrity(format!("SHA-512 mismatch for {vault_path}")));
+            return Err(Error::Integrity(format!(
+                "SHA-512 mismatch for {vault_path}"
+            )));
         }
-        Ok(sink.files.get(&(node.node_id as u64)).cloned().unwrap_or_default())
+        Ok(sink
+            .files
+            .get(&(node.node_id as u64))
+            .cloned()
+            .unwrap_or_default())
     }
 
     pub fn status(&self) -> Result<StatusReport> {
@@ -1340,13 +2356,20 @@ impl Vault {
     /// Integrity audit. Quick mode checks the blob inventory and catalog invariants; full mode
     /// also downloads and SHA-512-verifies every live file.
     pub async fn verify(&mut self, full: bool) -> Result<VerifyReport> {
+        let _awake = crate::power::stay_awake();
         let mut rep = VerifyReport::default();
-        let remote = retry(&self.settings.retry, "list blobs", || self.backend.list(ObjectKind::Blob)).await?;
-        let remote: HashMap<String, u64> = remote.into_iter().map(|o| (o.name, o.size)).collect();
+        let remote: HashMap<String, u64> = self
+            .remote_blobs()
+            .await?
+            .into_iter()
+            .map(|(_, o)| (o.name, o.size))
+            .collect();
         let blobs = self.catalog.blobs()?;
         let cap = self.geometry.capacity();
-        let known: std::collections::HashSet<String> =
-            blobs.iter().map(|b| crate::format::blob_name(&b.blob_id)).collect();
+        let known: std::collections::HashSet<String> = blobs
+            .iter()
+            .map(|b| crate::format::blob_name(&b.blob_id))
+            .collect();
         for b in &blobs {
             if b.state == BlobState::PendingGc {
                 continue;
@@ -1359,30 +2382,67 @@ impl Vault {
                 _ => {}
             }
         }
-        rep.orphan_blobs = remote.keys().filter(|n| !known.contains(*n)).cloned().collect();
+        rep.orphan_blobs = remote
+            .iter()
+            .filter(|(n, sz)| !known.contains(*n) && **sz == self.geometry.blob_size)
+            .map(|(n, _)| n.clone())
+            .collect();
         // Catalog invariants.
         let by_id: HashMap<[u8; 16], &BlobRow> = blobs.iter().map(|b| (b.blob_id, b)).collect();
         let mut st = self.catalog.conn().prepare(
             "SELECT e.node_id, e.blob_id, e.blob_offset, e.compressed_len FROM extents e",
         )?;
         let rows = st.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, i64>(3)? as u64,
+            ))
         })?;
         for row in rows {
             let (node, blob, off, len) = row?;
             let bid: [u8; 16] = blob.as_slice().try_into().unwrap_or([0; 16]);
             match by_id.get(&bid) {
-                None => rep.catalog_errors.push(format!("node {node} points at unknown blob {}", hex::encode(bid))),
-                Some(b) if b.state == BlobState::PendingGc => {
-                    rep.catalog_errors.push(format!("node {node} points at a blob queued for deletion"))
-                }
-                Some(b) if off + len > cap - b.padding_bytes => {
-                    rep.catalog_errors.push(format!("node {node} extent runs past the written part of its blob"))
-                }
+                None => rep.catalog_errors.push(format!(
+                    "node {node} points at unknown blob {}",
+                    hex::encode(bid)
+                )),
+                Some(b) if b.state == BlobState::PendingGc => rep
+                    .catalog_errors
+                    .push(format!("node {node} points at a blob queued for deletion")),
+                Some(b) if off + len > cap - b.padding_bytes => rep.catalog_errors.push(format!(
+                    "node {node} extent runs past the written part of its blob"
+                )),
                 _ => {}
             }
         }
         drop(st);
+        // Parity: every object the catalog records is there at full size, and the stripes are
+        // consistent. (Contents are compared by `locktight check`, which downloads them.)
+        let remote_parity: HashMap<[u8; 16], u64> = self
+            .remote_parity()
+            .await?
+            .into_iter()
+            .map(|(id, o)| (id, o.size))
+            .collect();
+        for r in self.catalog.all_parity()? {
+            if remote_parity.get(&r.object_id) != Some(&self.geometry.blob_size) {
+                rep.missing_parity.push(format!(
+                    "parity {} of group {}",
+                    r.idx.letter(),
+                    r.stripe_id
+                ));
+            }
+        }
+        rep.parity_errors = self.parity_bookkeeping_errors()?;
+        rep.unprotected_sealed = self.catalog.unprotected_sealed()?.len() as u64;
+        rep.control_problems = self
+            .check_control_files()
+            .await?
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
         if full {
             self.ensure_tail_cache().await?;
             let mut files = Vec::new();
@@ -1394,51 +2454,329 @@ impl Vault {
                 }
             }
             let ctx = self.read_ctx(None)?;
-            let sink = read_files(&ctx, files, VerifySink::default()).await?;
+            let sink = crate::reader::verify_files(&ctx, files).await?;
             rep.files_verified = sink.ok.len() as u64;
             rep.files_corrupt = sink.bad.iter().map(|k| paths[k].clone()).collect();
-            rep.files_corrupt.extend(sink.unhashed.iter().map(|k| format!("{} (no hash recorded)", paths[k])));
+            rep.files_corrupt.extend(
+                sink.unreadable
+                    .iter()
+                    .map(|(k, why)| format!("{} (unreadable: {why})", paths[k])),
+            );
+            rep.files_corrupt.extend(
+                sink.unhashed
+                    .iter()
+                    .map(|k| format!("{} (no hash recorded)", paths[k])),
+            );
         }
         Ok(rep)
     }
 }
 
-fn walk(src: &Path, md: &std::fs::Metadata, vault_path: &str, out: &mut Vec<PutEntry>, skipped: &mut u64) -> Result<()> {
-    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if is_macos_clutter(name) {
-        *skipped += 1;
-        return Ok(());
+/// [`Vault::plan_put_files`] against any catalog (the Finder mount uses a simulated one to show
+/// an exact Pre-Flight Diff before committing).
+pub fn plan_put_files_in(
+    catalog: &Catalog,
+    version: u64,
+    items: &[(PathBuf, String)],
+    label: &str,
+) -> Result<PutPlan> {
+    let mut scan = Scan::default();
+    let mut missing: Vec<String> = Vec::new();
+    for (local, vault_path) in items {
+        let name = parent_of(vault_path).1;
+        if is_macos_clutter(&name) {
+            scan.skipped += 1;
+            continue;
+        }
+        let md = std::fs::symlink_metadata(local).map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", local.display()),
+            ))
+        })?;
+        if !scan.add_item(local, &md, vault_path)? {
+            continue;
+        }
+        let mut p = parent_of(vault_path).0;
+        while p != "/" && catalog.resolve(&p)?.is_none() && !items.iter().any(|(_, v)| *v == p) {
+            if !missing.contains(&p) {
+                missing.push(p.clone());
+            }
+            p = parent_of(&p).0;
+        }
     }
-    let ft = md.file_type();
-    let base = |kind, size| PutEntry {
-        vault_path: vault_path.to_string(),
-        local: src.to_path_buf(),
-        kind,
-        size,
-        mtime: mtime_of(md),
-        mode: md.mode(),
-        action: PutAction::Add,
-    };
-    if ft.is_symlink() {
-        let t = std::fs::read_link(src)?.to_string_lossy().to_string();
-        out.push(base(EntryKind::Symlink(t), 0));
-    } else if ft.is_file() {
-        out.push(base(EntryKind::File, md.len()));
-    } else if ft.is_dir() {
-        out.push(base(EntryKind::Dir, 0));
-        let mut kids: Vec<_> = std::fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
+    missing.sort();
+    resolve_put(catalog, version, scan, label.to_string(), missing, true)
+}
+
+fn resolve_put(
+    catalog: &Catalog,
+    version: u64,
+    scan: Scan,
+    label: String,
+    missing_dirs: Vec<String>,
+    strict: bool,
+) -> Result<PutPlan> {
+    let mut changes = ChangeSet::new(label);
+    changes.dirs_created.extend(missing_dirs);
+    changes.left_out = scan.left_out;
+    let mut entries = Vec::with_capacity(scan.entries.len());
+    let attrs_differ =
+        |e: &PutEntry, node: i64| -> Result<bool> { Ok(catalog.attrs_of(node)? != e.attrs) };
+    for mut e in scan.entries {
+        let existing = catalog.resolve(&e.vault_path)?;
+        e.action = match (&e.kind, existing) {
+            (EntryKind::Dir, None) => PutAction::CreateDir,
+            (EntryKind::Dir, Some(n)) if n.is_dir() => {
+                if attrs_differ(&e, n.node_id)? {
+                    PutAction::UpdateAttrs { node: n.node_id }
+                } else {
+                    PutAction::ExistingDir
+                }
+            }
+            (_, None) => PutAction::Add,
+            (EntryKind::Dir, Some(_))
+            | (
+                _,
+                Some(NodeRow {
+                    node_type: NodeType::Dir,
+                    ..
+                }),
+            ) => {
+                return Err(Error::Exists(format!(
+                    "{} exists with a different type (file vs folder); remove it first",
+                    e.vault_path
+                )));
+            }
+            (EntryKind::Symlink(t), Some(n)) => {
+                if n.symlink_target.as_deref() == Some(t.as_str()) {
+                    PutAction::Unchanged
+                } else {
+                    PutAction::Overwrite {
+                        old_node: n.node_id,
+                    }
+                }
+            }
+            (EntryKind::File, Some(n)) => {
+                let new_sha = match sha512_file(&e.local) {
+                    Ok(h) => h,
+                    Err(err) if !strict => {
+                        changes.left_out.push(left_out(&e.local, &err));
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if n.size_bytes == e.size && n.sha512.as_deref() == Some(&new_sha[..]) {
+                    if attrs_differ(&e, n.node_id)? {
+                        PutAction::UpdateAttrs { node: n.node_id }
+                    } else {
+                        PutAction::Unchanged
+                    }
+                } else {
+                    changes.overwritten.push(Overwrite {
+                        path: e.vault_path.clone(),
+                        old_size: n.size_bytes,
+                        new_size: e.size,
+                        old_sha512: hex_sha(&n.sha512),
+                        new_sha512: Some(hex::encode(new_sha)),
+                    });
+                    PutAction::Overwrite {
+                        old_node: n.node_id,
+                    }
+                }
+            }
+        };
+        match (&e.action, &e.kind) {
+            (PutAction::CreateDir, _) => changes.dirs_created.push(e.vault_path.clone()),
+            (PutAction::Add, _) => changes.added.push(FileChange {
+                path: e.vault_path.clone(),
+                size: e.size,
+                sha512: None,
+            }),
+            (PutAction::Overwrite { old_node }, EntryKind::Symlink(_)) => {
+                let n = catalog.node(*old_node)?.unwrap();
+                changes.overwritten.push(Overwrite {
+                    path: e.vault_path.clone(),
+                    old_size: n.size_bytes,
+                    new_size: 0,
+                    old_sha512: None,
+                    new_sha512: None,
+                });
+            }
+            (PutAction::Unchanged, _) => changes.unchanged.push(e.vault_path.clone()),
+            (PutAction::UpdateAttrs { .. }, _) => changes.attrs_changed.push(e.vault_path.clone()),
+            _ => {}
+        }
+        entries.push(e);
+    }
+    if scan.skipped > 0 {
+        changes.notes.push(format!(
+            "{} macOS metadata files (.DS_Store, ._*) and special files skipped",
+            scan.skipped
+        ));
+    }
+    if scan.large_attrs > 0 {
+        changes.notes.push(format!(
+            "{} item(s) have a custom icon or other extra information over {}, which is not \
+             kept; the files themselves are",
+            scan.large_attrs,
+            crate::preflight::fmt_bytes(crate::attrs::MAX_PER_ITEM as u64)
+        ));
+    }
+    Ok(PutPlan {
+        version,
+        entries,
+        changes,
+        strict,
+    })
+}
+
+/// What an upload found on this Mac.
+#[derive(Default)]
+struct Scan {
+    entries: Vec<PutEntry>,
+    /// macOS metadata files and special files.
+    skipped: u64,
+    /// Files and folders that cannot be read.
+    left_out: Vec<LeftOut>,
+    /// Items with attributes too large to keep.
+    large_attrs: u64,
+}
+
+fn left_out(local: &Path, e: &dyn std::fmt::Display) -> LeftOut {
+    LeftOut {
+        path: local.display().to_string(),
+        reason: e.to_string(),
+    }
+}
+
+impl Scan {
+    /// Add one file, link or folder (not what is inside it). False if it is a special file.
+    fn add_item(&mut self, src: &Path, md: &std::fs::Metadata, vault_path: &str) -> Result<bool> {
+        let ft = md.file_type();
+        let kind = if ft.is_symlink() {
+            EntryKind::Symlink(std::fs::read_link(src)?.to_string_lossy().to_string())
+        } else if ft.is_file() {
+            EntryKind::File
+        } else if ft.is_dir() {
+            EntryKind::Dir
+        } else {
+            self.skipped += 1;
+            return Ok(false);
+        };
+        let found = if ft.is_symlink() {
+            Default::default()
+        } else {
+            Attrs::read(src)
+        };
+        self.large_attrs += u64::from(found.too_large);
+        self.entries.push(PutEntry {
+            vault_path: vault_path.to_string(),
+            local: src.to_path_buf(),
+            size: if ft.is_file() { md.len() } else { 0 },
+            kind,
+            mtime: mtime_of(md),
+            mode: md.mode(),
+            attrs: found.attrs,
+            action: PutAction::Add,
+        });
+        Ok(true)
+    }
+
+    /// Add `src` and everything below it. What cannot be read is listed, and the rest goes on.
+    fn walk(&mut self, src: &Path, md: &std::fs::Metadata, vault_path: &str) {
+        let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_macos_clutter(name) {
+            self.skipped += 1;
+            return;
+        }
+        let mut kids = Vec::new();
+        let readable = if md.is_dir() {
+            std::fs::read_dir(src)
+                .and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>())
+                .map(|v| kids = v)
+        } else if md.is_file() {
+            std::fs::File::open(src).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = readable {
+            self.left_out.push(left_out(src, &e));
+            return;
+        }
+        if let Err(e) = self.add_item(src, md, vault_path) {
+            self.left_out.push(left_out(src, &e));
+            return;
+        }
         kids.sort_by_key(|e| e.file_name());
         for k in kids {
             let kname = k.file_name();
             let Some(kname) = kname.to_str() else {
-                *skipped += 1;
+                self.skipped += 1;
                 continue;
             };
-            let kmd = std::fs::symlink_metadata(k.path())?;
-            walk(&k.path(), &kmd, &join_path(vault_path, kname), out, skipped)?;
+            match std::fs::symlink_metadata(k.path()) {
+                Ok(kmd) => self.walk(&k.path(), &kmd, &join_path(vault_path, kname)),
+                Err(e) => self.left_out.push(left_out(&k.path(), &e)),
+            }
         }
-    } else {
-        *skipped += 1;
     }
-    Ok(())
+}
+
+/// One file in the LockTight folder as the provider sees it, and what it is responsible for.
+#[derive(Clone, Debug, Serialize)]
+pub struct InspectEntry {
+    pub name: String,
+    pub size: u64,
+    /// False for a file this vault's keys can't name (another vault's, a backup's, the user's).
+    pub ours: bool,
+    /// blob, tail, parity, catalog, lease, config, recovery, orphan, stray, queued or other.
+    pub kind: &'static str,
+    /// A short label ("blob (group 1, slot 3)").
+    pub what: String,
+    /// What the file is responsible for, in a sentence or two.
+    pub role: String,
+    /// Paths of (up to 50) files with data in this blob.
+    pub files: Vec<String>,
+    /// How many files have data in this blob, and how many deleted (restorable) ones.
+    pub file_count: u64,
+    pub deleted_count: u64,
+    /// Bytes in this blob that live files use.
+    pub live_bytes: Option<u64>,
+    /// For a parity file: the blobs it protects. For a blob: the parity files that protect it.
+    pub protects: Vec<String>,
+    pub group: Option<i64>,
+}
+
+/// "1 blob", "3 blobs".
+fn count(n: u64, thing: &str) -> String {
+    if n == 1 {
+        format!("1 {thing}")
+    } else {
+        format!("{n} {thing}s")
+    }
+}
+
+/// "12 files, 180.20 MiB in use of 256.00 MiB (70% full)."
+fn holds_text(files: u64, deleted: u64, live: u64, total: u64) -> String {
+    let pct = if total > 0 {
+        (live as f64 / total as f64 * 100.0).round() as u64
+    } else {
+        0
+    };
+    let mut t = match files {
+        0 => "no current files".to_string(),
+        n => count(n, "file"),
+    };
+    if deleted > 0 {
+        t += &format!(
+            " and {} you can still restore",
+            count(deleted, "deleted file")
+        );
+    }
+    format!(
+        "{t}, {} in use of {} ({pct}% full).",
+        crate::preflight::fmt_bytes(live),
+        crate::preflight::fmt_bytes(total)
+    )
 }

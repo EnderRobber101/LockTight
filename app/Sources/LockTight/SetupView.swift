@@ -1,0 +1,486 @@
+import AppKit
+import LockTightKit
+import SwiftUI
+
+/// First run: connect Google Drive, then create a vault (and its recovery kit) or recover one.
+struct SetupView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+
+    enum Step: Equatable {
+        case drive
+        case choose
+        case create
+        case recover
+        case kit
+        case confirm
+    }
+
+    @State private var step: Step = .drive
+    @State private var drive: DriveStatus?
+    @State private var backend = "drive"
+    @State private var signIn: CLITask?
+    @State private var working = false
+    @State private var passphrase = ""
+    @State private var confirmPassphrase = ""
+    @State private var wordsText = ""
+    @State private var kit: InitReply?
+    @State private var savedKit: URL?
+    @State private var importedKit: URL?
+    @State private var wroteDown = false
+    @State private var positions: [Int] = []
+    @State private var answers = ["", "", ""]
+
+    init() {}
+
+    /// For `--snapshot`: start at a step with sample state.
+    init(previewStep: Step, kit: InitReply? = nil, passphrase: String = "", confirm: String = "",
+         words: String = "", savedKit: URL? = nil, importedKit: URL? = nil)
+    {
+        _step = State(initialValue: previewStep)
+        _kit = State(initialValue: kit)
+        _passphrase = State(initialValue: passphrase)
+        _confirmPassphrase = State(initialValue: confirm)
+        _wordsText = State(initialValue: words)
+        _savedKit = State(initialValue: savedKit)
+        _importedKit = State(initialValue: importedKit)
+    }
+
+    var body: some View {
+        Group {
+            switch step {
+            case .drive: driveStep
+            case .choose: chooseStep
+            case .create: createStep
+            case .recover: recoverStep
+            case .kit: if let kit { kitStep(kit) }
+            case .confirm: if let kit { confirmStep(kit) }
+            }
+        }
+        .task { await loadDrive() }
+    }
+
+    /// Leaves the pages when they were opened for one more vault. Not offered once a new vault
+    /// exists: its recovery kit must be seen first.
+    @ViewBuilder
+    var cancelAdding: some View {
+        if model.addingVault {
+            Button("Cancel") { model.addingVault = false }
+                .keyboardShortcut(.cancelAction)
+                .disabled(signIn != nil)
+        }
+    }
+
+    // MARK: Google Drive
+
+    func loadDrive() async {
+        drive = await model.driveStatus()
+        if step == .drive, drive?.signedIn == true { step = .choose }
+    }
+
+    var driveStep: some View {
+        Page(title: "Connect Google Drive",
+             subtitle: "LockTight stores only encrypted blobs, in one folder (My Drive/LockTight). It can see only the files it created.") {
+            if signIn != nil {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Finish signing in in your browser. This page continues when you're done.")
+                }
+                Button("Cancel") { signIn?.cancel() }
+            } else if drive?.configured == true {
+                Text("Your Google Cloud OAuth client is set up. Sign in to allow LockTight to use Drive.")
+                Button("Sign In with Google") { runLogin(clientSecret: nil) }
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Text("LockTight uses your own Google Cloud OAuth client (a client_secret_….json file). docs/GOOGLE_OAUTH_SETUP.md explains how to make one in about 10 minutes.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Choose OAuth Client File…") { chooseClientSecret() }
+                    .buttonStyle(.borderedProminent)
+            }
+            DisclosureGroup("Testing without Google Drive") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Store the vault in a local folder instead. Use this only to try LockTight; nothing leaves this Mac.")
+                        .foregroundStyle(.secondary)
+                    Button("Use a Folder…") { chooseLocalFolder() }
+                }
+                .padding(.top, 6)
+            }
+            .frame(maxWidth: 520)
+            cancelAdding
+        }
+    }
+
+    func chooseClientSecret() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.json]
+        p.message = "Choose the client_secret_….json you downloaded from Google Cloud Console"
+        if p.runModal() == .OK, let url = p.url {
+            runLogin(clientSecret: url)
+        }
+    }
+
+    func runLogin(clientSecret: URL?) {
+        guard let cli = model.cli else { return }
+        var args = ["drive", "login"]
+        if let clientSecret { args += ["--client-secret", clientSecret.path] }
+        let t = CLITask(cli: cli, args: args)
+        signIn = t
+        Task {
+            do {
+                let r = try await t.run()
+                if r.status != 0 { model.show(r.errorMessage, error: true) }
+            } catch {
+                model.show(error)
+            }
+            signIn = nil
+            await loadDrive()
+        }
+    }
+
+    func chooseLocalFolder() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.canCreateDirectories = true
+        p.prompt = "Use This Folder"
+        if p.runModal() == .OK, let url = p.url {
+            backend = "local:" + url.path
+            step = .choose
+        }
+    }
+
+    // MARK: Create or recover
+
+    var chooseStep: some View {
+        Page(title: model.addingVault ? "Add Another Vault" : "Set Up This Mac",
+             subtitle: backend == "drive" ? "Google Drive is connected." : "Using the folder \(backend.dropFirst(6)).") {
+            HStack(alignment: .top, spacing: 16) {
+                choice("Create a New Vault", "plus.circle",
+                       "Start fresh. You'll get a 24-word recovery kit to print or write down.") { step = .create }
+                choice("Recover with My Recovery Kit", "key",
+                       model.addingVault
+                           ? "The vault isn't on this Mac, and you have its 24 words or its text file."
+                           : "This is a new or replacement Mac and you have your 24 words.") { step = .recover }
+            }
+            if model.addingVault {
+                Text("The vaults already on this Mac stay as they are. One vault is open at a time.")
+                    .foregroundStyle(.secondary)
+            }
+            cancelAdding
+            HStack(spacing: 4) {
+                Text("Only need files back from a backup?").foregroundStyle(.secondary)
+                Button("Restore from Backup…") {
+                    model.backups.showRestore = true
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "backups")
+                }
+                .buttonStyle(.link)
+            }
+            .padding(.top, 6)
+        }
+    }
+
+    func choice(_ title: String, _ symbol: String, _ text: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: symbol).font(.title)
+                Text(title).font(.headline)
+                Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(width: 240, height: 140, alignment: .topLeading)
+            .padding(14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.5)))
+    }
+
+    var passphraseFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SecureField("Passphrase for this Mac", text: $passphrase).textFieldStyle(.roundedBorder)
+            SecureField("Type it again", text: $confirmPassphrase).textFieldStyle(.roundedBorder)
+            Text("The passphrase unlocks the vault on this Mac only. It never leaves this Mac and is not stored on Drive.")
+                .font(.caption).foregroundStyle(.secondary)
+            PassphraseChecklist(passphrase: passphrase, confirm: confirmPassphrase)
+        }
+        .frame(maxWidth: 420)
+    }
+
+    var createStep: some View {
+        Page(title: "Create a New Vault",
+             subtitle: "Choose a passphrase. Next you'll see your recovery kit: the only way to open the vault on another Mac.") {
+            passphraseFields
+            HStack {
+                Button("Back") { step = .choose }
+                Button("Create Vault") { Task { await create() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(working || passphraseProblem(passphrase, confirm: confirmPassphrase) != nil)
+                if working { ProgressView().controlSize(.small) }
+            }
+        }
+    }
+
+    func create() async {
+        working = true
+        defer { working = false }
+        do {
+            kit = try await model.createVault(backend: backend, passphrase: passphrase)
+            wroteDown = false
+            step = .kit
+        } catch {
+            model.show(error)
+        }
+    }
+
+    var recoverWords: [String] { RecoveryKit.cleanWords(wordsText) }
+
+    var recoverStep: some View {
+        Page(title: "Recover with Your Recovery Kit",
+             subtitle: "Type or paste your 24 words. LockTight finds your vault on Drive from the words alone.") {
+            TextEditor(text: $wordsText)
+                .font(.body.monospaced())
+                .frame(maxWidth: 520, minHeight: 90, maxHeight: 120)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+            HStack {
+                Text("\(recoverWords.count) of 24 words").font(.caption)
+                    .foregroundStyle(recoverWords.count == 24 ? .green : .secondary)
+                if let importedKit {
+                    Text("· read from \(importedKit.lastPathComponent)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Import Text File…") { importKit() }
+            }
+            .frame(maxWidth: 520)
+            passphraseFields
+            HStack {
+                Button("Back") { step = .choose }
+                Button("Recover") { Task { await recover() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(working || recoverWords.count != 24
+                        || passphraseProblem(passphrase, confirm: confirmPassphrase) != nil)
+                if working { ProgressView().controlSize(.small) }
+            }
+        }
+    }
+
+    func recover() async {
+        working = true
+        defer { working = false }
+        do {
+            try await model.recoverVault(backend: backend, words: recoverWords, passphrase: passphrase)
+            wordsText = ""
+            let p = passphrase
+            passphrase = ""
+            confirmPassphrase = ""
+            if let id = model.settings.selectedVault {
+                await model.finishSetup(vaultId: id, passphrase: p)
+            }
+        } catch {
+            model.show(error)
+        }
+    }
+
+    // MARK: Recovery kit
+
+    func kitStep(_ k: InitReply) -> some View {
+        Page(title: "Your Recovery Kit",
+             subtitle: "These 24 words are the only way to open your vault on a new Mac. Anyone who has them can open it too. LockTight will not show them again.") {
+            HStack(alignment: .top, spacing: 24) {
+                RecoveryWordsGrid(words: k.wordList)
+                VStack(spacing: 8) {
+                    if let qr = RecoveryKit.qrImage(k.words) {
+                        Image(decorative: qr, scale: 2).interpolation(.none)
+                            .resizable().frame(width: 150, height: 150)
+                    }
+                    Text("The same words as a QR code").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Text("Printing sends the words through macOS's printing system, and a text file stays on this Mac until you move it. Writing them by hand avoids both.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let savedKit {
+                Card(tint: .sky) {
+                    HStack(alignment: .top) {
+                        Label(savedKitAdvice(savedKit), systemImage: "doc.text")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([savedKit]) }
+                    }
+                    .padding(4)
+                }
+                .frame(maxWidth: 640)
+            }
+            Toggle("I've written down, printed or saved these 24 words and will keep them somewhere safe",
+                   isOn: $wroteDown)
+            HStack {
+                Button("Print…") { printKit(k) }
+                Button("Save as Text File…") { saveKit(k) }
+                    .disabled(k.kitText == nil)
+                Spacer()
+                Button("Continue") {
+                    positions = RecoveryKit.confirmationPositions()
+                    answers = ["", "", ""]
+                    step = .confirm
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!wroteDown)
+            }
+            .frame(maxWidth: 640)
+        }
+    }
+
+    func confirmStep(_ k: InitReply) -> some View {
+        Page(title: "Check Your Recovery Kit",
+             subtitle: "Type these words from your recovery kit to make sure it's complete.") {
+            ForEach(0..<positions.count, id: \.self) { i in
+                HStack {
+                    Text("Word #\(positions[i] + 1)").frame(width: 80, alignment: .leading)
+                    TextField("", text: $answers[i]).textFieldStyle(.roundedBorder).frame(width: 200)
+                }
+            }
+            HStack {
+                Button("Show the Words Again") { step = .kit }
+                Button("Finish") { Task { await finish(k) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!RecoveryKit.confirm(words: k.wordList, positions: positions, answers: answers))
+            }
+        }
+    }
+
+    func finish(_ k: InitReply) async {
+        let p = passphrase
+        passphrase = ""
+        confirmPassphrase = ""
+        kit = nil
+        await model.finishSetup(vaultId: k.vaultId, passphrase: p)
+    }
+
+    /// Save the recovery kit as a text file the user picks (a USB drive is best): readable only
+    /// by this user and left out of Time Machine. Warns before saving into a cloud-synced folder.
+    func saveKit(_ k: InitReply) {
+        guard let text = k.kitText else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save Recovery Kit"
+        panel.message = "A USB drive is best. Don't save it in iCloud Drive, Google Drive or Dropbox."
+        panel.nameFieldStringValue = "LockTight Recovery Kit.txt"
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, var url = panel.url else { return }
+        if let service = SyncedFolder.service(for: url.deletingLastPathComponent()) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "This folder syncs to \(service)"
+            alert.informativeText = "The recovery kit would be uploaded there. Anyone who gets into that account and your Google Drive could open your vault."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Save Anyway")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        do {
+            // The panel has already asked before replacing a file of that name.
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            guard FileManager.default.createFile(atPath: url.path, contents: Data(text.utf8),
+                                                 attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+            savedKit = url
+        } catch {
+            model.show("Couldn't save the recovery kit: \(error.localizedDescription)", error: true)
+        }
+    }
+
+    func savedKitAdvice(_ url: URL) -> String {
+        let parts = url.standardizedFileURL.pathComponents
+        if parts.count > 2, parts[1] == "Volumes" {
+            return "Saved to \(url.lastPathComponent) on the drive \"\(parts[2])\". Keep that drive somewhere safe, away from this Mac."
+        }
+        return "Saved to \(url.path). Move it to a USB drive, or print it and delete it: a copy left on this Mac is lost with the Mac, and anyone who gets into the Mac can read it."
+    }
+
+    /// Fill the recovery words from a kit text file.
+    func importKit() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Recovery Kit"
+        panel.message = "Choose your recovery kit text file (LockTight Recovery Kit.txt)."
+        panel.allowedContentTypes = [.plainText, .text]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            wordsText = try RecoveryKit.wordsFromKitText(text).joined(separator: " ")
+            importedKit = url
+        } catch {
+            model.show(error)
+        }
+    }
+
+    func printKit(_ k: InitReply) {
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        info.horizontalPagination = .fit
+        info.verticalPagination = .fit
+        info.isHorizontallyCentered = true
+        let size = info.paperSize
+        let host = NSHostingView(rootView: RecoveryKitPage(kit: k).frame(width: size.width - 72,
+                                                                        height: size.height - 72))
+        host.frame = NSRect(x: 0, y: 0, width: size.width - 72, height: size.height - 72)
+        let op = NSPrintOperation(view: host, printInfo: info)
+        op.jobTitle = "LockTight Recovery Kit"
+        op.run()
+    }
+}
+
+struct RecoveryWordsGrid: View {
+    let words: [String]
+    var columnWidth: CGFloat = 130
+
+    var body: some View {
+        let cols = Array(repeating: GridItem(.fixed(columnWidth), alignment: .leading), count: 3)
+        LazyVGrid(columns: cols, alignment: .leading, spacing: 8) {
+            ForEach(Array(words.enumerated()), id: \.offset) { i, w in
+                HStack(spacing: 6) {
+                    Text("\(i + 1).").foregroundStyle(.secondary).monospacedDigit()
+                        .frame(width: 26, alignment: .trailing)
+                    Text(w).font(.body.monospaced().weight(.medium))
+                }
+            }
+        }
+        .textSelection(.disabled)
+    }
+}
+
+/// The printed recovery kit (one page).
+struct RecoveryKitPage: View {
+    let kit: InitReply
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("LockTight Recovery Kit").font(.system(size: 26, weight: .bold))
+            Text("Created \(Date().formatted(date: .long, time: .omitted)) · vault \(kit.vaultId.prefix(8))")
+                .foregroundStyle(.secondary)
+            Text("These 24 words open your LockTight vault on any Mac. Keep this page somewhere safe and private. Anyone who has these words can read your files.")
+                .fixedSize(horizontal: false, vertical: true)
+            RecoveryWordsGrid(words: kit.wordList, columnWidth: 140)
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("To recover on a new Mac").font(.headline)
+                    Text("1. Install LockTight and connect your Google Drive.")
+                    Text("2. Choose “Recover with My Recovery Kit”.")
+                    Text("3. Type these 24 words and choose a passphrase for that Mac.")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if let qr = RecoveryKit.qrImage(kit.words) {
+                    Image(decorative: qr, scale: 2).interpolation(.none).resizable()
+                        .frame(width: 120, height: 120)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .foregroundStyle(.black)
+        .background(.white)
+    }
+}

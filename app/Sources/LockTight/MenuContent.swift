@@ -1,0 +1,307 @@
+import AppKit
+import LockTightKit
+import SwiftUI
+
+/// The menu bar window.
+struct MenuContent: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if let b = model.banner {
+                BannerView(banner: b) { model.banner = nil }
+            }
+            switch model.phase {
+            case .starting:
+                ProgressView().frame(maxWidth: .infinity)
+            case .noCLI:
+                Text("The locktight tool is missing from the app. Rebuild it with scripts/build-app.sh.")
+                    .foregroundStyle(.secondary)
+            case .setup:
+                Text("Set up LockTight to store files on Google Drive, encrypted on this Mac first.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { openMain(.overview) } label: {
+                    Label("Set Up LockTight…", systemImage: "sparkles").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            case .locked, .unlocking:
+                UnlockForm(compact: true)
+            case .unlocked:
+                unlocked
+            case .locking:
+                HStack { ProgressView().controlSize(.small); Text("Locking…") }
+            }
+            if model.phase == .locked || model.phase == .unlocking || model.phase == .locking {
+                actions
+            }
+            Divider()
+            HStack {
+                Button("Settings…") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openSettings()
+                }
+                Spacer()
+                Button("Quit LockTight") { NSApp.terminate(nil) }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 330)
+        // The window takes exactly the content's height. Without this, the menu bar window keeps
+        // the tallest size it has had (a job's progress, a banner, the unlock form) and centers
+        // smaller content in it, leaving empty space above and below.
+        .fixedSize(horizontal: false, vertical: true)
+        .fitWindowHeight()
+    }
+
+    /// The two big buttons every state shares: the app's window, and backing up.
+    var actions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button { openMain(nil) } label: {
+                    Label("Open LockTight", systemImage: "macwindow").frame(maxWidth: .infinity)
+                }
+                backupButton
+            }
+            .controlSize(.large)
+            if let line = model.backups.menuLine {
+                Button { openBackups() } label: {
+                    Label(line, systemImage: "externaldrive.badge.timemachine").font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
+            if model.backups.running {
+                BackupControls()
+            }
+        }
+    }
+
+    @ViewBuilder
+    var backupButton: some View {
+        let b = model.backups
+        if !b.hasBackup {
+            Button { openBackups() } label: {
+                Label("Set Up Backup", systemImage: "externaldrive.badge.plus").frame(maxWidth: .infinity)
+            }
+        } else if b.running {
+            Button {} label: {
+                Label("Backing Up…", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
+            }
+            .disabled(true)
+        } else if b.status?.needsKeyCheck == true {
+            Button { openBackups() } label: {
+                Label("Check Key…", systemImage: "key").frame(maxWidth: .infinity)
+            }
+        } else {
+            Button { Task { await b.backUpNow() } } label: {
+                Label("Back Up Now", systemImage: "externaldrive.badge.timemachine").frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: model.menuSymbol).font(.title2)
+                .foregroundStyle(model.phase == .unlocked ? Tint.mint.base : .secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("LockTight").font(.headline)
+                Text(stateLine).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    var stateLine: String {
+        switch model.phase {
+        case .unlocked:
+            var s = "Unlocked"
+            if let v = model.status?.vaultVersion { s += " · version \(v)" }
+            return s
+        case .unlocking: return model.awaitingTouchID ? "Waiting for Touch ID…" : "Unlocking…"
+        case .locking: return "Locking…"
+        case .setup: return "Not set up"
+        case .noCLI: return "Damaged install"
+        default: return "Locked"
+        }
+    }
+
+    @ViewBuilder
+    var unlocked: some View {
+        Button {
+            model.openInFinder()
+        } label: {
+            Label("Open in Finder", systemImage: "folder").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+
+        if let st = model.status, st.hasPending {
+            Button { openMain(.overview) } label: {
+                Label("Review Unfinished Upload…", systemImage: "exclamationmark.arrow.circlepath")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Tint.peach.base)
+            .controlSize(.large)
+            .help("LockTight stopped partway through an upload. Nothing more goes to Drive until you review it.")
+        } else if let st = model.status, st.stagedItems > 0, model.job?.kind != "commit" {
+            Button { openMain(.changes) } label: {
+                Label("Upload \(st.stagedItems) Change\(st.stagedItems == 1 ? "" : "s")…", systemImage: "arrow.up.circle.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Tint.peach.base)
+            .controlSize(.large)
+            .help("Finder changes are kept on this Mac until you upload them. This shows exactly what will change on Drive first.")
+        }
+        // While something waits to upload by itself, and always while that is paused.
+        if model.autoUploadsPaused || (model.settings.autoUploadEnabled && (model.status?.stagedItems ?? 0) > 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(model.autoUploadPauseText.map { "Automatic uploads are paused \($0)." } ?? model.autoUploadLine)
+                    .font(.caption)
+                    .foregroundStyle(model.autoUploadWaiting == nil && !model.autoUploadsPaused ? .secondary : Tint.peach.base)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                AutoUploadPauseButton(compact: true).controlSize(.small)
+            }
+        }
+        actions
+
+        if let j = model.job {
+            JobProgressView(job: j, compact: true)
+        }
+        if let w = model.storage?.warning {
+            Button {
+                openMain(.overview)
+            } label: {
+                Label(w.isCritical ? "\(model.storage?.space?.service ?? "Storage") is almost full" : "\(model.storage?.space?.service ?? "Storage") is getting full",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(w.isCritical ? Tint.rose.base : Tint.peach.base)
+            }
+            .buttonStyle(.borderless)
+            .help(w.message)
+        }
+        Picker("Internet", selection: Binding(
+            get: { model.settings.internetMode },
+            set: { v in Task { await model.setMode(v) } }
+        )) {
+            ForEach(InternetMode.allCases) { m in Text(m.shortTitle).tag(m) }
+        }
+        .pickerStyle(.segmented)
+        .help(model.settings.internetMode.summary + ". Each mode is explained in the LockTight window under Internet Speed.")
+
+        HStack {
+            if model.lockWhenIdle {
+                Text("Locks when the job finishes").font(.caption).foregroundStyle(.secondary)
+                Button("Cancel") { model.cancelLockWhenIdle() }.buttonStyle(.borderless).font(.caption)
+            } else if let d = model.autoLockDeadline {
+                Text("Locks in \(d, style: .relative)").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                Task { await model.lock() }
+            } label: {
+                Label("Lock", systemImage: "lock")
+            }
+            .keyboardShortcut("l")
+        }
+    }
+
+    func openBackups() {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "backups")
+    }
+
+    func openMain(_ section: Section?) {
+        if let section { model.section = section }
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "main")
+    }
+}
+
+/// Which vault to unlock, when this Mac has more than one.
+struct VaultPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Picker("Vault", selection: Binding(
+            get: { model.vault?.id ?? "" },
+            set: { model.settings.selectedVault = $0 }
+        )) {
+            ForEach(model.vaults) { v in
+                Text("\(v.shortId) · \(v.backendLabel) · \(created(v))").tag(v.id)
+            }
+        }
+        .disabled(model.phase != .locked)
+    }
+
+    private func created(_ v: VaultEntry) -> String {
+        Date(timeIntervalSince1970: TimeInterval(v.createdAt)).formatted(date: .numeric, time: .omitted)
+    }
+}
+
+/// Passphrase or Touch ID.
+struct UnlockForm: View {
+    @Environment(AppModel.self) private var model
+    var compact = false
+    @State private var passphrase = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if model.vaults.count > 1 {
+                VaultPicker()
+            } else if let v = model.vault, !compact {
+                Text("Vault \(v.shortId) · \(v.backendLabel)").foregroundStyle(.secondary)
+            }
+            SecureField("Passphrase", text: $passphrase)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .onSubmit(unlock)
+                .disabled(model.phase == .unlocking)
+            HStack {
+                Button(action: unlock) {
+                    Group {
+                        if model.phase == .unlocking && !model.awaitingTouchID {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Unlock")
+                        }
+                    }
+                    .frame(maxWidth: compact ? .infinity : nil)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(passphrase.isEmpty || model.phase == .unlocking)
+
+                if model.touchIDEnabled {
+                    Button {
+                        Task { await model.unlockWithTouchID() }
+                    } label: {
+                        Label("Touch ID", systemImage: "touchid")
+                            .frame(maxWidth: compact ? .infinity : nil)
+                    }
+                    .disabled(model.phase == .unlocking || model.touchIDUnavailable != nil)
+                    .help(model.touchIDUnavailable ?? "Unlock with your fingerprint")
+                }
+            }
+            .controlSize(compact ? .large : .regular)
+            if model.phase == .unlocking && !model.awaitingTouchID {
+                Text("Unlocking takes a few seconds: the key is derived with Argon2id.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear { focused = true }
+    }
+
+    func unlock() {
+        let p = passphrase
+        passphrase = ""
+        Task { await model.unlock(passphrase: p) }
+    }
+}

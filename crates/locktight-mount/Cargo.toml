@@ -1,0 +1,26 @@
+[package]
+name = "locktight-mount"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LockTight Finder mount: hardened local NFSv3 server, write staging and caches"
+
+[dependencies]
+locktight-core = { path = "../locktight-core" }
+nfsserve = { path = "../../vendor/nfsserve" }
+tokio = { version = "1", features = ["full"] }
+sha2 = "0.11"
+async-trait = "0.1"
+rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+zstd = "0.14"
+futures = "0.3"
+libc = "0.2"
+hex = "0.4"
+tracing = "0.1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

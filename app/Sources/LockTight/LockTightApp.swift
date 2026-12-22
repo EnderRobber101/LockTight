@@ -1,0 +1,79 @@
+import AppKit
+import LockTightKit
+import SwiftUI
+
+@main
+enum Entry {
+    static func main() {
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+            Snapshot.run(into: URL(fileURLWithPath: args[i + 1]))
+            return
+        }
+        if args.contains("--selftest") {
+            SelfTest.run()
+        }
+        LockTightApp.main()
+    }
+}
+
+struct LockTightApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuContent().environment(delegate.model)
+        } label: {
+            Image(systemName: delegate.model.menuSymbol)
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("LockTight", id: "main") {
+            MainWindow().environment(delegate.model)
+        }
+        .defaultSize(width: 900, height: 620)
+
+        Window("Backups", id: "backups") {
+            BackupsWindow().environment(delegate.model)
+        }
+        .defaultSize(width: 760, height: 720)
+
+        Settings {
+            SettingsView().environment(delegate.model)
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = AppModel()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // A menu bar app: no Dock icon (the bundle's Info.plist says the same).
+        // LOCKTIGHT_DOCK=1 gives it one, for UI testing tools that only see Dock apps.
+        let dock = ProcessInfo.processInfo.environment["LOCKTIGHT_DOCK"] == "1"
+        NSApp.setActivationPolicy(dock ? .regular : .accessory)
+        Task { await model.start() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.phase == .unlocked || model.phase == .unlocking else { return .terminateNow }
+        if model.quitWouldStopJob, let j = model.job {
+            let a = NSAlert()
+            a.messageText = "Quit while the \(j.title.lowercased()) is running?"
+            a.informativeText = j.kind == "check"
+                ? "Quitting locks LockTight and stops the check. You can continue it later without downloading again what was checked."
+                : "Quitting locks LockTight and stops the job. Nothing already in the vault is affected; the interrupted part is cleaned up later."
+            a.addButton(withTitle: "Keep Running")
+            a.addButton(withTitle: "Quit")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { return .terminateCancel }
+        }
+        // Lock (unmount) first, then quit.
+        Task {
+            await model.lockNow()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}

@@ -20,6 +20,10 @@ pub enum Error {
     Backend(String),
     #[error("temporary storage backend error (will retry): {0}")]
     Transient(String),
+    /// The connection itself failed (no route, refused, timed out, reset mid-transfer). Jobs
+    /// wait for it to come back for up to `RetryPolicy::offline_patience`.
+    #[error("network error (will retry): {0}")]
+    Network(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("already exists: {0}")]
@@ -30,17 +34,50 @@ pub enum Error {
     Locked(String),
     #[error("rollback detected: {0}")]
     Rollback(String),
+    /// Another LockTight process on this Mac (the app, the Finder mount or a Terminal command)
+    /// is changing the vault right now.
+    #[error(
+        "another LockTight operation is changing this vault on this Mac ({0}); try again when it finishes"
+    )]
+    Busy(String),
+    /// This Mac is not the vault's designated writer.
+    #[error("this Mac can only read this vault: {0}")]
+    ReadOnly(String),
+    /// An earlier upload did not finish; it waits for an explicit, reviewed resume.
+    #[error("an earlier upload did not finish: {0}")]
+    PendingUpload(String),
+    /// What was approved no longer matches the vault or the staged changes; nothing was written.
+    #[error("{0}")]
+    Stale(String),
     #[error("Google Drive authorization required: {0}")]
     Auth(String),
     #[error("operation cancelled")]
     Cancelled,
+    /// Something on this Mac or in storage has a format this build does not know.
+    #[error(
+        "{0} was made by a newer version of LockTight. Update LockTight on this Mac to use it; nothing was changed"
+    )]
+    NewerVersion(String),
 }
 
 impl Error {
     /// Whether retrying the same operation may succeed.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Error::Transient(_))
+        matches!(self, Error::Transient(_) | Error::Network(_))
     }
+
+    /// The connection failed, as opposed to the server answering with an error.
+    pub fn is_network(&self) -> bool {
+        matches!(self, Error::Network(_))
+    }
+}
+
+/// Refuse a format number newer than `known`, before anything else about `what` is judged.
+pub(crate) fn check_format(what: &str, format: u32, known: u32) -> Result<()> {
+    if format > known {
+        return Err(Error::NewerVersion(what.into()));
+    }
+    Ok(())
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

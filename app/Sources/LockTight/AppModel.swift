@@ -1,0 +1,1033 @@
+import AppKit
+import LockTightKit
+import SwiftUI
+
+/// Preferences, kept in UserDefaults.
+@MainActor @Observable
+final class AppSettings {
+    @ObservationIgnored private let d: UserDefaults
+
+    /// Minutes after unlocking; nil = never.
+    var autoLockMinutes: Int? { didSet { d.set(autoLockMinutes ?? 0, forKey: "autoLockMinutes") } }
+    var lockOnSleep: Bool { didSet { d.set(lockOnSleep, forKey: "lockOnSleep") } }
+    var internetMode: InternetMode { didSet { d.set(internetMode.rawValue, forKey: "internetMode") } }
+    var ssdCache: UInt64 { didSet { d.set(Double(ssdCache), forKey: "ssdCache") } }
+    var ramCache: UInt64 { didSet { d.set(Double(ramCache), forKey: "ramCache") } }
+    var zipFolders: Bool { didSet { d.set(zipFolders, forKey: "zipFolders") } }
+    var selectedVault: String? { didSet { d.set(selectedVault, forKey: "selectedVault") } }
+    /// Let a Full Check run on a phone hotspot or in Low Data Mode.
+    var checkOnMetered: Bool { didSet { d.set(checkOnMetered, forKey: "checkOnMetered") } }
+
+    // Auto upload of Finder changes. Changing the schedule restarts it from its next time.
+    var autoUploadEnabled: Bool { didSet { d.set(autoUploadEnabled, forKey: "autoUploadEnabled"); scheduleChanged() } }
+    var autoUploadChoice: AutoUploadSchedule.Choice {
+        didSet {
+            d.set(autoUploadChoice.every, forKey: "autoUploadEvery")
+            d.set(autoUploadChoice.unit.rawValue, forKey: "autoUploadUnit")
+            scheduleChanged()
+        }
+    }
+    /// The start time as minutes after midnight (local).
+    var autoUploadStart: Int { didSet { d.set(autoUploadStart, forKey: "autoUploadStart"); scheduleChanged() } }
+    /// Also upload on a phone hotspot or in Low Data Mode.
+    var autoUploadOnMetered: Bool { didSet { d.set(autoUploadOnMetered, forKey: "autoUploadOnMetered") } }
+    /// Ask first when an upload would delete or replace more files than this (nil = never).
+    var autoUploadAskAbove: Int? { didSet { d.set(autoUploadAskAbove ?? 0, forKey: "autoUploadAskAbove") } }
+    /// When the schedule was last changed, and the day multi-day steps count from.
+    private(set) var autoUploadConfiguredAt: Date
+    /// The last time an upload time was dealt with: uploaded, nothing to upload, or held.
+    var autoUploadHandledThrough: Date? {
+        didSet { d.set(autoUploadHandledThrough?.timeIntervalSince1970 ?? 0, forKey: "autoUploadHandledThrough") }
+    }
+    /// Nothing uploads by itself before this time (nil = no break; `.distantFuture` = until the
+    /// person resumes).
+    var autoUploadsPausedUntil: Date? {
+        didSet { d.set(autoUploadsPausedUntil?.timeIntervalSince1970 ?? 0, forKey: "autoUploadsPausedUntil") }
+    }
+    /// When the last automatic upload started.
+    var lastAutoUpload: Date? {
+        didSet { d.set(lastAutoUpload?.timeIntervalSince1970 ?? 0, forKey: "lastAutoUpload") }
+    }
+
+    var autoUpload: AutoUploadSchedule {
+        AutoUploadSchedule(enabled: autoUploadEnabled, every: autoUploadChoice.every, unit: autoUploadChoice.unit,
+                           hour: autoUploadStart / 60, minute: autoUploadStart % 60,
+                           anchorDay: autoUploadConfiguredAt)
+    }
+
+    private func scheduleChanged() {
+        autoUploadConfiguredAt = Date()
+        d.set(autoUploadConfiguredAt.timeIntervalSince1970, forKey: "autoUploadConfiguredAt")
+    }
+
+    private static func date(_ t: Double) -> Date? { t > 0 ? Date(timeIntervalSince1970: t) : nil }
+
+    init(defaults: UserDefaults = .standard) {
+        d = defaults
+        d.register(defaults: ["autoLockMinutes": 60, "lockOnSleep": true, "slowMode": false,
+                              "ssdCache": Double(10 << 30), "ramCache": Double(1 << 30),
+                              "zipFolders": true, "autoUploadEnabled": true, "autoUploadEvery": 1,
+                              "autoUploadUnit": "days", "autoUploadStart": 12 * 60, "autoUploadAskAbove": 50])
+        let m = d.integer(forKey: "autoLockMinutes")
+        autoLockMinutes = m == 0 ? nil : m
+        lockOnSleep = d.bool(forKey: "lockOnSleep")
+        // `slowMode` is the setting before the three modes existed.
+        internetMode = InternetMode(rawValue: d.string(forKey: "internetMode") ?? "")
+            ?? (d.bool(forKey: "slowMode") ? .slow : .normal)
+        ssdCache = UInt64(d.double(forKey: "ssdCache"))
+        ramCache = UInt64(d.double(forKey: "ramCache"))
+        zipFolders = d.bool(forKey: "zipFolders")
+        selectedVault = d.string(forKey: "selectedVault")
+        checkOnMetered = d.bool(forKey: "checkOnMetered")
+        autoUploadEnabled = d.bool(forKey: "autoUploadEnabled")
+        autoUploadChoice = AutoUploadSchedule.Choice(
+            every: max(1, d.integer(forKey: "autoUploadEvery")),
+            unit: AutoUploadSchedule.Unit(rawValue: d.string(forKey: "autoUploadUnit") ?? "") ?? .days)
+        autoUploadStart = min(max(d.integer(forKey: "autoUploadStart"), 0), 24 * 60 - 1)
+        autoUploadOnMetered = d.bool(forKey: "autoUploadOnMetered")
+        let ask = d.integer(forKey: "autoUploadAskAbove")
+        autoUploadAskAbove = ask == 0 ? nil : ask
+        // First run: the schedule starts now, so the first upload is at its next time.
+        if let c = Self.date(d.double(forKey: "autoUploadConfiguredAt")) {
+            autoUploadConfiguredAt = c
+        } else {
+            autoUploadConfiguredAt = Date()
+            d.set(autoUploadConfiguredAt.timeIntervalSince1970, forKey: "autoUploadConfiguredAt")
+        }
+        autoUploadHandledThrough = Self.date(d.double(forKey: "autoUploadHandledThrough"))
+        autoUploadsPausedUntil = Self.date(d.double(forKey: "autoUploadsPausedUntil"))
+        lastAutoUpload = Self.date(d.double(forKey: "lastAutoUpload"))
+    }
+
+    /// Where the vault appears in Finder (`$LOCKTIGHT_MOUNTPOINT` overrides it for tests).
+    var mountURL: URL {
+        if let p = ProcessInfo.processInfo.environment["LOCKTIGHT_MOUNTPOINT"] {
+            return URL(fileURLWithPath: p)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LockTight")
+    }
+
+    var mountOptions: MountOptions {
+        MountOptions(mode: internetMode, ssdCache: CacheChoices.cliSize(ssdCache),
+                     ramCache: CacheChoices.cliSize(ramCache), zipFolders: zipFolders,
+                     nobrowse: ProcessInfo.processInfo.environment["LOCKTIGHT_NOBROWSE"] == "1")
+    }
+}
+
+struct Banner: Equatable, Identifiable {
+    let id = UUID()
+    var text: String
+    var isError: Bool
+}
+
+/// The sidebar's groups, in order.
+enum SidebarGroup: String, CaseIterable, Identifiable {
+    case files = "Files"
+    case health = "Health"
+    case protection = "Protection"
+
+    var id: String { rawValue }
+    var sections: [Section] { Section.allCases.filter { $0.group == self } }
+}
+
+enum Section: String, CaseIterable, Identifiable {
+    case overview = "Overview"
+    case changes = "Finder Changes"
+    case upload = "Upload"
+    case offline = "Offline Files"
+    case speed = "Internet Speed"
+    case deleted = "Recently Deleted"
+    case check = "Check & Repair"
+    case cleanup = "Clean Up"
+    case backups = "Backups"
+    case security = "Account & Security"
+    case inspect = "What Google Sees"
+
+    var id: String { rawValue }
+
+    var group: SidebarGroup {
+        switch self {
+        case .overview, .changes, .upload, .offline, .speed, .deleted: return .files
+        case .check, .cleanup: return .health
+        case .backups, .security, .inspect: return .protection
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .overview: return "lock.shield.fill"
+        case .changes: return "arrow.up.doc.fill"
+        case .upload: return "square.and.arrow.up.fill"
+        case .offline: return "pin.fill"
+        case .speed: return "speedometer"
+        case .deleted: return "trash.fill"
+        case .check: return "checkmark.seal.fill"
+        case .cleanup: return "sparkles"
+        case .backups: return "clock.arrow.circlepath"
+        case .security: return "key.fill"
+        case .inspect: return "eye.fill"
+        }
+    }
+
+    var tint: Tint {
+        switch self {
+        case .overview: return .sky
+        case .changes: return .lavender
+        case .upload: return .mint
+        case .offline: return .peach
+        case .speed: return .sky
+        case .deleted: return .rose
+        case .check: return .mint
+        case .cleanup: return .butter
+        case .backups: return .lavender
+        case .security: return .slate
+        case .inspect: return .peach
+        }
+    }
+}
+
+/// The app's state: which vault, whether it's unlocked, and the mount's live status.
+@MainActor @Observable
+final class AppModel {
+    enum Phase: Equatable {
+        case starting
+        /// The `locktight` tool is not in the app bundle.
+        case noCLI
+        /// No vault on this Mac yet.
+        case setup
+        case locked
+        case unlocking
+        case unlocked
+        case locking
+    }
+
+    let settings: AppSettings
+    let backups: BackupModel
+    var phase: Phase = .starting
+    var vaults: [VaultEntry] = []
+    var status: MountStatus?
+    /// The storage overview (room left on Drive, the vault's size, the last check). Refreshed
+    /// on unlock, after uploads and repairs, and every 15 minutes.
+    var storage: StorageReply?
+    var storageUpdated: Date?
+    var storageLoading = false
+    var mountpoint: String?
+    var unlockedAt: Date?
+    var banner: Banner?
+    var section: Section = .overview
+    /// Why Touch ID can't be used, or nil if it can.
+    var touchIDUnavailable: String?
+    /// Lock as soon as the running job ends (asked for while it ran).
+    var lockWhenIdle = false
+    /// A Touch ID unlock is waiting for the fingerprint.
+    var awaitingTouchID = false
+    var now = Date()
+    var network = NetworkState()
+    /// A Full Check is held back or paused until this Mac is on an ordinary network.
+    var checkWaitsForNetwork = false
+    /// Why a due auto upload hasn't run yet (locked, offline, hotspot, needs review), or nil.
+    var autoUploadWaiting: String?
+    /// Finder changes the auto upload left for review (they'd delete or replace many files).
+    var autoUploadHeld = false
+
+    @ObservationIgnored private(set) var cli: CLI?
+    @ObservationIgnored private var daemon: MountDaemon?
+    @ObservationIgnored private var socketPath: String?
+    @ObservationIgnored private var ownsMount = false
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var clockTask: Task<Void, Never>?
+    @ObservationIgnored private var lastJobSeen: Int64?
+    /// The storage warning level already notified this session ("low", "critical").
+    @ObservationIgnored private var storageWarned: String?
+    @ObservationIgnored private var lockWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var sleepObserver: NSObjectProtocol?
+    @ObservationIgnored private var networkWatcher: NetworkWatcher?
+    /// How the last Full Check was started from the app (sample, speed limit), to continue it.
+    @ObservationIgnored private var checkOptions: (sample: Double?, maxRate: UInt64?) = (nil, nil)
+    @ObservationIgnored private var pausedByNetwork = false
+    @ObservationIgnored private var autoUploading = false
+    @ObservationIgnored private var autoUploadAttempt: Date?
+
+    init(settings: AppSettings? = nil) {
+        self.settings = settings ?? AppSettings()
+        backups = BackupModel()
+    }
+
+    /// A model frozen in one state, for screenshots of the views.
+    init(preview phase: Phase, backups: BackupModel? = nil) {
+        settings = AppSettings(defaults: UserDefaults(suiteName: "locktight-preview") ?? .standard)
+        self.backups = backups ?? BackupModel(preview: nil, sets: [])
+        self.phase = phase
+    }
+
+    // MARK: Derived state
+
+    var vault: VaultEntry? {
+        vaults.first { $0.id == settings.selectedVault } ?? vaults.first { $0.isDefault } ?? vaults.first
+    }
+
+    /// The setup pages are open to create or recover one more vault, while the others are locked.
+    var addingVault = false
+
+    var control: ControlClient? { socketPath.map(ControlClient.init) }
+    var job: JobView? { status?.job }
+    var jobRunning: Bool { status?.job != nil }
+
+    /// The app's own files (the sealed Touch ID key), next to the CLI's data.
+    var appFolder: URL {
+        let base: URL
+        if let h = ProcessInfo.processInfo.environment["LOCKTIGHT_HOME"] {
+            base = URL(fileURLWithPath: h)
+        } else {
+            base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("LockTight")
+        }
+        return base.appendingPathComponent("app")
+    }
+
+    var quickStore: QuickUnlockStore { QuickUnlockStore(folder: appFolder) }
+
+    var touchIDEnabled: Bool {
+        guard let v = vault else { return false }
+        return v.quickUnlock && quickStore.exists(vaultId: v.id)
+    }
+
+    var autoLockDeadline: Date? {
+        guard let t = unlockedAt else { return nil }
+        return AutoLockPolicy(minutes: settings.autoLockMinutes).deadline(unlockedAt: t)
+    }
+
+    var menuSymbol: String {
+        switch phase {
+        case .unlocked: return "lock.open.fill"
+        case .unlocking, .locking: return "lock.rotation"
+        default: return "lock.fill"
+        }
+    }
+
+    /// Show a banner. Information closes itself after 8 seconds; errors stay until closed.
+    func show(_ text: String, error: Bool = false) {
+        let b = Banner(text: text, isError: error)
+        banner = b
+        guard !error else { return }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            if self?.banner?.id == b.id { self?.banner = nil }
+        }
+    }
+
+    func show(_ error: Error) {
+        show(error.localizedDescription, error: true)
+    }
+
+    // MARK: Start
+
+    func start() async {
+        CLI.ignoreSigpipe()
+        guard let bin = CLI.locate() else {
+            phase = .noCLI
+            return
+        }
+        cli = CLI(binary: bin)
+        backups.attach(cli: CLI(binary: bin), network: { [weak self] in self?.network ?? NetworkState() },
+                       autoPaused: { [weak self] in self?.autoUploadsPaused ?? false })
+        touchIDUnavailable = Biometry.unavailableReason()
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.macWillSleep() }
+        }
+        let watcher = NetworkWatcher { [weak self] state in
+            Task { @MainActor in self?.networkChanged(state) }
+        }
+        watcher.start()
+        networkWatcher = watcher
+        clockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                self?.tick()
+            }
+        }
+        await refreshVaults()
+    }
+
+    func refreshVaults() async {
+        guard let cli else { return }
+        do {
+            vaults = try await cli.json(VaultsReply.self, ["vaults"]).vaults
+        } catch {
+            show(error)
+        }
+        guard phase != .unlocked, phase != .unlocking, phase != .locking else { return }
+        if vaults.isEmpty {
+            phase = .setup
+        } else if let m = vault?.mounted {
+            attach(m)
+        } else {
+            phase = .locked
+        }
+    }
+
+    /// A mount started outside the app (`locktight mount` in Terminal): show it as unlocked and
+    /// lock it through its control socket.
+    private func attach(_ m: MountInfo) {
+        ownsMount = false
+        socketPath = m.socket
+        mountpoint = m.mountpoint
+        unlockedAt = Date()
+        phase = .unlocked
+        startPolling()
+    }
+
+    // MARK: Unlock
+
+    func unlock(passphrase: String) async {
+        guard !passphrase.isEmpty else { return }
+        await startMount(secrets: ["PASSPHRASE": passphrase])
+    }
+
+    func unlockWithTouchID() async {
+        guard let v = vault else { return }
+        let store = quickStore
+        awaitingTouchID = true
+        defer { awaitingTouchID = false }
+        do {
+            let key = try await Task.detached {
+                try store.load(vaultId: v.id, reason: "unlock your LockTight vault")
+            }.value
+            await startMount(secrets: ["QUICK_KEY": key])
+        } catch {
+            if isUserCancel(error) { return }
+            show("Touch ID unlock didn't work (\(error.localizedDescription)). Unlock with your passphrase; if you changed your fingerprints, turn Touch ID on again in Settings.",
+                 error: true)
+        }
+    }
+
+    private func startMount(secrets: [String: String]) async {
+        guard let cli, let v = vault else { return }
+        guard daemon == nil else { return }
+        phase = .unlocking
+        banner = nil
+        // The daemon reports from a background thread; one main-actor task handles the events,
+        // in order.
+        let (events, sink) = AsyncStream<MountEvent>.makeStream()
+        let d = MountDaemon(cli: cli, vault: v.id, mountpoint: settings.mountURL,
+                            options: settings.mountOptions) { ev in
+            sink.yield(ev)
+            if case .exited = ev { sink.finish() }
+        }
+        Task { [weak self] in
+            for await ev in events {
+                self?.handle(ev)
+            }
+        }
+        daemon = d
+        ownsMount = true
+        do {
+            try d.start(secrets: secrets)
+        } catch {
+            daemon = nil
+            phase = .locked
+            show(error)
+        }
+    }
+
+    private func handle(_ ev: MountEvent) {
+        switch ev {
+        case .mounted(let mp, let socket, _):
+            socketPath = socket
+            mountpoint = mp
+            unlockedAt = Date()
+            lastJobSeen = nil
+            lockWhenIdle = false
+            phase = .unlocked
+            startPolling()
+        case .unmountRetry:
+            show("Finder or another app is still using files in the vault; closing them.")
+        case .error(let e):
+            show(e, error: true)
+        case .unmounted(_, let staged):
+            if staged > 0 {
+                show("\(staged) Finder change\(staged == 1 ? " is" : "s are") not uploaded yet. They stay on this Mac (not encrypted) and come back when you unlock.")
+            }
+        case .exited(let status, let message):
+            let wasUnlocking = phase == .unlocking
+            daemon = nil
+            clearUnlocked()
+            if status != 0, let message, wasUnlocking || banner == nil {
+                show(message, error: true)
+            }
+            Task { await refreshVaults() }
+        }
+    }
+
+    private func clearUnlocked() {
+        pollTask?.cancel()
+        pollTask = nil
+        socketPath = nil
+        mountpoint = nil
+        status = nil
+        storage = nil
+        storageUpdated = nil
+        storageWarned = nil
+        unlockedAt = nil
+        lockWhenIdle = false
+        ownsMount = false
+        checkWaitsForNetwork = false
+        pausedByNetwork = false
+        phase = vaults.isEmpty ? .setup : .locked
+        for w in lockWaiters { w.resume() }
+        lockWaiters.removeAll()
+    }
+
+    // MARK: Lock
+
+    /// Lock now, or (if a job runs) as soon as it ends.
+    func lock() async {
+        guard phase == .unlocked else { return }
+        if let j = job {
+            lockWhenIdle = true
+            switch j.transferState {
+            case .paused, .pausing:
+                show("An upload is paused, so LockTight stays unlocked. Resume it and LockTight locks when it finishes, or stop it to lock now.")
+            default:
+                show("LockTight will lock when the \(j.title.lowercased()) finishes. Locking now would stop it.")
+            }
+            return
+        }
+        await lockNow()
+    }
+
+    /// Lock even if a job is running (quitting).
+    func lockNow() async {
+        guard phase == .unlocked || phase == .locking else { return }
+        phase = .locking
+        if ownsMount, let d = daemon {
+            d.closeStdin()
+            // The daemon forces the unmount after a short wait; stop it if it hangs anyway.
+            let watchdog = Task {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                d.terminate()
+            }
+            await withCheckedContinuation { lockWaiters.append($0) }
+            watchdog.cancel()
+        } else if let c = control {
+            do {
+                try await c.send(.unmount, timeout: 60)
+                clearUnlocked()
+                await refreshVaults()
+            } catch {
+                phase = .unlocked
+                show(error)
+            }
+        } else {
+            clearUnlocked()
+        }
+    }
+
+    /// Before quitting: whether a job would be stopped.
+    var quitWouldStopJob: Bool { phase == .unlocked && ownsMount && jobRunning }
+
+    func cancelLockWhenIdle() {
+        lockWhenIdle = false
+        banner = nil
+    }
+
+    private func macWillSleep() {
+        guard settings.lockOnSleep, phase == .unlocked else { return }
+        if jobRunning {
+            lockWhenIdle = true
+        } else {
+            Task { await lockNow() }
+        }
+    }
+
+    /// Every 10 s, and after each status poll: the auto-lock timer, lock-when-idle and the
+    /// auto upload.
+    private func tick() {
+        now = Date()
+        if let t = settings.autoUploadsPausedUntil, t <= now { resumeAutoUploads() }
+        maybeAutoUpload()
+        guard phase == .unlocked, let t = unlockedAt else { return }
+        if lockWhenIdle && !jobRunning {
+            Task { await lockNow() }
+            return
+        }
+        if AutoLockPolicy(minutes: settings.autoLockMinutes).shouldLock(now: now, unlockedAt: t,
+                                                                         jobRunning: jobRunning)
+        {
+            Task { await lockNow() }
+        }
+    }
+
+    // MARK: Auto upload
+
+    /// The next automatic upload, if auto upload is on.
+    var nextAutoUpload: Date? {
+        settings.autoUpload.enabled ? settings.autoUpload.nextSlot(after: now) : nil
+    }
+
+    /// Whether an upload time has passed that is still waiting to run.
+    var autoUploadDue: Bool {
+        settings.autoUpload.isDue(handledThrough: settings.autoUploadHandledThrough,
+                                  configuredAt: settings.autoUploadConfiguredAt,
+                                  lastAttempt: nil, now: now)
+    }
+
+    /// One line for the menu, Overview and Finder Changes: when the changes upload by themselves.
+    var autoUploadLine: String {
+        let s = settings.autoUpload
+        guard s.enabled else { return "Auto upload is off." }
+        if let t = autoUploadPauseText { return "Automatic uploads are paused \(t)." }
+        if let w = autoUploadWaiting { return "Auto upload waits: \(w)." }
+        if let n = nextAutoUpload { return "Uploads automatically \(AutoUploadSchedule.whenText(n, now: now))." }
+        return "Uploads automatically \(s.summary())."
+    }
+
+    // MARK: A break in automatic uploads
+
+    /// Whether the person paused automatic uploads and scheduled backups.
+    var autoUploadsPaused: Bool { settings.autoUploadsPausedUntil.map { $0 > now } ?? false }
+
+    /// "until tomorrow at 6:00 AM", while they are paused.
+    var autoUploadPauseText: String? {
+        guard autoUploadsPaused, let t = settings.autoUploadsPausedUntil else { return nil }
+        return AutoUploadPause.untilText(t, now: now)
+    }
+
+    /// Something on this Mac uploads by itself, so pausing means something.
+    var hasAutomaticUploads: Bool { settings.autoUploadEnabled || backups.hasBackup }
+
+    func pauseAutoUploads(_ p: AutoUploadPause) {
+        now = Date()
+        settings.autoUploadsPausedUntil = p.end(from: now)
+        if !autoUploadHeld { autoUploadWaiting = nil }
+    }
+
+    func resumeAutoUploads() {
+        settings.autoUploadsPausedUntil = nil
+        now = Date()
+        maybeAutoUpload()
+        Task { await backups.maybeRunScheduled() }
+    }
+
+    // MARK: Pause, resume and stop the running upload
+
+    func pauseUpload() async { await steer(.uploadPause) }
+    func resumeUpload() async { await steer(.uploadResume) }
+
+    /// Stop the running upload; with `pause`, nothing uploads by itself for a while either.
+    func stopUpload(pausing pause: AutoUploadPause? = nil) async {
+        if let pause { pauseAutoUploads(pause) }
+        await steer(.uploadStop)
+    }
+
+    private func steer(_ r: ControlRequest) async {
+        guard let c = control else { return }
+        do { try await c.send(r) } catch { show(error) }
+        await poll()
+    }
+
+    /// Run the auto upload if an upload time has passed and this Mac is ready for it.
+    private func maybeAutoUpload() {
+        if autoUploadsPaused { return }
+        let s = settings.autoUpload
+        guard s.enabled, !autoUploading else {
+            if !s.enabled { autoUploadWaiting = nil; autoUploadHeld = false }
+            return
+        }
+        guard s.isDue(handledThrough: settings.autoUploadHandledThrough,
+                      configuredAt: settings.autoUploadConfiguredAt,
+                      lastAttempt: autoUploadAttempt, now: now)
+        else {
+            // A held upload stops waiting once the changes are uploaded or discarded by hand.
+            if autoUploadHeld && phase == .unlocked && (status?.stagedItems ?? 0) == 0 {
+                autoUploadHeld = false
+            }
+            if !autoUploadHeld { autoUploadWaiting = nil }
+            return
+        }
+        autoUploadHeld = false
+        let decision = AutoUploadPolicy.decide(
+            unlocked: phase == .unlocked && status != nil, staged: Int(status?.stagedItems ?? 0),
+            jobRunning: jobRunning, network: network, allowMetered: settings.autoUploadOnMetered,
+            pendingResume: status?.hasPending ?? false, readOnly: status?.readOnly ?? false)
+        switch decision {
+        case .nothingToDo:
+            settings.autoUploadHandledThrough = now
+            autoUploadWaiting = nil
+        case .wait(let why):
+            autoUploadWaiting = why
+        case .run:
+            autoUploadWaiting = nil
+            Task { await autoUploadNow() }
+        }
+    }
+
+    /// Upload the Finder changes now, without the review, unless they'd delete or replace more
+    /// files than the user allows without asking: then they wait for a look in Finder Changes.
+    private func autoUploadNow() async {
+        guard let c = control, !autoUploading else { return }
+        autoUploading = true
+        defer { autoUploading = false }
+        autoUploadAttempt = Date()
+        do {
+            let plan = try await c.send(.changes, as: PlanReply.self, timeout: 120)
+            if plan.empty {
+                settings.autoUploadHandledThrough = Date()
+                return
+            }
+            if AutoUploadPolicy.needsReview(plan.changes, askAbove: settings.autoUploadAskAbove) {
+                let n = plan.changes.overwritten.count + plan.changes.deleted.count
+                settings.autoUploadHandledThrough = Date()
+                autoUploadHeld = true
+                autoUploadWaiting = "these changes delete or replace \(n) files, so they wait for you to review them in Finder Changes"
+                Notifier.post("Auto upload is waiting for you",
+                              "Your Finder changes would delete or replace \(n) files. Review and upload them in LockTight → Finder Changes.",
+                              force: true)
+                return
+            }
+            // The mount checks the limit again on the exact plan it commits, under the lock.
+            try await c.send(.commit(token: plan.token, maxReplacedOrDeleted: settings.autoUploadAskAbove))
+            settings.autoUploadHandledThrough = Date()
+            settings.lastAutoUpload = Date()
+            await poll()
+        } catch {
+            // Tried again in 15 minutes (or at the next upload time).
+            autoUploadWaiting = "the last try failed (\(error.localizedDescription))"
+        }
+    }
+
+    // MARK: Status
+
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.poll()
+                if let self, self.storageUpdated.map({ -$0.timeIntervalSinceNow > 15 * 60 }) ?? !self.storageLoading {
+                    Task { await self.refreshStorage() }
+                }
+                let fast = self?.jobRunning ?? false
+                try? await Task.sleep(nanoseconds: fast ? 1_000_000_000 : 2_000_000_000)
+            }
+        }
+    }
+
+    func poll() async {
+        guard let c = control, phase == .unlocked else { return }
+        do {
+            let st = try await c.send(.status, as: MountStatus.self, timeout: 10)
+            status = st
+            if settings.internetMode != st.internetMode { settings.internetMode = st.internetMode }
+            if let lj = st.lastJob {
+                if let seen = lastJobSeen, seen != lj.finished { announce(lj) }
+                lastJobSeen = lj.finished
+            } else if lastJobSeen == nil {
+                lastJobSeen = 0
+            }
+            applyNetworkPolicy()
+            tick()
+        } catch {
+            if !ownsMount {
+                // The Terminal mount was unmounted.
+                clearUnlocked()
+                await refreshVaults()
+            }
+        }
+    }
+
+    /// Ask the mount for the storage overview. Keeps the last one when the mount is busy or
+    /// offline. Notifies once per session when Drive gets low, and again if it gets critical.
+    func refreshStorage() async {
+        guard let c = control, phase == .unlocked, !storageLoading else { return }
+        storageLoading = true
+        defer { storageLoading = false }
+        do {
+            let r = try await c.send(.storage, as: StorageReply.self, timeout: 180)
+            storage = r
+            storageUpdated = Date()
+            if let w = r.warning {
+                if storageWarned == nil || (w.isCritical && storageWarned != "critical") {
+                    storageWarned = w.level
+                    Notifier.post(w.isCritical ? "\(r.space?.service ?? "Storage") is almost full" : "\(r.space?.service ?? "Storage") is getting full",
+                                  w.message)
+                }
+            } else {
+                storageWarned = nil
+            }
+        } catch {
+            // Busy with a job, or offline: the next refresh tries again.
+            if storageUpdated == nil { storageUpdated = Date().addingTimeInterval(-14 * 60) }
+        }
+    }
+
+    private func announce(_ j: JobResult) {
+        if ["commit", "upload", "repair", "check", "cleanup"].contains(j.kind) {
+            Task { await refreshStorage() }
+        }
+        if j.stopped == true {
+            show(j.message)
+            return
+        }
+        guard j.ok else {
+            show("\(JobView.title(j.kind)) failed: \(j.message)", error: true)
+            Notifier.post("\(JobView.title(j.kind)) failed", j.message)
+            return
+        }
+        switch j.kind {
+        case "check":
+            if let d = j.data.decode(CheckJobData.self) {
+                if !d.finished && pausedByNetwork {
+                    show("Full Check paused: this Mac is on \(network.description). It continues by itself on an ordinary network.")
+                } else if !d.finished {
+                    show("Full Check paused. Continue it any time from Check & Repair.")
+                } else if d.clean {
+                    show("Full Check finished: everything is intact.")
+                    Notifier.post("Full Check finished", "Everything is intact.")
+                } else {
+                    section = .check
+                    show("Full Check found problems. See Check & Repair.", error: true)
+                    Notifier.post("Full Check found problems", "Open LockTight → Check & Repair. Nothing was changed or deleted.")
+                }
+            }
+        case "upload":
+            if let d = j.data.decode(UploadJobData.self) {
+                var text = "Uploaded \(d.files) file\(d.files == 1 ? "" : "s") (\(Fmt.bytes(d.bytesIn)))."
+                let left = d.leftOut ?? []
+                if let l = LeftOut.summary(left) { text += " Not uploaded: \(l)." }
+                show(text, error: !left.isEmpty)
+                Notifier.post(left.isEmpty ? "Upload finished" : "Upload finished, but some files were left out", text)
+            }
+        case "commit":
+            if let d = j.data.decode(CommitJobData.self) {
+                show("Finder changes uploaded (\(d.filesUploaded) file\(d.filesUploaded == 1 ? "" : "s")).")
+            } else {
+                show("Finder changes uploaded.")
+            }
+            Notifier.post("Finder changes uploaded", "Your changes are now in the vault on Google Drive.")
+        case "repair":
+            show("Repair finished.")
+            Notifier.post("Repair finished", "Damaged blobs were rebuilt and checked.")
+        case "cleanup":
+            if let d = j.data.decode(CleanupJobData.self) {
+                var parts: [String] = []
+                if d.purged > 0 { parts.append("removed \(d.purged) deleted item\(d.purged == 1 ? "" : "s") for good") }
+                if d.blobsDeleted > 0 { parts.append("freed \(d.blobsDeleted) blob\(d.blobsDeleted == 1 ? "" : "s")") }
+                if let s = d.straysTrashed, s > 0 { parts.append("moved \(s) stray file\(s == 1 ? "" : "s") to the Drive trash") }
+                if d.blobsWritten > 0 { parts.append("repacked \(Fmt.bytes(d.bytesMoved)) into \(d.blobsWritten) new blob\(d.blobsWritten == 1 ? "" : "s")") }
+                let text = parts.isEmpty ? "Clean Up finished: nothing needed removing." : "Clean Up finished: " + parts.joined(separator: ", ") + "."
+                show(text)
+                Notifier.post("Clean Up finished", text)
+            } else {
+                show("Clean Up finished.")
+            }
+        default:
+            show(j.message)
+        }
+    }
+
+    // MARK: Full Check and the network
+
+    /// Start or continue a Full Check. On a metered network (unless allowed) it waits instead.
+    func startCheck(sample: Double?, maxRate: UInt64?, restart: Bool) async {
+        guard let c = control else { return }
+        checkOptions = (sample, maxRate)
+        if network.metered && !settings.checkOnMetered && !restart {
+            checkWaitsForNetwork = true
+            pausedByNetwork = true
+            show("This Mac is on \(network.description). The Full Check starts by itself on an ordinary network, or allow it in Settings → Performance.")
+            return
+        }
+        do {
+            try await c.send(.checkStart(sample: sample, maxRate: maxRate, restart: restart))
+            checkWaitsForNetwork = false
+            pausedByNetwork = false
+            await poll()
+        } catch {
+            show(error)
+        }
+    }
+
+    func pauseCheck() async {
+        guard let c = control else { return }
+        checkWaitsForNetwork = false
+        pausedByNetwork = false
+        do { try await c.send(.checkPause) } catch { show(error) }
+    }
+
+    private func networkChanged(_ state: NetworkState) {
+        network = state
+        applyNetworkPolicy()
+    }
+
+    /// Pause a running check on a metered network; continue it when the network is ordinary.
+    private func applyNetworkPolicy() {
+        guard phase == .unlocked, let c = control else { return }
+        let checkRunning = job.map { $0.kind == "check" && !$0.pausing } ?? false
+        let action = MeteredCheckPolicy.action(network: network, allowMetered: settings.checkOnMetered,
+                                               checkRunning: checkRunning, waiting: checkWaitsForNetwork,
+                                               otherJob: jobRunning && !checkRunning)
+        switch action {
+        case .none:
+            break
+        case .pause:
+            checkWaitsForNetwork = true
+            pausedByNetwork = true
+            Task { try? await c.send(.checkPause) }
+        case .resume:
+            checkWaitsForNetwork = false
+            let o = checkOptions
+            Task { [weak self] in
+                do {
+                    try await c.send(.checkStart(sample: o.sample, maxRate: o.maxRate, restart: false))
+                    self?.show("Back on an ordinary network: the Full Check continues.")
+                    self?.pausedByNetwork = false
+                } catch {
+                    self?.show(error)
+                }
+            }
+        }
+    }
+
+    // MARK: Actions on the mount
+
+    func setMode(_ m: InternetMode) async {
+        settings.internetMode = m
+        guard let c = control else { return }
+        do {
+            try await c.send(.mode(m))
+            await poll()
+        } catch {
+            show(error)
+        }
+    }
+
+    func applyCache() async {
+        guard let c = control else { return }
+        do {
+            try await c.send(.cache(ssdCap: settings.ssdCache, ramCap: settings.ramCache), timeout: 60)
+            await poll()
+        } catch {
+            show(error)
+        }
+    }
+
+    func clearCache() async {
+        guard let c = control else { return }
+        do {
+            try await c.send(.cache(clear: true), timeout: 120)
+            show("Cache cleared (pinned offline files are kept).")
+            await poll()
+        } catch {
+            show(error)
+        }
+    }
+
+    func setZipFolders(_ on: Bool) async {
+        settings.zipFolders = on
+        guard let c = control else { return }
+        do { try await c.send(.zipFolders(on)) } catch { show(error) }
+    }
+
+    func openInFinder() {
+        guard let mp = mountpoint else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: mp))
+    }
+
+    /// A Finder path inside the mount → the vault path ("/docs/a.txt").
+    func vaultPath(for url: URL) -> String? {
+        guard let mp = mountpoint else { return nil }
+        let base = URL(fileURLWithPath: mp).standardizedFileURL.path
+        let p = url.standardizedFileURL.path
+        if p == base { return "/" }
+        guard p.hasPrefix(base + "/") else { return nil }
+        return String(p.dropFirst(base.count))
+    }
+
+    // MARK: Touch ID
+
+    func enableTouchID(passphrase: String) async throws {
+        guard let cli, let v = vault else { return }
+        let reply = try await cli.json(QuickKeyReply.self, ["quick-unlock", "enable"], vault: v.id,
+                                       secrets: ["PASSPHRASE": passphrase])
+        let store = quickStore
+        do {
+            try await Task.detached { try store.save(vaultId: v.id, quickKey: reply.quickKey) }.value
+        } catch {
+            _ = try? await cli.check(["quick-unlock", "disable"], vault: v.id)
+            throw error
+        }
+        await refreshVaults()
+    }
+
+    func disableTouchID() async {
+        guard let cli, let v = vault else { return }
+        quickStore.remove(vaultId: v.id)
+        do {
+            try await cli.check(["quick-unlock", "disable"], vault: v.id)
+        } catch {
+            show(error)
+        }
+        await refreshVaults()
+    }
+
+    /// Look for changes another Mac uploaded and show them in Finder.
+    func checkForChanges() async {
+        guard let c = control else { return }
+        do {
+            let r = try await c.send(.sync, as: SyncReply.self, timeout: 300)
+            if r.downloaded {
+                show("Changes from another Mac are now in Finder." + (r.notes.isEmpty ? "" : " " + r.notes.joined(separator: " ")))
+                await poll()
+                Task { await refreshStorage() }
+            } else {
+                show("Up to date: no changes from other Macs.")
+            }
+        } catch {
+            show(error)
+        }
+    }
+
+    /// Move this vault's files to the trash of its storage (Google Drive's trash keeps them for
+    /// 30 days) and forget it on this Mac. Locks first; the passphrase unlocks it one last time.
+    func deleteVault(passphrase: String) async throws {
+        guard let cli, let v = vault else { return }
+        await lockNow()
+        let r = try await cli.run(["destroy", "--yes"], vault: v.id, secrets: ["PASSPHRASE": passphrase])
+        if r.status != 0 { throw LTError.cli(r.errorMessage) }
+        settings.selectedVault = nil
+        await refreshVaults()
+    }
+
+    // MARK: Setup
+
+    func driveStatus() async -> DriveStatus? {
+        guard let cli else { return nil }
+        return try? await cli.json(DriveStatus.self, ["drive", "status"])
+    }
+
+    /// Create a vault; returns the recovery kit.
+    func createVault(backend: String, passphrase: String) async throws -> InitReply {
+        guard let cli else { throw LTError.notFound("the locktight tool is missing") }
+        return try await cli.json(InitReply.self, ["init", "--backend", backend],
+                                  secrets: ["NEW_PASSPHRASE": passphrase])
+    }
+
+    func recoverVault(backend: String, words: [String], passphrase: String) async throws {
+        guard let cli else { throw LTError.notFound("the locktight tool is missing") }
+        let r = try await cli.json(RecoverReply.self, ["recover", "--backend", backend],
+                                   secrets: ["RECOVERY_WORDS": words.joined(separator: " "),
+                                             "NEW_PASSPHRASE": passphrase])
+        settings.selectedVault = r.vaultId
+    }
+
+    /// After setup: pick the new vault and unlock it with the passphrase just chosen.
+    func finishSetup(vaultId: String, passphrase: String) async {
+        settings.selectedVault = vaultId
+        addingVault = false
+        phase = .locked
+        await refreshVaults()
+        await unlock(passphrase: passphrase)
+    }
+}

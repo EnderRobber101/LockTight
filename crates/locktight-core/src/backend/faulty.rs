@@ -60,13 +60,20 @@ impl FaultyBackend {
 
     /// Fail permanently after `n` more calls (`None` disables).
     pub fn set_crash_after(&self, n: Option<i64>) {
-        self.state.crash_after.store(n.unwrap_or(i64::MAX), Ordering::SeqCst);
+        self.state
+            .crash_after
+            .store(n.unwrap_or(i64::MAX), Ordering::SeqCst);
     }
 
     /// Make every `put_named` of this kind fail permanently (e.g. catalog uploads), simulating
     /// a crash between the local commit and publishing the snapshot.
     pub fn set_fail_put_kind(&self, kind: Option<ObjectKind>) {
         *self.state.fail_put_kind.lock().unwrap() = kind;
+    }
+
+    /// Calls left before the simulated crash (for measuring how many calls an operation makes).
+    pub fn calls_left(&self) -> i64 {
+        self.state.crash_after.load(Ordering::SeqCst)
     }
 
     pub fn set_transient_rate(&self, rate: f64) {
@@ -88,7 +95,9 @@ impl Backend for FaultyBackend {
     }
     async fn put_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         if *self.state.fail_put_kind.lock().unwrap() == Some(kind) {
-            return Err(Error::Backend(format!("simulated crash before uploading {name}")));
+            return Err(Error::Backend(format!(
+                "simulated crash before uploading {name}"
+            )));
         }
         self.state.gate("put_named")?;
         self.inner.put_named(kind, name, data).await
@@ -97,14 +106,17 @@ impl Backend for FaultyBackend {
         self.state.gate("get_named")?;
         self.inner.get_named(kind, name).await
     }
-    async fn list(&self, kind: ObjectKind) -> Result<Vec<ObjectInfo>> {
+    async fn list(&self) -> Result<Vec<ObjectInfo>> {
         self.state.gate("list")?;
-        self.inner.list(kind).await
+        self.inner.list().await
     }
     async fn begin_blob(&self, blob_id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
         self.state.gate("begin_blob")?;
         let inner = self.inner.begin_blob(blob_id, total).await?;
-        Ok(Box::new(FaultyUpload { inner, state: self.state.clone() }))
+        Ok(Box::new(FaultyUpload {
+            inner,
+            state: self.state.clone(),
+        }))
     }
     async fn read_range(&self, id: &str, offset: u64, len: u64) -> Result<Bytes> {
         self.state.gate("read_range")?;
@@ -113,6 +125,14 @@ impl Backend for FaultyBackend {
     async fn delete(&self, id: &str) -> Result<()> {
         self.state.gate("delete")?;
         self.inner.delete(id).await
+    }
+    async fn trash(&self, id: &str) -> Result<()> {
+        self.state.gate("trash")?;
+        self.inner.trash(id).await
+    }
+
+    async fn space(&self) -> Result<Option<crate::storage::Space>> {
+        self.inner.space().await
     }
 }
 

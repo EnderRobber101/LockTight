@@ -1,0 +1,224 @@
+# Testing LockTight yourself
+
+Two scripts test LockTight end to end with the real `locktight` command. Each one:
+- builds a throwaway vault in a temporary folder, with a local folder standing in for Google
+  Drive;
+- never touches your Google Drive, `~/LockTight` or any real vault;
+- deletes everything when it finishes, even if a test fails.
+
+## 1. The Finder mount smoke test (about 1 minute)
+
+This checks that the vault works as a real folder through macOS. The script mounts the vault,
+reads files, then edits them: copy, move, delete, append and symlink. It commits the changes,
+unmounts, and checks every file afterwards.
+
+1. **Open Terminal.** Press ⌘ Space, type `Terminal`, press Return.
+2. **Go to the project folder.** Type `cd ` (with a space), drag the project folder from Finder
+   into the Terminal window, and press Return. For example:
+   ```bash
+   cd ~/Projects/LockTight
+   ```
+3. **Start the test.** Paste this and press Return:
+   ```bash
+   scripts/mount-smoke-test.sh
+   ```
+4. **If macOS asks** *"Terminal" would like to access files on a network volume*, click
+   **Allow**. The test vault counts as a network volume to macOS. Finder never asks.
+5. **Wait for the last line.** Success looks like this:
+   ```
+   PASS: mount, read, edit, commit, unmount and verify all worked.
+   ```
+
+**If it doesn't pass:**
+- **It says macOS blocked this terminal app:** you probably clicked *Don't Allow* earlier. Open
+  System Settings → Privacy & Security → Files & Folders → Terminal, turn on **Network
+  Volumes**, then repeat step 3.
+- **It says `FAIL:`:** select all the Terminal output, copy it, and share it with an LLM or in an issue report. The
+  script prints the last lines of the mount's log for exactly this purpose.
+- **It seems stuck for more than 2 minutes:** press Ctrl-C. The script still unmounts and
+  cleans up. Then run this before trying again, to confirm nothing is left mounted (an empty
+  result means nothing is):
+  ```bash
+  mount | grep -E "LockTight:/|127.0.0.1"
+  ```
+
+## 2. Feature and tamper tests (about 3 minutes)
+
+This runs every command, then deliberately damages the stand-in Drive folder and this Mac's
+files in about 20 different ways. For each kind of damage it checks three things:
+- LockTight notices.
+- It never hands back wrong data.
+- It repairs what parity and this Mac's copies can repair.
+
+```bash
+scripts/feature-tests.sh
+```
+
+Each check prints ✓ or ✗, and the last line is the total, for example
+`Result: 129 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
+you can look at what the "Drive" folder holds.
+
+What it covers:
+
+| Area | Scenarios |
+|---|---|
+| Everyday commands | put/get, skipping unchanged files, overwrite, mkdir, mv, rm, undelete, gc, defrag, status, parity, check (full, 50% sample, Ctrl-C pause and continue), passphrase change, recovery on a second Mac, a wrong recovery word |
+| What Google could see | random names only, no subfolders, fixed sizes, no file names, contents, vault id, JSON or zip/SQLite markers anywhere, randomness of every file; on the Mac: private folder, no recovery words or passphrase in any file |
+| Damage on Drive | a flipped bit in a blob, in a blob header, in parity; a blob deleted, truncated, replaced with random bytes or with a copy of another blob; two blobs swapped (same and different groups); parity deleted; 3 blobs of one group lost (more than parity covers); the Active Tail damaged; the catalog rolled back, tampered with, or swapped; the vault settings file damaged or deleted; the lock file damaged; your own files dropped in the folder; the whole folder emptied |
+| Damage on this Mac | the Active Tail copy, the catalog database, the key file |
+
+## 3. The automated test suite
+
+```bash
+cargo test --workspace
+```
+
+This runs about 60 tests in about 25 seconds, including the crash and fault-injection "chaos"
+tests. What each suite proves is in [ARCHITECTURE.md](ARCHITECTURE.md#tests).
+
+## 4. The Mac app
+
+### Automatic check (about 1 minute)
+
+1. In Terminal, go to the project folder (for example):
+   ```bash
+   cd ~/Projects/LockTight
+   ```
+2. Build the app (about 1 minute the first time):
+   ```bash
+   scripts/build-app.sh
+   ```
+3. Run its self-test:
+   ```bash
+   scripts/app-selftest.sh
+   ```
+4. The last line should be `PASS: app self-test`.
+
+The self-test runs the app's own unlock, status and lock logic against a throwaway vault in a
+temporary folder, with no window. It never touches your Drive or `~/LockTight`.
+
+### Trying it yourself, without Google Drive (about 10 minutes)
+
+This uses a separate data folder and a local folder standing in for Drive, so nothing mixes with
+a real setup.
+
+1. Start the app with its own data folder (keep this Terminal window open):
+   ```bash
+   LOCKTIGHT_HOME=$HOME/LockTightTrial build/LockTight.app/Contents/MacOS/LockTight
+   ```
+2. A lock appears in the menu bar. Click it, then **Set Up LockTight…**.
+3. Open **Testing without Google Drive**, click **Use a Folder…**, make a new folder (for example
+   `LockTightTrialDrive` in your home folder) and choose it.
+4. Click **Create a New Vault** and choose a passphrase. The checklist under the fields ticks off
+   each rule (8+ characters, a capital letter, a symbol, both fields match); **Create Vault**
+   stays off until all four are ticked. The recovery kit appears; for this trial the words
+   protect only test data. Click **Save as Text File…** and save it in a throwaway folder (try
+   iCloud Drive first to see the warning, then cancel). Tick the box, click **Continue**, type
+   the three words it asks for, and click **Finish**. LockTight unlocks and `~/LockTight` opens
+   in Finder.
+5. Try each part:
+   - Copy a few files into `~/LockTight` in Finder. The menu shows "Finder changes not
+     uploaded"; click **Review…**, check the list, then **Upload These Changes**.
+   - In the LockTight window, **Upload**: drop a file from your Desktop, check the preview,
+     click **Upload**.
+   - **Offline Files**: drop a file from `~/LockTight`.
+   - **Check & Repair**: **Full Check…**, read the notice, **Start Check**.
+   - **Recently Deleted**: delete a file in `~/LockTight` and upload that change; it appears
+     here. Click **Restore** and it's back in Finder.
+   - **Clean Up**: delete another file and upload, then **Preview Clean Up…** lists it. Click
+     **Clean Up** and confirm; Overview → Storage shows the space freed.
+   - **What Google Sees**: random names and sizes, with what each file is on the right. Click a
+     data blob: the panel lists the files it holds. Click a parity file, then one of the blob
+     names under "Protects these…": the table jumps to that blob.
+   - **Automatic upload**: in **Finder Changes**, click **Schedule…** and set **Every** to 15
+     minutes. Copy a file into `~/LockTight`; at the next quarter hour it uploads on its own
+     (Overview's version goes up, Finder Changes empties) and Settings → Uploads shows "Last
+     automatic upload". Set it back to once a day afterwards.
+   - **Pause and Stop**: upload a file of a few GB. Under the progress bar click **Pause** (it
+     says "Paused" once the pieces on their way have arrived), then **Resume**; it continues from
+     the same percentage. Upload another one, click **Stop…**, then **Stop**: the vault's version
+     stays the same and the changes are still in Finder Changes.
+   - **Pause Automatic Uploads**: on **Finder Changes**, choose **For 1 Hour**. The line says until
+     when. Click **Resume** to end it early.
+   - **Finder tags**: give a file in `~/LockTight` a red tag and upload. Lock, unlock, and the tag
+     is still there.
+   - **Account & Security**: change the **Parity** setting and click **Apply**; try **Change
+     Passphrase…** (it needs the current one). Open **Delete Vault…** to see it, then
+     **Cancel**.
+   - **Overview → Check for Changes from Other Macs** says "Up to date".
+   - **Internet Speed**: click each mode's card. The card shows "In use", the line at the bottom
+     shows its downloads and uploads at a time, and the menu bar picker follows.
+   - **Settings** (from the menu): auto-lock time, cache sizes, internet speed. Touch ID needs a
+     fingerprint in System Settings → Touch ID & Password first.
+   - **Overview → Storage**: room left on the disk holding the trial folder, the vault's size,
+     wasted space and the last check (after the Full Check above: "everything intact").
+   - **Lock** from the menu: `~/LockTight` disappears. Unlock again with the passphrase.
+   - To try **Import Text File…**: quit, start the app again with another data folder
+     (`LOCKTIGHT_HOME=$HOME/LockTightTrial2`), choose the same trial folder, **Recover with My
+     Recovery Kit**, **Import Text File…** and pick the saved kit. The 24 words fill in.
+6. Try backups (**Backups** in the window's sidebar, or menu → **Backups**). Use throwaway folders, not your real Documents:
+   - Make three folders, for example `~/LockTightTrialFiles` (put a few files in it),
+     `~/LockTightTrialDisk` and `~/LockTightTrialUSB`.
+   - In **Folders to back up**, remove Documents with the ⊖ button and add
+     `LockTightTrialFiles`. Choose **A folder on a disk** and pick `LockTightTrialDisk`. For the
+     key file, click **Change…** and pick `LockTightTrialUSB`. Click **Set Up Backup**.
+   - **Back Up Now** stays off until the key is checked: click **Verify Key File…** and choose
+     `LockTight Backup Key.txt` in `LockTightTrialUSB`.
+   - **Back Up Now**. Change a file and back up again: version 2 appears. Try **Keep This
+     Version**, the schedule menu, and adding a name to skip.
+   - **Restore Files…**: choose the key file, **Show Versions**, change **Restore into** to a new
+     folder, and **Restore**. The restored files should match the originals.
+7. Quit from the menu (**Quit** locks first).
+8. Remove the trial:
+   ```bash
+   rm -rf ~/LockTightTrial ~/LockTightTrial2 ~/LockTightTrialDrive ~/LockTightTrialFiles ~/LockTightTrialDisk ~/LockTightTrialUSB
+   ```
+
+If macOS asks whether LockTight may access files on a network volume (for example when you
+choose files in Offline Files), click **Allow**: that is how macOS treats the `~/LockTight`
+mount.
+
+If something looks wrong, a screenshot of the window or menu and the Terminal window's output
+are the most useful things to send.
+
+## 5. Live tests on your Google Drive (optional, about 15 minutes)
+
+These repeat the damage tests against the real Google Drive with throwaway data. They run on a
+**separate Google test account**, never your main sign-in: the script compares the two accounts
+and stops if they are the same. They upload about 25 MiB in all. They damage only files the run
+itself created (by Drive file id), move everything they made to the Drive trash at the end, and
+check that the rest of the test account's LockTight folder is exactly as it was.
+
+1. In the Google Cloud console, add the test account as a test user of your OAuth app (APIs &
+   Services → OAuth consent screen → Test users).
+2. Build the command-line tool with its test-only commands:
+   ```bash
+   cargo build --release -p locktight-cli --features test-tools
+   ```
+3. Sign the test account in to a token file. A browser window opens: choose the **test** account.
+   ```bash
+   LOCKTIGHT_TOKEN_FILE=~/locktight-test-account.token target/release/locktight drive login
+   ```
+4. The vault test: damages blobs and parity 11 ways, checks that every kind is found and
+   repaired (or, past what parity covers, refused without wrong data), then deletes the vault.
+   ```bash
+   LIVE_TOKEN_FILE=~/locktight-test-account.token scripts/live-repair-test.sh vault
+   ```
+5. The backup test: two versions, restores (also as a "new Mac" with only the key file), a blob
+   removed and a byte flipped on Drive, then **Delete This Backup**.
+   ```bash
+   LIVE_TOKEN_FILE=~/locktight-test-account.token scripts/live-repair-test.sh backup
+   ```
+
+The pause test is separate. It damages nothing, so it uses this Mac's own sign-in: pause, stop,
+resume and Finder tags with a throwaway vault, about 5 minutes and 450 MiB of uploads. The vault
+goes to the Drive trash at the end.
+
+```bash
+scripts/live-pause-test.py
+```
+
+To compare the accounts, the damage script reads your main sign-in once, so macOS may ask whether
+`locktight` may use the Google sign-in in your keychain: click **Always Allow**. Each test passes
+when the last line says `0 failed`. Delete `~/locktight-test-account.token` when you are done.
+
