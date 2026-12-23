@@ -56,6 +56,25 @@ final class ModelTests: XCTestCase {
         // An older mount sends neither field: no banner, and the Mac counts as the writer.
         XCTAssertFalse(st.hasPending)
         XCTAssertFalse(st.readOnly)
+        XCTAssertNil(st.disk)
+    }
+
+    func testAFullDiskSaysWhatHelps() throws {
+        func room(_ level: String, _ refused: String) throws -> DiskRoom {
+            try LT.decoder.decode(DiskRoom.self, from: Data(
+                #"{"free":4294967296,"reserve":5368709120,"level":"\#(level)"\#(refused)}"#.utf8))
+        }
+        let ok = try room("ok", "")
+        XCTAssertFalse(ok.needsAttention)
+        let low = try room("low", "")
+        XCTAssertTrue(low.needsAttention && !low.isFull)
+        XCTAssertNil(low.refusedAt)
+        XCTAssertTrue(low.advice(staged: 1 << 30, items: 3).contains("Upload your changes to free up to 1.00 GiB"))
+        let full = try room("full", #","refused_at":5"#)
+        XCTAssertTrue(full.isFull)
+        XCTAssertEqual(full.refusedAt, 5)
+        XCTAssertTrue(full.advice(staged: 0, items: 0).contains("Small files can still be saved"))
+        XCTAssertTrue(full.advice(staged: 0, items: 0).contains("Empty the Trash"))
     }
 
     func testPausedAndStoppedUploadsDecode() throws {

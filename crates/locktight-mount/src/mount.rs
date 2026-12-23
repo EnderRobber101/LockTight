@@ -70,6 +70,9 @@ pub struct Status {
     /// Google refuses this Mac's sign-in since this Unix time, until someone signs in again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_out_since: Option<i64>,
+    /// Room on this Mac for changes that are not uploaded yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<crate::fs::DiskRoom>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -596,6 +599,7 @@ impl Mount {
     }
 
     pub fn status(&self) -> Status {
+        let disk = self.fs.disk_room();
         let st = self.fs.st.lock().unwrap();
         let mut staged = 0;
         let mut local = 0;
@@ -635,6 +639,7 @@ impl Mount {
             pending,
             this_mac_writes,
             signed_out_since: locktight_core::backend::signed_out_since(),
+            disk,
         }
     }
 
@@ -1377,8 +1382,13 @@ impl Mount {
         let (my_uid, _) = uid_gid();
         let t = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    continue;
+                let stream = match listener.accept().await {
+                    Ok((s, _)) => s,
+                    Err(e) => {
+                        tracing::warn!("control socket: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 };
                 match stream.peer_cred() {
                     Ok(c) if c.uid() == my_uid => {}
@@ -1525,11 +1535,7 @@ impl Mount {
                     let pc = store.pages.clone();
                     let freed = tokio::task::spawn_blocking(move || {
                         if clear {
-                            let cap = pc.cap();
-                            pc.set_cap(0);
-                            let n = pc.evict(None);
-                            pc.set_cap(cap);
-                            n
+                            pc.clear_unpinned()
                         } else {
                             pc.evict(None)
                         }

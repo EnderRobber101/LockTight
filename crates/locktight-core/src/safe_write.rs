@@ -276,7 +276,9 @@ impl DestRoot {
         let f = File::from(fd);
         f.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
         // SAFETY: fchmod(2) on a descriptor we own.
-        if unsafe { libc::fchmod(f.as_raw_fd(), ((mode | 0o700) & 0o7777) as libc::mode_t) } != 0 {
+        if unsafe { libc::fchmod(f.as_raw_fd(), ((mode | 0o700) & PLAIN_MODE) as libc::mode_t) }
+            != 0
+        {
             return Err(errno().into());
         }
         Ok(())
@@ -481,7 +483,7 @@ impl TempFile {
         // Best effort: a disk that has no room for tags still gets the file.
         attrs.apply(f.as_raw_fd());
         // SAFETY: fchmod(2) on a descriptor we own.
-        if unsafe { libc::fchmod(f.as_raw_fd(), (mode & 0o7777) as libc::mode_t) } != 0 {
+        if unsafe { libc::fchmod(f.as_raw_fd(), (mode & PLAIN_MODE) as libc::mode_t) } != 0 {
             return Err(errno().into());
         }
         f.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
@@ -530,15 +532,44 @@ impl Drop for TempFile {
     }
 }
 
+/// Restored files never get the "run as the owner or group" bits, as other tools do it too.
+const PLAIN_MODE: u32 = 0o1777;
+
+/// Free space a restore leaves on the disk.
+pub const RESTORE_RESERVE: u64 = 1 << 30;
+
+/// Refuse to write `need` bytes below `dest` when they don't fit: better before the download
+/// than in the middle of it.
+pub fn check_restore_room(dest: &Path, need: u64) -> Result<()> {
+    use crate::preflight::fmt_bytes;
+    match disk_free(dest) {
+        Some(free) if need > 0 && need.saturating_add(RESTORE_RESERVE) > free => {
+            Err(Error::Invalid(format!(
+                "these files need {} on this disk, but only {} is free (1 GiB must stay free). \
+                 Nothing was downloaded. Make room, or choose a folder on another disk",
+                fmt_bytes(need),
+                fmt_bytes(free)
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Free bytes on the file system holding `path`, for an ordinary user.
 pub fn disk_free(path: &Path) -> Option<u64> {
+    disk_space(path).map(|s| s.1)
+}
+
+/// (total, free) bytes on the file system holding `path`, for an ordinary user.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    Some(st.f_bavail as u64 * st.f_frsize as u64)
+    let unit = st.f_frsize as u64;
+    Some((st.f_blocks as u64 * unit, st.f_bavail as u64 * unit))
 }
 
 #[cfg(test)]
@@ -737,5 +768,35 @@ mod tests {
         assert_eq!(clean_abandoned(&journal), 1);
         assert!(!left.exists());
         assert!(live.exists() && other.exists());
+    }
+
+    #[test]
+    fn a_restored_file_never_runs_as_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut root = DestRoot::open(tmp.path()).unwrap();
+        let t = root.create_temp(Path::new("tool")).unwrap();
+        t.file().write_all(b"x").unwrap();
+        t.publish(
+            Some(&sha(b"x")),
+            0o6755,
+            UNIX_EPOCH,
+            &Attrs::default(),
+            false,
+        )
+        .unwrap();
+        let m = std::fs::metadata(tmp.path().join("tool")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn a_restore_that_does_not_fit_is_refused_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (total, free) = disk_space(tmp.path()).unwrap();
+        assert!(free > 0 && free <= total);
+        assert!(check_restore_room(tmp.path(), 0).is_ok());
+        assert!(check_restore_room(tmp.path(), total).is_err());
+        let e = check_restore_room(tmp.path(), u64::MAX).unwrap_err();
+        assert!(e.to_string().contains("Nothing was downloaded"), "{e}");
     }
 }

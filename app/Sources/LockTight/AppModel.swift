@@ -846,6 +846,9 @@ final class AppModel {
                 // Signed in from Terminal, or by the upload that waited for it.
                 googleSignedOut = false
             }
+            if let d = st.disk, d.isFull, d.refusedAt != nil, previous?.disk?.refusedAt == nil {
+                Notifier.post(d.title, d.advice(staged: st.stagedBytes, items: st.stagedItems), force: true)
+            }
             if let lj = st.lastJob {
                 if let seen = lastJobSeen, seen != lj.finished { announce(lj) }
                 lastJobSeen = lj.finished

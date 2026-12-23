@@ -8,6 +8,11 @@ This is nfsserve 0.11.0 (BSD 3-Clause, see LICENSE) with these LockTight changes
 * With a uid set, the MOUNT `EXPORT` procedure lists nothing (the export path is a per-session
   secret) and the portmapper is disabled (LockTight mounts name both ports).
 * `auth_unix::uid()` and `auth_error_reply_message` helpers.
+* An RPC record may be at most 4 MiB, and variable-length fields grow with the bytes that arrived and
+  not with the length the sender claims. Both are read before the caller is checked.
+* A failed `accept`, or a client that is gone before it is served, no longer ends the server. At most
+  64 connections are served at once, and one that sends nothing for 10 seconds is closed.
+* `NFSFileSystem::space()`: `FSSTAT` reports real free space (upstream always said 1 TiB).
 
 Everything else is unchanged upstream code.
 

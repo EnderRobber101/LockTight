@@ -33,8 +33,8 @@ fn normalize(p: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,7 +59,68 @@ fn nfs_err(e: &Error) -> nfsstat3 {
         Error::NotFound(_) => nfsstat3::NFS3ERR_NOENT,
         Error::Exists(_) => nfsstat3::NFS3ERR_EXIST,
         Error::Invalid(_) => nfsstat3::NFS3ERR_INVAL,
+        Error::Io(e) => disk_status(e),
+        Error::Sql(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => {
+            nfsstat3::NFS3ERR_NOSPC
+        }
         _ => nfsstat3::NFS3ERR_IO,
+    }
+}
+
+/// "The disk is full" is passed on as such: programs then say so, and not that a file is damaged.
+fn disk_status(e: &std::io::Error) -> nfsstat3 {
+    match e.raw_os_error() {
+        Some(libc::ENOSPC) | Some(libc::EDQUOT) => nfsstat3::NFS3ERR_NOSPC,
+        Some(libc::EFBIG) => nfsstat3::NFS3ERR_FBIG,
+        _ => nfsstat3::NFS3ERR_IO,
+    }
+}
+
+fn disk_err(what: &str, e: std::io::Error) -> nfsstat3 {
+    tracing::warn!("{what}: {e}");
+    disk_status(&e)
+}
+
+/// Free space on this Mac that copies into the mount never use. Changes wait here until they
+/// are uploaded, and the upload itself needs room to work. A Mac without free space also stops
+/// working properly.
+pub const STAGE_RESERVE: u64 = crate::data::PIN_RESERVE;
+/// Files up to this size can still be saved below the reserve, down to [`STAGE_FLOOR`]: a nearly
+/// full disk must not keep someone from saving a document.
+pub const SMALL_FILE: u64 = 16 * 1024 * 1024;
+pub const STAGE_FLOOR: u64 = 1024 * 1024 * 1024;
+
+/// Bytes a file of `size` bytes may still take when `free` bytes are free.
+fn room(free: u64, size: u64) -> u64 {
+    let large = free.saturating_sub(STAGE_RESERVE);
+    if size <= SMALL_FILE {
+        large.max(free.saturating_sub(STAGE_FLOOR).min(SMALL_FILE))
+    } else {
+        large
+    }
+}
+
+/// Room on this Mac for changes that are not uploaded yet.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DiskRoom {
+    pub free: u64,
+    /// Free space copies into the mount never use.
+    pub reserve: u64,
+    /// `ok`; `low`: changes wait and little room is left for more; `full`: large files are refused.
+    pub level: &'static str,
+    /// When a file was last refused for lack of room, until there is room again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused_at: Option<i64>,
+}
+
+/// Removes a half-written file unless it was kept.
+struct PartFile(Option<std::path::PathBuf>);
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -619,6 +680,10 @@ pub struct MountFs {
     locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     fds: Mutex<HashMap<u64, Arc<File>>>,
     prefetched: Mutex<(HashSet<i64>, HashSet<i64>)>,
+    /// When a file was last refused for lack of room (0: not since there was room).
+    refused_at: AtomicI64,
+    /// Tests pretend this much is free (`u64::MAX`: ask the disk).
+    pretend_free: AtomicU64,
 }
 
 impl MountFs {
@@ -640,7 +705,76 @@ impl MountFs {
             locks: Mutex::new(HashMap::new()),
             fds: Mutex::new(HashMap::new()),
             prefetched: Mutex::new((HashSet::new(), HashSet::new())),
+            refused_at: AtomicI64::new(0),
+            pretend_free: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// For tests: act as if this many bytes were free on this Mac.
+    #[doc(hidden)]
+    pub fn pretend_free(&self, free: Option<u64>) {
+        self.pretend_free
+            .store(free.unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// (total, free) bytes of the disk that holds the staged changes.
+    fn disk(&self) -> Option<(u64, u64)> {
+        let (total, free) = {
+            let st = self.st.lock().unwrap();
+            locktight_core::safe_write::disk_space(st.ov.dir())?
+        };
+        match self.pretend_free.load(Ordering::Relaxed) {
+            u64::MAX => Some((total, free)),
+            f => Some((total, f)),
+        }
+    }
+
+    /// What programs are told is free: what a copy can really use.
+    pub fn space(&self) -> (u64, u64) {
+        match self.disk() {
+            Some((total, free)) => (total, room(free, 0)),
+            None => (1 << 40, 1 << 40),
+        }
+    }
+
+    pub fn disk_room(&self) -> Option<DiskRoom> {
+        let (_, free) = self.disk()?;
+        if free >= 2 * STAGE_RESERVE {
+            self.refused_at.store(0, Ordering::Relaxed);
+        }
+        let refused = self.refused_at.load(Ordering::Relaxed);
+        let waiting = self.st.lock().unwrap().ov.staged_bytes();
+        let level = if refused != 0 || free < STAGE_RESERVE {
+            "full"
+        } else if free < 2 * STAGE_RESERVE && waiting >= SMALL_FILE {
+            "low"
+        } else {
+            "ok"
+        };
+        Some(DiskRoom {
+            free,
+            reserve: STAGE_RESERVE,
+            level,
+            refused_at: (refused != 0).then_some(refused),
+        })
+    }
+
+    /// Refuse to stage `need` more bytes for a file that will have `size`, unless the Mac keeps
+    /// its reserve. The download cache makes room first. Don't call it with `st` locked.
+    fn check_room(&self, need: u64, size: u64) -> std::result::Result<(), nfsstat3> {
+        let fits = || self.disk().is_none_or(|(_, free)| need <= room(free, size));
+        if fits() {
+            return Ok(());
+        }
+        if self.store.pages.cached_bytes() > 0 {
+            self.store.pages.clear_unpinned();
+            if fits() {
+                return Ok(());
+            }
+        }
+        tracing::warn!("refused {need} more bytes: this Mac's disk is nearly full");
+        self.refused_at.store(now().0, Ordering::Relaxed);
+        Err(nfsstat3::NFS3ERR_NOSPC)
     }
 
     /// Allow one MNT request (from our own `mount_nfs`); closed again after mounting.
@@ -675,7 +809,7 @@ impl MountFs {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(|e| io_err("open staged file", e))?;
+            .map_err(|e| disk_err("open staged file", e))?;
         let f = Arc::new(f);
         let mut fds = self.fds.lock().unwrap();
         if fds.len() >= 128 {
@@ -869,8 +1003,10 @@ impl MountFs {
                 st.ov.data_path(key),
             )
         };
+        self.check_room(size, size)?;
         let tmp = path.with_extension("part");
-        let mut f = File::create(&tmp).map_err(|e| io_err("staging", e))?;
+        let mut part = PartFile(Some(tmp.clone()));
+        let mut f = File::create(&tmp).map_err(|e| disk_err("staging", e))?;
         let mut h = Sha512::new();
         let mut off = 0u64;
         while off < size {
@@ -883,21 +1019,21 @@ impl MountFs {
                 return Err(io_err("download for editing", "unexpected end of file"));
             }
             h.update(&buf);
-            std::io::Write::write_all(&mut f, &buf).map_err(|e| io_err("staging", e))?;
+            std::io::Write::write_all(&mut f, &buf).map_err(|e| disk_err("staging", e))?;
             off += buf.len() as u64;
         }
         let got: [u8; 64] = h.finalize().into();
         if let Some(want) = sha
             && want.as_slice() != got.as_slice()
         {
-            let _ = std::fs::remove_file(&tmp);
             return Err(io_err(
                 "download for editing",
                 format!("SHA-512 mismatch for node {node}"),
             ));
         }
         drop(f);
-        std::fs::rename(&tmp, &path).map_err(|e| io_err("staging", e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| disk_err("staging", e))?;
+        part.0 = None;
         let mut st = self.st.lock().unwrap();
         let mut r = st.row_of(key).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         r.staged = true;
@@ -959,7 +1095,7 @@ impl MountFs {
         let tl = size.min(zip::TAIL_LEN);
         let tail = self.read_exact_node(node, size - tl, tl).await?;
         let dir = match zip::find_directory(&tail, size)? {
-            Directory::Zip64At(at) => {
+            Directory::Zip64At(at) if at < size => {
                 let rec = self.read_exact_node(node, at, 56).await?;
                 zip::parse_eocd64(&rec)?
             }
@@ -973,7 +1109,7 @@ impl MountFs {
         else {
             return Err(Error::Invalid("zip directory not found".into()));
         };
-        if cds > zip::MAX_CD || offset + cds > size {
+        if cds > zip::MAX_CD || offset.checked_add(cds).is_none_or(|end| end > size) {
             return Err(Error::Invalid(
                 "zip directory too large or out of range".into(),
             ));
@@ -1021,7 +1157,7 @@ impl MountFs {
         if off >= n.size {
             return Ok((Vec::new(), true));
         }
-        let end = (off + count as u64).min(n.size);
+        let end = off.saturating_add(count as u64).min(n.size);
         let data = self.zip_pos.lock().unwrap().get(&(node, e)).map(|p| p.data);
         let data = match data {
             Some(d) => d,
@@ -1194,14 +1330,15 @@ impl MountFs {
     ) -> std::result::Result<(), nfsstat3> {
         if !r.staged {
             if size != 0 {
-                unreachable!("materialize before truncating to a non-zero size");
+                // Uploaded in this very moment, so it is no longer staged: the client asks again.
+                return Err(nfsstat3::NFS3ERR_JUKEBOX);
             }
-            File::create(st.ov.data_path(r.key)).map_err(|e| io_err("staging", e))?;
+            File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
             r.staged = true;
         } else {
             self.fd(r.key)?
                 .set_len(size)
-                .map_err(|e| io_err("truncate", e))?;
+                .map_err(|e| disk_err("truncate", e))?;
         }
         r.size = size;
         r.mtime = now();
@@ -1438,16 +1575,20 @@ impl MountFs {
             }
             self.materialize(key).await?;
         }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(nfsstat3::NFS3ERR_FBIG)?;
         let f = self.fd(key)?;
+        let m = f.metadata().map_err(|e| disk_err("staged file", e))?;
+        // Writing over what is already on disk takes no more room.
+        let in_place = end <= m.len() && m.blocks() * 512 >= m.len();
+        if !in_place {
+            self.check_room(data.len() as u64, m.len().max(end))?;
+        }
         f.write_all_at(data, offset)
-            .map_err(|e| io_err("write staged file", e))?;
+            .map_err(|e| disk_err("write staged file", e))?;
         let mut st = self.st.lock().unwrap();
-        let size = st
-            .ov
-            .get(key)
-            .map(|r| r.size)
-            .unwrap_or(0)
-            .max(offset + data.len() as u64);
+        let size = st.ov.get(key).map(|r| r.size).unwrap_or(0).max(end);
         st.ov.touch(key, size, now());
         let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         Ok(self.attr(&st, &v))
@@ -1460,7 +1601,7 @@ impl MountFs {
     ) -> std::result::Result<fattr3, nfsstat3> {
         let key = self.key(id)?;
         if let set_size3::size(sz) = sa.size {
-            let need = {
+            let (need, grows) = {
                 let st = self.st.lock().unwrap();
                 let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
                 match v.kind() {
@@ -1468,8 +1609,14 @@ impl MountFs {
                     Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
                     Kind::File => {}
                 }
-                v.base_data().is_some() && sz != 0 && sz != v.size()
+                (
+                    v.base_data().is_some() && sz != 0 && sz != v.size(),
+                    sz.saturating_sub(v.size()),
+                )
             };
+            if grows > 0 {
+                self.check_room(grows, sz)?;
+            }
             if need {
                 self.materialize(key).await?;
             }
@@ -1531,7 +1678,7 @@ impl MountFs {
                     };
                     let r = Self::new_row(&mut st, dir, &name, Kind::File, mode)
                         .map_err(|e| nfs_err(&e))?;
-                    File::create(st.ov.data_path(r.key)).map_err(|e| io_err("staging", e))?;
+                    File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
                     let k = r.key;
                     st.ov.put(r).map_err(|e| nfs_err(&e))?;
                     st.touch_dir(dir);
@@ -1890,7 +2037,11 @@ impl NFSFileSystem for NfsFs {
         offset: u64,
         count: u32,
     ) -> std::result::Result<(Vec<u8>, bool), nfsstat3> {
-        self.0.op_read(id, offset, count).await
+        // At most what `fsinfo` offers. The buffer has the size asked for.
+        self.0.op_read(id, offset, count.min(1024 * 1024)).await
+    }
+    fn space(&self) -> (u64, u64) {
+        self.0.space()
     }
     async fn write(
         &self,

@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Large blocks go back to macOS when they are freed, so an idle vault stays small.
 #[global_allocator]
@@ -597,56 +598,88 @@ fn parse_duration(s: &str) -> Result<i64> {
 
 fn kdf(mib: u32) -> KdfParams {
     KdfParams {
-        m_cost_kib: mib.max(64) * 1024,
+        m_cost_kib: mib.max(64).saturating_mul(1024),
         ..KdfParams::INTERACTIVE
     }
 }
 
-static STDIN_SECRETS: std::sync::OnceLock<std::collections::HashMap<String, String>> =
-    std::sync::OnceLock::new();
+/// Secrets from `--stdin-secrets`. They wipe themselves from memory when they are dropped.
+static STDIN_SECRETS: std::sync::Mutex<Vec<(String, Zeroizing<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The longest `NAME=value` line. The buffer never grows, so it leaves no copies behind.
+const MAX_SECRET_LINE: usize = 16 * 1024;
 
 /// Read `NAME=value` lines from stdin up to an empty line (or the end of input).
 fn read_stdin_secrets() -> Result<()> {
-    use std::io::BufRead;
-    let mut map = std::collections::HashMap::new();
-    let stdin = std::io::stdin();
-    let mut lock = stdin.lock();
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    // Straight from the descriptor, byte by byte: the standard library's buffer would keep a
+    // copy of the passphrase for as long as the program runs.
+    // SAFETY: descriptor 0 stays open; ManuallyDrop keeps this File from closing it.
+    let mut stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_SECRET_LINE));
     loop {
-        let mut line = String::new();
-        if lock.read_line(&mut line)? == 0 {
-            break;
+        line.zeroize(); // also empties it
+        let mut b = Zeroizing::new([0u8; 1]);
+        loop {
+            match stdin.read_exact(&mut b[..]) {
+                Ok(()) if b[0] == b'\n' => break,
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            if line.len() == MAX_SECRET_LINE {
+                bail!("--stdin-secrets: a line is too long");
+            }
+            line.push(b[0]);
         }
-        let line = line.trim_end_matches(['\n', '\r']);
-        if line.is_empty() {
-            break;
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| anyhow!("--stdin-secrets: expected text"))?
+            .trim_end_matches('\r');
+        if text.is_empty() {
+            return Ok(());
         }
-        let (k, v) = line
+        let (k, v) = text
             .split_once('=')
             .ok_or_else(|| anyhow!("--stdin-secrets: expected NAME=value lines"))?;
-        map.insert(k.to_string(), v.to_string());
+        STDIN_SECRETS
+            .lock()
+            .unwrap()
+            .push((k.to_string(), Zeroizing::new(v.to_string())));
     }
-    let _ = STDIN_SECRETS.set(map);
-    Ok(())
+}
+
+/// Wipe the secrets from memory. For commands that keep running after they used them.
+fn forget_secrets() {
+    STDIN_SECRETS.lock().unwrap().clear();
 }
 
 /// A secret from `--stdin-secrets`, else `$LOCKTIGHT_<NAME>`.
-fn secret(name: &str) -> Option<String> {
-    if let Some(v) = STDIN_SECRETS.get().and_then(|m| m.get(name)) {
+fn secret(name: &str) -> Option<Zeroizing<String>> {
+    let given = STDIN_SECRETS.lock().unwrap();
+    if let Some((_, v)) = given.iter().rev().find(|(k, _)| k == name) {
         return Some(v.clone());
     }
-    std::env::var(format!("LOCKTIGHT_{name}")).ok()
+    std::env::var(format!("LOCKTIGHT_{name}"))
+        .ok()
+        .map(Zeroizing::new)
 }
 
-fn passphrase(prompt: &str) -> Result<Vec<u8>> {
-    if let Some(p) = secret("PASSPHRASE") {
-        return Ok(p.into_bytes());
+fn ask_secret(prompt: &str) -> Result<Zeroizing<String>> {
+    Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+}
+
+fn passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    match secret("PASSPHRASE") {
+        Some(p) => Ok(p),
+        None => ask_secret(prompt),
     }
-    Ok(rpassword::prompt_password(prompt)?.into_bytes())
 }
 
 /// New passphrase: `$LOCKTIGHT_NEW_PASSPHRASE`, else (for init/recover only) `$LOCKTIGHT_PASSPHRASE`, else prompt twice.
 /// Every source must meet the passphrase rule (`locktight_core::passphrase`).
-fn new_passphrase(allow_unlock_env: bool) -> Result<Vec<u8>> {
+fn new_passphrase(allow_unlock_env: bool) -> Result<Zeroizing<String>> {
     let given = match secret("NEW_PASSPHRASE") {
         Some(p) => Some(p),
         None if allow_unlock_env => secret("PASSPHRASE"),
@@ -659,21 +692,21 @@ fn new_passphrase(allow_unlock_env: bool) -> Result<Vec<u8>> {
                 locktight_core::passphrase::RULE
             );
         }
-        return Ok(p.into_bytes());
+        return Ok(p);
     }
     eprintln!("The passphrase needs {}.", locktight_core::passphrase::RULE);
     loop {
-        let a = rpassword::prompt_password("New passphrase: ")?;
+        let a = ask_secret("New passphrase: ")?;
         if let Some(m) = locktight_core::passphrase::problem(&a) {
             eprintln!("{m}");
             continue;
         }
-        let b = rpassword::prompt_password("Repeat passphrase: ")?;
+        let b = ask_secret("Repeat passphrase: ")?;
         if a != b {
             eprintln!("Passphrases did not match.");
             continue;
         }
-        return Ok(a.into_bytes());
+        return Ok(a);
     }
 }
 
@@ -904,15 +937,14 @@ async fn open_vault(cli: &Cli, home: &Home) -> Result<Vault> {
     let s = settings(&cli.perf);
     let backend = make_backend(home, &entry.backend, &s)?;
     if let Some(k) = secret("QUICK_KEY") {
-        let b: [u8; 32] = hex::decode(k.trim())
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| anyhow!("the quick-unlock key must be 64 hex digits"))?;
+        let mut b = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(k.trim(), &mut b[..])
+            .map_err(|_| anyhow!("the quick-unlock key must be 64 hex digits"))?;
         let key = locktight_core::crypto::SecretKey32::from_bytes(&b);
         return Ok(Vault::unlock_quick(home, id, backend, &key, s).await?);
     }
     let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
-    let v = Vault::unlock(home, id, backend, &pw, s).await?;
+    let v = Vault::unlock(home, id, backend, pw.as_bytes(), s).await?;
     Ok(v)
 }
 
@@ -1339,8 +1371,17 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let pw = new_passphrase(true)?;
             eprintln!("Deriving key (Argon2id, {} MiB)…", kdf_memory_mib);
-            let (mut v, seed) =
-                Vault::create(&home, spec, b, id, &pw, geometry, kdf(*kdf_memory_mib), s).await?;
+            let (mut v, seed) = Vault::create(
+                &home,
+                spec,
+                b,
+                id,
+                pw.as_bytes(),
+                geometry,
+                kdf(*kdf_memory_mib),
+                s,
+            )
+            .await?;
             if (pk, pm) != (40, 2) {
                 v.set_parity(pk, pm).await?;
             }
@@ -1399,16 +1440,27 @@ async fn run(cli: Cli) -> Result<()> {
             // The recovery words identify the vault; no vault id is needed.
             let b = make_backend(&home, &spec, &s)?;
             let words = if let Some(p) = kit_file {
-                let text = std::fs::read_to_string(p)
-                    .with_context(|| format!("reading {}", p.display()))?;
-                locktight_core::kit::words_from_text(&text)?.to_string()
+                let text = Zeroizing::new(
+                    std::fs::read_to_string(p)
+                        .with_context(|| format!("reading {}", p.display()))?,
+                );
+                Zeroizing::new(locktight_core::kit::words_from_text(&text)?.to_string())
             } else if let Some(w) = secret("RECOVERY_WORDS") {
                 w
             } else {
-                rpassword::prompt_password("Enter the 24 recovery words (separated by spaces): ")?
+                ask_secret("Enter the 24 recovery words (separated by spaces): ")?
             };
             let pw = new_passphrase(true)?;
-            let v = Vault::recover(&home, spec, b, &words, &pw, kdf(*kdf_memory_mib), s).await?;
+            let v = Vault::recover(
+                &home,
+                spec,
+                b,
+                &words,
+                pw.as_bytes(),
+                kdf(*kdf_memory_mib),
+                s,
+            )
+            .await?;
             if cli.json {
                 println!(
                     "{}",
@@ -1563,7 +1615,7 @@ async fn run(cli: Cli) -> Result<()> {
             match cmd {
                 QuickCmd::Enable => {
                     let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
-                    let k = Vault::enable_quick_unlock(&home, id, &pw)?;
+                    let k = Vault::enable_quick_unlock(&home, id, pw.as_bytes())?;
                     let hexkey = hex::encode(k.expose());
                     if cli.json {
                         println!("{}", serde_json::json!({ "quick_key": hexkey }));
@@ -2400,7 +2452,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Passwd { kdf_memory_mib } => {
             let v = open_vault(&cli, &home).await?;
             let pw = new_passphrase(false)?;
-            v.change_passphrase(&pw, kdf(*kdf_memory_mib))?;
+            v.change_passphrase(pw.as_bytes(), kdf(*kdf_memory_mib))?;
             println!("Passphrase changed on this Mac.");
         }
         Cmd::Mount {
@@ -2422,6 +2474,8 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             let v = open_vault(&cli, &home).await?;
+            // This command runs for hours. It needs the vault's keys, not the passphrase.
+            forget_secrets();
             let opts = MountOptions {
                 mountpoint: at.clone().unwrap_or_else(default_mountpoint),
                 ssd_cap: parse_size(ssd_cache)?,

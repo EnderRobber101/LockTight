@@ -19,7 +19,11 @@ if [ "${1:-}" = "--debug" ]; then
 fi
 
 echo "== Building the locktight CLI ($CONFIG)"
-cargo build "${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}" -p locktight-cli
+# Without the remapping, error messages inside the program would carry this Mac's folder names, and
+# with them the user name.
+CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s' \
+    "--remap-path-prefix=$HOME=/home" "--remap-path-prefix=$ROOT=/locktight")" \
+    cargo build "${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}" -p locktight-cli
 
 echo "== Building the app ($CONFIG)"
 (cd app && swift build -c "$CONFIG" --product LockTight)
@@ -57,10 +61,29 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "== Signing (ad hoc)"
-codesign --force --sign - --timestamp=none "$APP/Contents/Helpers/locktight"
-codesign --force --sign - --timestamp=none "$APP"
+# Debug symbols name this Mac's folders too, and the released app does not need them.
+if [ "$CONFIG" = release ]; then
+    strip -S "$APP/Contents/MacOS/LockTight" "$APP/Contents/Helpers/locktight"
+fi
+
+echo "== Signing (ad hoc, hardened runtime)"
+# The hardened runtime keeps other programs from loading code into LockTight, and from attaching a
+# debugger to it while the vault's keys are in memory.
+codesign --force --sign - --timestamp=none --options runtime "$APP/Contents/Helpers/locktight"
+codesign --force --sign - --timestamp=none --options runtime "$APP"
 codesign --verify --deep --strict "$APP"
+for f in "$APP/Contents/Helpers/locktight" "$APP"; do
+  case "$(codesign -dv "$f" 2>&1)" in
+    *flags=*runtime*) ;;
+    *) echo "not hardened: $f" >&2; exit 1 ;;
+  esac
+done
+for f in "$APP/Contents/Helpers/locktight" "$APP/Contents/MacOS/LockTight"; do
+  if [ "$CONFIG" = release ] && [ "$(LC_ALL=C grep -acF "$HOME/" "$f" || true)" != 0 ]; then
+    echo "folder names of this Mac are inside $f" >&2
+    exit 1
+  fi
+done
 
 echo
 echo "Built $APP"

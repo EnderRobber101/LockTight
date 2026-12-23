@@ -129,6 +129,10 @@ async fn handle_rpc(
 /// length in bytes of the fragment's data.  The boolean value is the
 /// highest-order bit of the header; the length is the 31 low-order bits.
 /// (Note that this record specification is NOT in XDR standard form!)
+/// LockTight: the largest RPC record accepted. The biggest honest one is a 1 MiB WRITE plus its
+/// headers. The length comes from whoever connected, before any check of who that is.
+pub const MAX_RECORD: usize = 4 * 1024 * 1024;
+
 async fn read_fragment(
     socket: &mut DuplexStream,
     append_to: &mut Vec<u8>,
@@ -140,7 +144,10 @@ async fn read_fragment(
     let length = (fragment_header & ((1 << 31) - 1)) as usize;
     trace!("Reading fragment length:{}, last:{}", length, is_last);
     let start_offset = append_to.len();
-    append_to.resize(append_to.len() + length, 0);
+    if start_offset + length > MAX_RECORD {
+        return Err(anyhow!("RPC record larger than {MAX_RECORD} bytes"));
+    }
+    append_to.resize(start_offset + length, 0);
     socket.read_exact(&mut append_to[start_offset..]).await?;
     trace!(
         "Finishing Reading fragment length:{}, last:{}",

@@ -64,6 +64,19 @@ for _ in $(seq 1 60); do
 done
 "$LT" status | head -2
 
+step "Free space, as Finder sees it"
+# LockTight offers the Mac's own free space minus the 5 GiB it always leaves.
+avail() { df -k "$1" | awk 'NR == 2 { print int($4 / 1024) }'; }
+WANT=$(($(avail "$W") - 5120))
+GOT=$(avail "$MNT")
+if [ "$WANT" -gt 1024 ]; then
+    [ "$GOT" -gt $((WANT - 512)) ] && [ "$GOT" -lt $((WANT + 512)) ] ||
+        fail "the mount says $GOT MiB are free, expected about $WANT MiB"
+    echo "ok: $GOT MiB, the Mac's free space minus 5 GiB"
+else
+    echo "skipped: this Mac has less than 6 GiB free"
+fi
+
 step "Read through the kernel"
 if ! ls "$MNT" >"$W/ls.out" 2>"$W/ls.err"; then
     if grep -qi "not permitted" "$W/ls.err"; then

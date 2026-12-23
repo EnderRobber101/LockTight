@@ -120,8 +120,12 @@ impl XDR for Vec<u8> {
     fn deserialize<R: Read>(&mut self, src: &mut R) -> std::io::Result<()> {
         let mut length: u32 = 0;
         length.deserialize(src)?;
-        self.resize(length as usize, 0);
-        src.read_exact(self)?;
+        // LockTight: grow with the bytes that are really there, not with the claimed length.
+        self.clear();
+        src.by_ref().take(length as u64).read_to_end(self)?;
+        if self.len() != length as usize {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         // read padding
         let pad = ((4 - length % 4) % 4) as usize;
         let mut zeros: [u8; 4] = [0, 0, 0, 0];
@@ -152,9 +156,12 @@ impl XDR for Vec<u32> {
     fn deserialize<R: Read>(&mut self, src: &mut R) -> std::io::Result<()> {
         let mut length: u32 = 0;
         length.deserialize(src)?;
-        self.resize(length as usize, 0);
-        for i in self {
+        // LockTight: as above.
+        self.clear();
+        for _ in 0..length {
+            let mut i = 0u32;
             i.deserialize(src)?;
+            self.push(i);
         }
         Ok(())
     }

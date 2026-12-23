@@ -1196,6 +1196,83 @@ async fn oauth_loopback_login_with_pkce() {
     assert_eq!(refresh, REFRESH);
 }
 
+/// Other pages and programs can call the sign-in address too. They must not be able to end the
+/// sign-in, to hold it up, or to put text of theirs on its page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_else_can_disturb_a_sign_in() {
+    use tokio::io::AsyncWriteExt;
+    let (fake, base) = start_fake(CALM, 78).await;
+    let http = http_client().unwrap();
+    let client = OAuthClient {
+        client_id: "cid".into(),
+        client_secret: "secret".into(),
+    };
+    let endpoints = DriveEndpoints {
+        api_base: base.clone(),
+        token_url: format!("{base}/token"),
+        auth_url: "http://127.0.0.1:1/auth".into(),
+        allow_loopback: true,
+    };
+    let sign_in = |deny: bool| {
+        let fake = fake.clone();
+        let http = http.clone();
+        let (endpoints, client) = (endpoints.clone(), client.clone());
+        async move {
+            let browser = move |url: &str| {
+                let u = url::Url::parse(url).unwrap();
+                let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+                fake.0.lock().unwrap().challenge = Some(q["code_challenge"].clone());
+                let (redirect, state) = (q["redirect_uri"].clone(), q["state"].clone());
+                tokio::spawn(async move {
+                    let at = redirect.trim_start_matches("http://").to_string();
+                    // A spare connection that says nothing, and one that breaks off.
+                    let _idle = tokio::net::TcpStream::connect(&at).await.unwrap();
+                    let mut cut = tokio::net::TcpStream::connect(&at).await.unwrap();
+                    cut.write_all(b"GET /?err").await.unwrap();
+                    drop(cut);
+                    let c = reqwest::Client::new();
+                    let get = |q: String| {
+                        let (c, r) = (c.clone(), redirect.clone());
+                        async move {
+                            c.get(format!("{r}/?{q}"))
+                                .send()
+                                .await
+                                .unwrap()
+                                .text()
+                                .await
+                        }
+                    };
+                    for q in [
+                        "error=access_denied",
+                        "error=<script>alert(1)</script>",
+                        "error=x&state=wrong",
+                        "code=stolen&state=wrong",
+                    ] {
+                        let page = get(q.to_string()).await.unwrap();
+                        assert!(page.contains("not valid"), "{q}: {page}");
+                        assert!(!page.contains("script"), "{page}");
+                    }
+                    let q = if deny {
+                        format!("error=access_denied<b>&state={state}")
+                    } else {
+                        format!("code=auth-code-1&state={state}")
+                    };
+                    let page = get(q).await.unwrap();
+                    assert!(!page.contains("<b>"), "{page}");
+                });
+            };
+            locktight_core::backend::drive::login_interactive(&http, &endpoints, &client, browser)
+                .await
+        }
+    };
+    let t = std::time::Instant::now();
+    assert_eq!(sign_in(false).await.unwrap(), REFRESH);
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    // The real "no" still ends it, with only the plain part of its reason.
+    let e = sign_in(true).await.unwrap_err().to_string();
+    assert!(e.contains("access_deniedb") && !e.contains('<'), "{e}");
+}
+
 async fn drive_vault(
     home: &Home,
     base: &str,

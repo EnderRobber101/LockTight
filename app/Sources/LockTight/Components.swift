@@ -176,6 +176,43 @@ struct SignInCard: View {
     }
 }
 
+/// This Mac's disk is nearly full: changes wait in the LockTight folder until they are uploaded, so
+/// uploading is what helps. Shown on every page and in the menu until there is room again.
+struct DiskCard: View {
+    @Environment(AppModel.self) private var model
+    var compact = false
+    /// Opens the page that shows what an upload would change, and starts it.
+    var upload: (() -> Void)?
+
+    var body: some View {
+        if let st = model.status, let d = st.disk, d.needsAttention {
+            let tint = d.isFull ? Tint.rose : Tint.peach
+            let canUpload = st.stagedItems > 0 && !st.readOnly && st.job?.kind != "commit"
+            VStack(alignment: .leading, spacing: 8) {
+                Label(d.title, systemImage: "internaldrive.fill")
+                    .font(compact ? .callout.weight(.semibold) : .headline)
+                Text(d.advice(staged: st.stagedBytes, items: st.stagedItems))
+                    .font(compact ? .caption : .callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if canUpload, let upload {
+                    Button(action: upload) {
+                        Label("Upload Now…", systemImage: "arrow.up.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .help("Shows exactly what will change on Drive first.")
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tint.soft))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tint.base.opacity(0.35), lineWidth: 1))
+        }
+    }
+}
+
 /// What a running upload, check or backup waits for, under its progress bar.
 struct TransferWaitLabel: View {
     let wait: TransferWait
@@ -379,6 +416,7 @@ struct IdentifiedString: Identifiable {
 
 /// A titled page in the main window.
 struct Page<Content: View>: View {
+    @Environment(AppModel.self) private var model
     let title: String
     var subtitle: String?
     var symbol: String?
@@ -387,8 +425,8 @@ struct Page<Content: View>: View {
     /// and the padding is inside it, so nothing is cut off short of the edge. Pages built around
     /// a List or Table pass false: the list scrolls by itself and fills the height.
     var scrolls = true
-    /// Whether the page shows the card for a lost Google sign-in. The pages with their own
-    /// sign-in button leave it out.
+    /// Whether the page shows the cards for a lost Google sign-in and for a full disk. The pages
+    /// with their own sign-in button leave them out.
     var showsSignIn = false
     @ViewBuilder var content: Content
 
@@ -448,7 +486,10 @@ struct Page<Content: View>: View {
                     }
                 }
             }
-            if showsSignIn { SignInCard() }
+            if showsSignIn {
+                SignInCard()
+                DiskCard(upload: model.section == .changes ? nil : { model.section = .changes })
+            }
             content
         }
     }

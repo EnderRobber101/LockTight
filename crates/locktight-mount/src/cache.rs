@@ -369,6 +369,14 @@ impl PageCache {
         if self.cached_bytes() > self.cap() {
             self.evict(None);
         }
+        // The cache never takes the space the Mac needs: near the reserve, older pages go.
+        if !pinned
+            && self
+                .disk_free()
+                .is_some_and(|f| f < crate::data::PIN_RESERVE)
+        {
+            self.evict_to((self.cached_bytes() / 2).max(KEEP_WHEN_LOW), None);
+        }
     }
 
     pub fn remove(&self, blob: &[u8; 16], page: u64) {
@@ -400,6 +408,16 @@ impl PageCache {
     /// and, when `max_idle` is given (Normal and Fast modes), pages unused for longer than that.
     /// Pinned pages are never evicted and do not count toward the cap.
     pub fn evict(&self, max_idle: Option<Duration>) -> u64 {
+        self.evict_to(self.cap(), max_idle)
+    }
+
+    /// Give the disk back everything that is not kept offline.
+    pub fn clear_unpinned(&self) -> u64 {
+        self.evict_to(0, None)
+    }
+
+    /// As [`PageCache::evict`], down to `target` bytes of unpinned pages.
+    pub fn evict_to(&self, target: u64, max_idle: Option<Duration>) -> u64 {
         let mut victims: Vec<(Vec<u8>, i64, i64)> = Vec::new();
         {
             let db = self.db.lock().unwrap();
@@ -416,7 +434,7 @@ impl PageCache {
             }
             let mut over = self.cached_bytes() as i64
                 - victims.iter().map(|v| v.2).sum::<i64>()
-                - self.cap() as i64;
+                - target as i64;
             if over > 0
                 && let Ok(mut st) = db.prepare(
                     "SELECT blob, page, bytes FROM pages WHERE pinned = 0 ORDER BY atime, blob, page",
@@ -564,6 +582,9 @@ impl PageCache {
 }
 
 pub use locktight_core::safe_write::disk_free;
+
+/// Newest pages the cache keeps on a nearly full disk, so reading still works.
+const KEEP_WHEN_LOW: u64 = 64 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

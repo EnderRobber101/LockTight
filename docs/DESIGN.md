@@ -39,7 +39,7 @@ this document has the reasons.
 16. [Main flows, step by step](#16-main-flows-step-by-step)
 17. [Testing and verification](#17-testing-and-verification)
 18. [How the design changed, and why](#18-how-the-design-changed-and-why)
-19. [Fixes from the developer review](#19-fixes-from-the-developer-review)
+19. [Fixes from the developer review and the security audit](#19-fixes-from-the-developer-review-and-the-security-audit)
 20. [Known limitations and open items](#20-known-limitations-and-open-items)
 21. [Glossary](#21-glossary)
 
@@ -70,15 +70,16 @@ owner's other Drive files are never touched; Google itself enforces that.
 | 5 | Encrypted backups of Mac folders, with a key file kept on a USB drive | 2026-12-19 |
 | Reviews | Every everyday feature in the app, storage overview, Clean Up, What Google Sees, Finder name, automatic upload, stray cleanup | 2026-12-20 |
 | Reviews | Pause and Stop, sign-in from the app, a check for room, uploads that wait out any outage, vault names | 2026-12-21 and 22 |
+| Audit | A security audit with 12 fixes, and room always left on this Mac's disk | 2026-12-23 |
 
 ### Size of the code
 
 | Part | Language | Lines |
 |---|---|---|
-| `crates/locktight-core` (engine, with its tests) | Rust | about 31,600 |
-| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 8,800 |
+| `crates/locktight-core` (engine, with its tests) | Rust | about 32,000 |
+| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 9,400 |
 | `crates/locktight-cli` (command-line tool) | Rust | about 3,500 |
-| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 11,200 |
+| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 11,300 |
 | `vendor/nfsserve` (patched NFS server library) | Rust | about 5,000 |
 
 ---
@@ -135,7 +136,7 @@ Added by the owner during the project:
 | Google, or anyone with the Drive data (now or years later) | Every byte in the LockTight folder, file names, sizes, timestamps | Uniform sizes, keyed random names, encryption of every byte, post-quantum key exchange and signatures |
 | A future quantum computer | The same data, stored now | ML-KEM-1024 and ML-DSA-87 (Category 5), AES-256 (Grover leaves about 128 bits) |
 | Someone who changes files on Drive | Write access to the folder | Every 64 KiB frame is authenticated, the catalog is signed, rollbacks are detected |
-| Another user account on the same Mac | Access to 127.0.0.1 | A 0700 mount folder, a secret per-session export path, HMAC-protected file handles |
+| Another user account on the same Mac | Access to 127.0.0.1 | A 0700 mount folder, a secret per-session export path, HMAC-protected file handles, limits on connections and message sizes |
 | Someone who finds the backup USB stick | The backup key file | Optional passphrase on the key file; the Google account is not written in the file |
 
 ### What is protected
@@ -1186,6 +1187,7 @@ patches are listed in its README).
   the secret export path and the handle tags are the real protection.
 - **No hanging.** `soft,intr` with tuned timeouts, so a stuck server cannot freeze Finder forever.
 - **File locking.** `locallocks` keeps advisory locks on the Mac.
+- **Limits.** At most 64 connections, 10 seconds for a silent one, and 4 MiB per message (§19).
 
 ### Decision: Finder shows "LockTight"
 
@@ -1811,21 +1813,21 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 - **On the real Google Drive.** Throwaway vaults, asked for each time, always removed afterwards to
   the Drive trash, with the owner's other files checked untouched.
 
-### Current results (2026-12-22)
+### Current results (2026-12-23)
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 164 passed, 2 skipped by default (including the 650 MB production-blob test) |
+| Rust tests (`cargo test --workspace`) | 180 passed, 2 skipped by default (including the 650 MB production-blob test) |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 47 passed, including the integration tests |
+| Swift tests (`swift test`) | 48 passed, including the integration tests |
 | `scripts/feature-tests.sh` (damage and every command) | 138 of 138 |
 | `scripts/app-signin-test.sh` (Google's sign-out, seen from the app) | 6 of 6 |
 | `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 70 of 70 |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, and a second vault recovered next to the first |
-| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-21 with the current build, including a Finder tag |
+| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23 with the audited build, including a Finder tag and the free space that Finder sees |
 | `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 |
 | `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22 |
-| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22 |
+| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, and again on 2026-12-23 with the audited build |
 | `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before the fixes; 58 of 58 as a local dry run after them |
 | `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before the fixes; 26 of 26 as a local dry run after them |
 
@@ -1842,6 +1844,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | `fake_drive` | The real Drive client against the fake: lifecycle, every failure mode, answers cut off part way, sign-in (including a forged redirect), a sign-out during an upload and a backup, another Google account, a Drive without enough room or that fills up half-way, an upload that Google dropped, coexistence with decoys, Delete Vault, old folders, stray cleanup, What Google Sees, and what Google can see (names, sizes, no markers, entropy above 7.99 bits per byte) |
 | `parity` | One and two losses rebuilt exactly with the predicted downloads; three refused; frame-level repair; damaged parity; the tail; pause and resume of the check; sampling; one repair interrupted at about 24 points |
 | `backup` | 11 tests: round trips, damage, swapped and rolled-back versions, lost index, new key, pinning, two targets, interrupted runs, freeing space |
+| `hostile` (mount) | What another program or a crafted file could do: vanishing clients, a huge message, false lengths, silent connections, a nearly full disk, positions past the end, crafted zip files |
 | Mount tests | The filesystem driven as NFS drives it: zip browsing, Finder-style edits, the exact Pre-Flight Diff, file ids kept after commit, restart, Slow mode, pins, kept-offline pages outside the cache limit, the adjustable download limit, a tampered SSD cache, a blob damaged while mounted |
 | `outage` | The connection cut during an upload and during a restore: a short cut is waited out with exact data and the app's waiting notice; a long cut stops cleanly with nothing published and no partial file, the same job runs again, and Clean Up removes what the cut-off upload left; Finder-style reads and server errors are not waited out; an upload with a Stop button waits out a longer outage, and stops when another Mac took over meanwhile |
 | `vault_name` | Named, renamed and unnamed; the name reaches a second Mac; Google cannot see it |
@@ -2015,6 +2018,8 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 - **Sign-out, room, long outages and names (2026-12-22).** From a list of what was left, the owner
   chose four things to build: Google's sign-out shown and fixed in the app, a check for room plus
   1 GiB before each upload, uploads that wait out any outage (all in §12), and vault names (§14).
+- **Security audit and disk room (2026-12-23).** The owner asked for a last audit and a failsafe. It
+  led to 12 fixes and to the rule that LockTight always leaves 5 GiB on this Mac's disk (§19).
 
 ### Changes from the original plan
 
@@ -2047,7 +2052,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | Pins kept inside the SSD cache limit | Kept-offline data has no cap; a free-space check leaves 5 GB | Owner keeps more than 10 GB offline |
 | No license chosen (`UNLICENSED`) | Apache 2.0 with the Commons Clause (2026-12-23) | Owner's request: anyone may use and change the code, but nobody may sell it. Plain Apache 2.0, GPL and AGPL all allow selling. PolyForm Noncommercial also bars use at work. The cost is that LockTight is "source available" and not "open source" |
 
-## 19. Fixes from the developer review
+## 19. Fixes from the developer review and the security audit
 
 On 2026-12-20 the owner and a second developer reviewed LockTight and sent a handoff with four
 fixes. Their framing: the vault needs only one active client at a time, and backup scheduling,
@@ -2212,6 +2217,62 @@ local folder with the restricted damage tool (58 and 26 checks).
 - An upload whose preview went stale is refused, and the app shows a fresh preview.
 - The live damage test needs a separate Google test account.
 
+### Security audit (2026-12-23)
+
+The owner asked for one last security audit before the outside review. LockTight's own code, the
+patched NFS library and the app were read with one question in mind: what can a stranger's data, or
+another program on this Mac, make this do? All 299 Rust libraries were also checked against the
+public OSV vulnerability database, with no known vulnerability on that date.
+
+This was an audit by the developer of the same code. It does not replace the outside review.
+
+**Nothing was found that shows file contents or keys to Google.** The encryption, the signatures, the
+rollback checks and the path checks of a restore needed no change, apart from the limit in row 8.
+
+| # | What was found | Who could use it | Fix |
+|---|---|---|---|
+| 1 | A connection that broke off at the wrong moment stopped the Finder mount's server | Any program on this Mac | Such errors are ignored and the server carries on |
+| 2 | One message could claim to be up to 2 GB, or hold a list that claims to be huge, and take that much memory | Any program on this Mac | Messages stop at 4 MiB, and memory grows only with what really arrives |
+| 3 | Connections that never send anything were kept without a limit | Any program on this Mac | At most 64 at once, and a silent one is closed after 10 seconds |
+| 4 | A write or read position near the largest possible number overflowed | A program using the mount | Refused with an error |
+| 5 | A crafted zip file could make the zip folders very slow, very deep or wrong | Someone who sends the owner a zip file | Limits on entries (1 million) and depth (256), a fast name search, checked positions. The folder then shows as empty |
+| 6 | During Google sign-in, any local program could end the sign-in with an error, or block it by staying silent | Any program on this Mac | Only answers with the sign-in's own secret count, and each connection gets 5 seconds |
+| 7 | An answer from Google's address was read to its end, however long | Whoever controls the server side | Limits per kind of file |
+| 8 | A changed backup key file could ask for any amount of memory for its passphrase | Someone who can change the key file | At most 8 GiB, 64 passes and 64 lanes |
+| 9 | A restore could set the setuid and setgid bits, which let a program run as another user | Someone who can write to the vault | These two bits are never restored |
+| 10 | The passphrase stayed in the helper's memory after unlocking | A program that can read the helper's memory | It is wiped after the vault opens |
+| 11 | Another program of the same user could load its code into the helper | A program running as the owner | The app and the helper use macOS's hardened runtime |
+| 12 | The built app contained folder names of the Mac it was built on, and with them the user name | Anyone who gets the app | The build removes them, and stops if one is left |
+
+Two mistakes that could lose work were found on the way and fixed:
+
+- the new file list is now on the disk completely before it replaces the old one;
+- an upload where Google kept accepting a piece without storing it repeated forever. It now waits
+  between tries and then gives up.
+
+**How the fixes were checked.** Each has a test that does what an attacker would do. The most serious
+ones are in `crates/locktight-mount/tests/hostile.rs`. Four of them were also run against the old
+server code, and all four failed there. One test found a mistake in a fix: macOS reports a new
+connection as ready before anything has been sent, so silent connections were not closed. For row
+11, a small library was loaded into both builds: its code ran in the old one and not in the new one.
+For row 10, the memory of an unlocked helper was searched for the passphrase. The old build held it
+twice, and the new one did not hold it at all.
+
+### Decision: always leave room on this Mac's disk (2026-12-23)
+
+- **The problem.** Files copied into the LockTight folder wait on this Mac until they are uploaded.
+  Nothing stopped them from filling the disk, and macOS works badly on a full disk.
+- **The rule.** LockTight always leaves 5 GiB. When a copy would go below that, it first empties its
+  own download cache, and then refuses the copy. Finder says that there is not enough space.
+- **The exception.** Files up to 16 MiB can still be saved until 1 GiB is left, so that a document
+  that is open can be saved. Changing bytes that are already stored is always allowed.
+- **What Finder sees.** The LockTight folder reports the Mac's real free space minus the 5 GiB. It
+  reported 1 TB before, so Finder started copies that could not fit.
+- **What the app shows.** A card appears in the window and in the menu bar when space is low, with
+  how much an upload would free and a button that leads to it. A notification comes when a file was
+  refused.
+- **Restores** check the room first and leave 1 GiB. They refuse before the first download.
+
 ---
 
 ## 20. Known limitations and open items
@@ -2301,9 +2362,12 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **A brand-new Mac can be shown an older catalog** without noticing.
 - **Only one Mac writes.** Moving the writer to another Mac needs the owner to confirm that
   LockTight has stopped on the old one.
-- **No free-space check for staged changes.** Files copied into the mount are staged on the Mac in
-  full until they are uploaded. Staging does not count toward the cache limit, and nothing warns
-  before the Mac's disk fills.
+- **LockTight cannot free the disk by itself.** Finder changes that are not uploaded yet stay on this
+  Mac. When space is low, the owner has to upload them or free space elsewhere (§19).
+- **Only the helper wipes the passphrase.** macOS manages the password field in the app's window, so a
+  copy can stay in the app's own memory until LockTight quits.
+- **The hardened runtime is only as strong as the signature.** With an ad hoc signature, a program
+  running as the owner can still replace the app itself. A Developer ID would let macOS notice.
 - **On a connection slower than about 0.2 Mbit/s** the end of a chunk can take longer than the 3
   minute limit on silence, because LockTight cannot see data leave macOS's network buffers. It then
   asks Google what arrived and continues from there, so this costs time and no data.

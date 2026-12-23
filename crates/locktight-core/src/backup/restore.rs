@@ -342,6 +342,19 @@ impl Source {
             names.place(&f.path);
         }
         rep.renamed = std::mem::take(&mut names.renamed);
+        let mut need = 0u64;
+        for f in sel_files.iter().filter(|f| f.kind == "f") {
+            // A file that is there already is kept, or replaced only once its new copy is complete.
+            let skipped = !overwrite
+                && safe_rel(&f.path).is_some()
+                && root
+                    .existing(&names.place(&f.path))
+                    .is_ok_and(|e| e.is_some());
+            if !skipped {
+                need = need.saturating_add(f.size);
+            }
+        }
+        crate::safe_write::check_restore_room(dest, need)?;
         for f in sel_files {
             let rel = match safe_rel(&f.path) {
                 Some(_) => names.place(&f.path),

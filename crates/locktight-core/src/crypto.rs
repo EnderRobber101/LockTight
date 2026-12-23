@@ -630,6 +630,13 @@ impl KdfParams {
     };
 
     pub fn derive(&self, passphrase: &[u8], salt: &[u8]) -> Result<SecretKey32> {
+        // The numbers can come from a file someone changed, such as a backup key on a USB stick.
+        // Without a limit they could ask for more memory or time than the Mac has.
+        if self.m_cost_kib > 8 * 1024 * 1024 || self.t_cost > 64 || self.p_cost > 64 {
+            return Err(Error::Crypto(
+                "the passphrase settings in this file are not plausible".into(),
+            ));
+        }
         let params = argon2::Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(crypto_err)?;
         let a2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
@@ -736,5 +743,20 @@ mod tests {
     #[test]
     fn bad_words_rejected() {
         assert!(RecoverySeed::from_words("abandon abandon abandon").is_err());
+    }
+
+    #[test]
+    fn a_changed_key_file_cannot_ask_for_all_the_memory() {
+        let t = std::time::Instant::now();
+        for (m, t_cost, p) in [(u32::MAX, 3, 4), (64, u32::MAX, 1), (1 << 20, 3, 5000)] {
+            let k = KdfParams {
+                m_cost_kib: m,
+                t_cost,
+                p_cost: p,
+            };
+            assert!(k.derive(b"pw", &[0; 16]).is_err());
+        }
+        assert!(t.elapsed().as_secs() < 5);
+        assert!(KdfParams::INSECURE_FAST.derive(b"pw", &[0; 16]).is_ok());
     }
 }

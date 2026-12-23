@@ -133,7 +133,9 @@ downloads and 1 upload at a time, nothing fetched ahead), **Normal** (4 and 2, r
 the same choice without the explanations.
 
 **Offline Files** have no size limit of their own: they do not count toward the SSD cache.
-LockTight checks the Mac's free space first and always leaves 5 GB free.
+LockTight checks the Mac's free space first and always leaves 5 GB free. The same 5 GB stay free
+when you copy files into the LockTight folder: a copy that does not fit is refused, and the app
+shows what helps.
 
 **Settings** has the auto-lock time, the automatic upload schedule, Touch ID, the internet speed,
 and the SSD and memory cache sizes. The only CLI-only command left for normal use is `drive old-folders`, a one-off

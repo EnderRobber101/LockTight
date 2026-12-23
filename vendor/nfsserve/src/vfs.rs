@@ -215,6 +215,11 @@ pub trait NFSFileSystem: Sync {
     /// Reads a symlink
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3>;
 
+    /// LockTight: (total, free) bytes, as shown to programs that ask before copying.
+    fn space(&self) -> (u64, u64) {
+        (1 << 40, 1 << 40)
+    }
+
     /// Get static file system Information
     async fn fsinfo(&self, root_fileid: fileid3) -> Result<fsinfo3, nfsstat3> {
         let dir_attr: nfs::post_op_attr = match self.getattr(root_fileid).await {

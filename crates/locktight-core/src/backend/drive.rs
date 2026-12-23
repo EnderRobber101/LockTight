@@ -385,7 +385,7 @@ pub async fn login_interactive(
     client: &OAuthClient,
     open_url: impl Fn(&str),
 ) -> Result<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     endpoints.check()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -411,34 +411,47 @@ pub async fn login_interactive(
 
     let code = tokio::time::timeout(Duration::from_secs(600), async {
         loop {
-            let (mut sock, _) = listener.accept().await?;
-            let mut buf = vec![0u8; 16 * 1024];
-            let mut n = 0;
-            while n < buf.len() {
-                let r = sock.read(&mut buf[n..]).await?;
-                if r == 0 {
-                    break;
-                }
-                n += r;
-                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let Ok((mut sock, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            // A connection that sends nothing (browsers open spare ones) must not keep the real
+            // answer waiting, and neither may one that breaks off.
+            let Ok(Some(req)) = tokio::time::timeout(SIGN_IN_READ, read_head(&mut sock)).await
+            else {
+                continue;
+            };
             let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
             let parsed = url::Url::parse(&format!("http://127.0.0.1{path}")).ok();
-            let params: HashMap<String, String> =
-                parsed.map(|u| u.query_pairs().into_owned().collect()).unwrap_or_default();
-            let (body, result) = if let Some(err) = params.get("error") {
-                (format!("Authorization failed: {err}. You can close this tab."), Some(Err(Error::Auth(err.clone()))))
+            let params: HashMap<String, String> = parsed
+                .map(|u| u.query_pairs().into_owned().collect())
+                .unwrap_or_default();
+            // Only an answer with this sign-in's secret `state` counts, also when it says that the
+            // sign-in failed: any page or program can call this address. The page shows only fixed
+            // text, never what was sent.
+            let ours = params.get("state") == Some(&state);
+            let answered = params.contains_key("code") || params.contains_key("error");
+            let (body, result) = if answered && !ours {
+                (
+                    "This sign-in link is not valid. Please use the window LockTight opened."
+                        .to_string(),
+                    None,
+                )
+            } else if let Some(err) = params.get("error") {
+                let err: String = err
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take(60)
+                    .collect();
+                (
+                    format!("{APP_NAME} was not connected to Google Drive. You can close this tab."),
+                    Some(Err(Error::Auth(err))),
+                )
             } else if let Some(code) = params.get("code") {
-                if params.get("state") != Some(&state) {
-                    // Not our redirect (a stale tab or another page probing localhost): ignore it
-                    // and keep waiting for the genuine one.
-                    ("This sign-in link is not valid; please use the window LockTight opened.".to_string(), None)
-                } else {
-                    (format!("{APP_NAME} is now connected to Google Drive. You can close this tab."), Some(Ok(code.clone())))
-                }
+                (
+                    format!("{APP_NAME} is now connected to Google Drive. You can close this tab."),
+                    Some(Ok(code.clone())),
+                )
             } else {
                 ("Waiting for Google sign-in...".to_string(), None)
             };
@@ -447,7 +460,7 @@ pub async fn login_interactive(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
                 html.len()
             );
-            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = tokio::time::timeout(SIGN_IN_READ, sock.write_all(resp.as_bytes())).await;
             if let Some(r) = result {
                 return r;
             }
@@ -478,6 +491,54 @@ pub async fn login_interactive(
     tr.refresh_token.ok_or_else(|| {
         Error::Auth("Google did not return a refresh token; revoke access and retry".into())
     })
+}
+
+/// How long one connection to the sign-in address may take.
+const SIGN_IN_READ: Duration = Duration::from_secs(5);
+
+/// The head of an HTTP request (at most 16 KiB), or None if it broke off.
+async fn read_head(sock: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut n = 0;
+    while n < buf.len() {
+        let r = sock.read(&mut buf[n..]).await.ok()?;
+        if r == 0 {
+            return None;
+        }
+        n += r;
+        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Some(String::from_utf8_lossy(&buf[..n]).to_string())
+}
+
+/// `len` bytes of an answer after its first `skip`. However much the other side sends, no more
+/// than that is kept in memory.
+async fn body_part(mut resp: reqwest::Response, skip: u64, len: u64) -> Result<Bytes> {
+    let mut skip = skip;
+    // The announced length is not trusted with memory either: it only avoids regrowing.
+    let mut out = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
+    while let Some(mut c) = resp.chunk().await.map_err(map_reqwest)? {
+        let s = skip.min(c.len() as u64);
+        skip -= s;
+        let _ = c.split_to(s as usize);
+        let room = (len - out.len() as u64).min(c.len() as u64);
+        out.extend_from_slice(&c[..room as usize]);
+        if (c.len() as u64) > room {
+            break;
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+/// The largest file LockTight reads from Drive in one piece: far above any real one.
+fn max_size(kind: ObjectKind) -> u64 {
+    match kind {
+        ObjectKind::Catalog | ObjectKind::Blob => 4 << 30,
+        ObjectKind::VaultConfig | ObjectKind::Lock => 16 << 20,
+    }
 }
 
 /// A connection on which nothing moves for this long is given up and the request tried again.
@@ -999,20 +1060,25 @@ impl Backend for DriveBackend {
         finish_with_retry(&self.retry, &mut up).await
     }
 
-    async fn get_named(&self, _kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
+    async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
         let folder = self.app_folder().await?;
         let Some(id) = self.find_child(&folder, name, false).await? else {
             return Ok(None);
         };
         let url = self.api(&format!("/drive/v3/files/{id}"));
+        let max = max_size(kind);
         let data = retry(&self.retry, "download", || async {
-            self.send(|c| c.get(&url).query(&[("alt", "media")]))
-                .await?
-                .bytes()
-                .await
-                .map_err(map_reqwest)
+            let r = self
+                .send(|c| c.get(&url).query(&[("alt", "media")]))
+                .await?;
+            body_part(r, 0, max + 1).await
         })
         .await?;
+        if data.len() as u64 > max {
+            return Err(Error::Integrity(format!(
+                "a LockTight file on Drive is far larger than it can be ({name})"
+            )));
+        }
         Ok(Some(data))
     }
 
@@ -1055,14 +1121,13 @@ impl Backend for DriveBackend {
                     .header(reqwest::header::RANGE, &range)
             })
             .await?;
-        let status = resp.status();
-        let body = resp.bytes().await.map_err(map_reqwest)?;
-        let body = if status == StatusCode::OK && body.len() as u64 > len {
-            // Server ignored the Range header; slice locally.
-            body.slice(offset as usize..(offset + len) as usize)
+        // 200 instead of 206: the server ignored the range and sends the file from its start.
+        let skip = if resp.status() == StatusCode::OK {
+            offset
         } else {
-            body
+            0
         };
+        let body = body_part(resp, skip, len).await?;
         if body.len() as u64 != len {
             return Err(Error::Transient(format!(
                 "short read: wanted {len} bytes, got {}",
@@ -1180,7 +1245,7 @@ impl DriveUpload {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|r| r.rsplit('-').next())
                     .and_then(|n| n.parse::<u64>().ok())
-                    .map(|last| last + 1)
+                    .map(|last| last.saturating_add(1))
                     .unwrap_or(0);
                 Ok(())
             }
@@ -1257,6 +1322,14 @@ impl BlobUpload for DriveUpload {
                 Ok(resp) => self.handle(resp).await,
                 Err(e) => Err(e),
             };
+            // Google may keep only part of a piece. When it keeps nothing at all, wait before the
+            // next try, and give up after the usual number of them.
+            let done = done.and_then(|()| {
+                if self.confirmed == start {
+                    return Err(Error::Transient("Google kept nothing of a piece".into()));
+                }
+                Ok(())
+            });
             if let Err(e) = done {
                 // Google may have more than we heard about, even the whole blob: ask first.
                 self.needs_query |= e.is_transient() || matches!(e, Error::SignedOut);
@@ -1428,6 +1501,66 @@ mod connection_tests {
         let bad = get().await.json::<serde_json::Value>().await.unwrap_err();
         let bad = map_reqwest(bad);
         assert!(!bad.is_transient(), "{bad:?}");
+    }
+
+    /// Answers with more or less than was asked for never crash LockTight or fill its memory.
+    #[tokio::test]
+    async fn an_answer_of_the_wrong_length_is_cut_or_refused() {
+        let (l, base) = listen().await;
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                read_head(&mut s).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789";
+                let _ = s.write_all(head.as_bytes()).await;
+            }
+        });
+        let http = http_client().unwrap();
+        for (skip, len, want) in [
+            (0, 10, "0123456789"),
+            (0, 4, "0123"),
+            (3, 4, "3456"),
+            (8, 5, "89"), // longer than `len`, but it ends too early
+            (50, 5, ""),
+        ] {
+            let r = http.get(&base).send().await.unwrap();
+            let got = body_part(r, skip, len).await.unwrap();
+            assert_eq!(got, want.as_bytes(), "{skip} {len}");
+        }
+        assert!(max_size(ObjectKind::Lock) < max_size(ObjectKind::Catalog));
+    }
+
+    /// Google answers every piece with "I have nothing": the piece is not sent again at once.
+    #[tokio::test]
+    async fn an_upload_google_keeps_nothing_of_is_not_repeated_without_a_pause() {
+        let (l, base) = listen().await;
+        let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let (total, mut got) = read_head(&mut s).await;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while got < total {
+                        got += s.read(&mut buf).await.unwrap();
+                    }
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let a = "HTTP/1.1 308 Resume Incomplete\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = s.write_all(a.as_bytes()).await;
+                });
+            }
+        });
+        let mut up = upload(&base, 256 * 1024, STALL);
+        let piece = chunk(256 * 1024);
+        let work = up.put_chunk(&piece);
+        let e = tokio::time::timeout(Duration::from_secs(10), work)
+            .await
+            .expect("must not try forever")
+            .unwrap_err();
+        assert!(e.is_transient(), "{e:?}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// The limit is on silence, not on the whole chunk: this one takes several times longer.

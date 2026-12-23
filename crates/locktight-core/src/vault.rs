@@ -1247,7 +1247,16 @@ impl Vault {
     fn replace_catalog(&mut self, sqlite: &[u8]) -> Result<()> {
         let path = self.dir.join("catalog.db");
         let tmp = self.dir.join("catalog.db.download");
-        std::fs::write(&tmp, sqlite)?;
+        // On disk for good before it takes the old one's place: a power cut or a full disk must
+        // not leave half a catalog.
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, sqlite)?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         self.catalog = Catalog::open_in_memory()?; // closes the old connection
         for ext in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(self.dir.join(format!("catalog.db{ext}")));
@@ -2313,6 +2322,7 @@ impl Vault {
             }
         }
         report.renamed = std::mem::take(&mut names.renamed);
+        crate::safe_write::check_restore_room(&base, report.bytes)?;
         let _awake = crate::power::stay_awake();
         self.progress.reset();
         self.progress.set_phase("downloading");

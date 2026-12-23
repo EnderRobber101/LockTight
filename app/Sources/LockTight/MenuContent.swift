@@ -15,6 +15,8 @@ struct MenuContent: View {
                 BannerView(banner: b) { model.banner = nil }
             }
             if model.phase != .setup { SignInCard(compact: true) }
+            // The menu's own upload button follows below.
+            if model.phase == .unlocked { DiskCard(compact: true) }
             switch model.phase {
             case .starting:
                 ProgressView().frame(maxWidth: .infinity)

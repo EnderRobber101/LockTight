@@ -4,7 +4,6 @@
 //! directory itself), so listing a zip never downloads its contents. Stored entries are read in
 //! place; deflated entries are inflated as a stream.
 
-use crate::ino::ZIP_MAX_ENTRIES;
 use locktight_core::{Error, Result};
 use std::collections::HashMap;
 
@@ -12,6 +11,11 @@ use std::collections::HashMap;
 pub const TAIL_LEN: u64 = 65_535 + 22;
 /// Refuse to load central directories larger than this.
 pub const MAX_CD: u64 = 256 * 1024 * 1024;
+/// Refuse to show zips with more files and folders than this: each one takes memory.
+pub const MAX_NODES: usize = 1_000_000;
+/// Skip entries in folders nested deeper than this.
+pub const MAX_DEPTH: usize = 256;
+const _: () = assert!(MAX_NODES < crate::ino::ZIP_MAX_ENTRIES as usize);
 
 const EOCD_SIG: u32 = 0x0605_4b50;
 const EOCD64_LOC_SIG: u32 = 0x0706_4b50;
@@ -136,10 +140,18 @@ impl ZipIndex {
             .copied()
             .find(|&c| self.nodes[c as usize].name == name)
     }
+}
 
-    fn dir_for(&mut self, parent: u32, name: &str, mtime: i64) -> Option<u32> {
-        if let Some(c) = self.child(parent, name) {
-            return self.nodes[c as usize].dir.then_some(c);
+/// Builds a [`ZipIndex`]. The map finds a name in a folder without scanning the folder.
+struct Builder {
+    idx: ZipIndex,
+    names: HashMap<(u32, String), u32>,
+}
+
+impl Builder {
+    fn dir_for(&mut self, parent: u32, name: &str, mtime: i64) -> Result<Option<u32>> {
+        if let Some(&c) = self.names.get(&(parent, name.to_string())) {
+            return Ok(self.idx.nodes[c as usize].dir.then_some(c));
         }
         self.add(ZNode {
             name: name.to_string(),
@@ -153,17 +165,18 @@ impl ZipIndex {
             mtime,
             encrypted: false,
         })
+        .map(Some)
     }
 
-    fn add(&mut self, n: ZNode) -> Option<u32> {
-        if self.nodes.len() as u32 >= ZIP_MAX_ENTRIES {
-            return None;
+    fn add(&mut self, n: ZNode) -> Result<u32> {
+        if self.idx.nodes.len() >= MAX_NODES {
+            return Err(bad("too many files to show as a folder"));
         }
-        let id = self.nodes.len() as u32;
-        let p = n.parent as usize;
-        self.nodes.push(n);
-        self.nodes[p].children.push(id);
-        Some(id)
+        let id = self.idx.nodes.len() as u32;
+        self.names.insert((n.parent, n.name.clone()), id);
+        self.idx.nodes[n.parent as usize].children.push(id);
+        self.idx.nodes.push(n);
+        Ok(id)
     }
 }
 
@@ -192,9 +205,11 @@ pub fn parse_directory(
     file_size: u64,
     file_mtime: i64,
 ) -> Result<ZipIndex> {
-    let mut idx = ZipIndex::empty(file_mtime);
+    let mut b = Builder {
+        idx: ZipIndex::empty(file_mtime),
+        names: HashMap::new(),
+    };
     let mut i = 0usize;
-    let mut seen: HashMap<String, ()> = HashMap::new();
     for _ in 0..entries {
         if i + 46 > cd.len() || u32_at(cd, i) != CDH_SIG {
             return Err(bad("damaged central directory"));
@@ -244,14 +259,18 @@ pub fn parse_directory(
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
             .collect();
-        if parts.is_empty() || parts.contains(&"..") || name.starts_with('/') {
-            continue;
-        }
-        if seen.insert(parts.join("/"), ()).is_some() {
+        if parts.is_empty()
+            || parts.len() > MAX_DEPTH
+            || parts.contains(&"..")
+            || name.starts_with('/')
+        {
             continue;
         }
         if !is_dir && off.saturating_add(csize) > file_size {
             continue; // points outside the file
+        }
+        if method == 0 {
+            size = size.min(csize); // stored as is: it can't hold more than its own bytes
         }
         let mut parent = 0u32;
         let (dirs, last) = if is_dir {
@@ -261,7 +280,7 @@ pub fn parse_directory(
         };
         let mut ok = true;
         for d in dirs {
-            match idx.dir_for(parent, d, mtime) {
+            match b.dir_for(parent, d, mtime)? {
                 Some(p) => parent = p,
                 None => {
                     ok = false;
@@ -273,29 +292,24 @@ pub fn parse_directory(
             continue;
         }
         if let Some(n) = last {
-            if idx.child(parent, n).is_some() {
+            if b.names.contains_key(&(parent, n.to_string())) {
                 continue;
             }
-            if idx
-                .add(ZNode {
-                    name: n.to_string(),
-                    parent,
-                    dir: false,
-                    children: Vec::new(),
-                    size,
-                    csize,
-                    method,
-                    header_offset: off,
-                    mtime,
-                    encrypted: flags & 1 == 1,
-                })
-                .is_none()
-            {
-                break;
-            }
+            b.add(ZNode {
+                name: n.to_string(),
+                parent,
+                dir: false,
+                children: Vec::new(),
+                size,
+                csize,
+                method,
+                header_offset: off,
+                mtime,
+                encrypted: flags & 1 == 1,
+            })?;
         }
     }
-    Ok(idx)
+    Ok(b.idx)
 }
 
 /// Given the first 30 bytes of a local file header, the offset of the entry's data relative to
@@ -472,5 +486,52 @@ mod tests {
         let date = ((2020 - 1980) << 9) | (2 << 5) | 29;
         let time = (12 << 11) | (34 << 5) | (56 / 2);
         assert_eq!(dos_time(date, time), 1_582_979_696);
+    }
+
+    /// A central directory of stored entries: (name, compressed size, size, header offset).
+    fn directory(entries: impl Iterator<Item = (String, u32, u32, u32)>) -> (Vec<u8>, u64) {
+        let (mut cd, mut n) = (Vec::new(), 0);
+        for (name, csize, size, off) in entries {
+            cd.extend(CDH_SIG.to_le_bytes());
+            cd.extend([0u8; 16]);
+            cd.extend(csize.to_le_bytes());
+            cd.extend(size.to_le_bytes());
+            cd.extend((name.len() as u16).to_le_bytes());
+            cd.extend([0u8; 12]);
+            cd.extend(off.to_le_bytes());
+            cd.extend(name.as_bytes());
+            n += 1;
+        }
+        (cd, n)
+    }
+
+    #[test]
+    fn a_folder_with_very_many_files_opens_quickly() {
+        let (cd, n) = directory((0..200_000).map(|i| (format!("d/file-{i}"), 1, 1, 0)));
+        let t = std::time::Instant::now();
+        let idx = parse_directory(&cd, n, 1000, 0).unwrap();
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        let d = idx.child(0, "d").unwrap();
+        assert_eq!(idx.nodes[d as usize].children.len(), 200_000);
+        assert!(idx.child(d, "file-199999").is_some());
+    }
+
+    #[test]
+    fn a_zip_cannot_make_millions_of_folders_out_of_few_bytes() {
+        let deep = |i: usize| (0..200).map(|k| format!("{i}-{k}/")).collect::<String>() + "f";
+        let (cd, n) = directory((0..6000).map(|i| (deep(i), 1, 1, 0)));
+        assert!(parse_directory(&cd, n, 1000, 0).is_err());
+        // Deeper than any real folder: that entry is left out, the others show.
+        let far = "x/".repeat(MAX_DEPTH) + "f";
+        let (cd, n) = directory([(far, 1, 1, 0), ("ok".into(), 1, 1, 0)].into_iter());
+        let idx = parse_directory(&cd, n, 1000, 0).unwrap();
+        assert_eq!(idx.nodes.len(), 2);
+    }
+
+    #[test]
+    fn a_stored_entry_is_no_larger_than_its_own_bytes() {
+        let (cd, n) = directory([("f".to_string(), 10, 4_000_000_000, 0)].into_iter());
+        let idx = parse_directory(&cd, n, 1000, 0).unwrap();
+        assert_eq!(idx.nodes[1].size, 10);
     }
 }

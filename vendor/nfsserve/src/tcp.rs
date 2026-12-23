@@ -34,6 +34,13 @@ pub fn generate_host_ip(hostnum: u16) -> String {
     )
 }
 
+/// LockTight: connections served at once. The kernel uses one or two. Without a limit, any
+/// program on this Mac could use up the process's file descriptors.
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// LockTight: a connection that sends nothing for this long after connecting is closed.
+const FIRST_BYTES: Duration = Duration::from_secs(10);
+
 /// processes an established socket
 async fn process_socket(
     mut socket: tokio::net::TcpStream,
@@ -41,6 +48,11 @@ async fn process_socket(
 ) -> Result<(), anyhow::Error> {
     let (mut message_handler, mut socksend, mut msgrecvchan) = SocketMessageHandler::new(&context);
     let _ = socket.set_nodelay(true);
+    // `peek` and not `readable`, which macOS can report before anything has arrived.
+    match tokio::time::timeout(FIRST_BYTES, socket.peek(&mut [0u8; 1])).await {
+        Ok(Ok(n)) if n > 0 => {}
+        _ => return Err(anyhow::anyhow!("nothing was sent")),
+    }
 
     tokio::spawn(async move {
         loop {
@@ -221,11 +233,25 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
 
     /// Loops forever and never returns handling all incoming connections.
     async fn handle_forever(&self) -> io::Result<()> {
+        // LockTight: one failed connection must not end the server. Upstream returned on any
+        // accept error, and panicked when a client had already gone, which froze the mount.
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let (socket, _) = self.listener.accept().await?;
+            let (socket, peer) = match self.listener.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("accepting a connection: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                error!("too many connections; closing the one from {peer}");
+                continue;
+            };
             let context = RPCContext {
                 local_port: self.port,
-                client_addr: socket.peer_addr().unwrap().to_string(),
+                client_addr: peer.to_string(),
                 auth: crate::rpc::auth_unix::default(),
                 vfs: self.arcfs.clone(),
                 mount_signal: self.mount_signal.clone(),
@@ -237,6 +263,7 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
             debug!("Accepting socket {:?} {:?}", socket, context);
             tokio::spawn(async move {
                 let _ = process_socket(socket, context).await;
+                drop(slot);
             });
         }
     }

@@ -3,12 +3,14 @@
 What is left before LockTight is published, as source code or as an app for other people. Each
 item says who has to do it.
 
-## Status (2026-12-22)
+## Status (2026-12-23)
 
 - **Code:** formatted with `rustfmt`, no warnings from the Rust code checker (`cargo clippy`,
   also with the test tools) or the Swift compiler. No secrets, tokens or personal paths in the
   repository. Build output (`target/`, `build/`, `app/.build/`) is excluded from git.
 - **Tests:** every suite passes (DESIGN.md §17 has the numbers).
+- **Security:** audited by the developer on 2026-12-23, with 12 fixes (DESIGN.md §19). An outside
+  review is still to come.
 - **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc.
   That is enough on the Mac that built it. It is not enough to give the app to anyone else.
 
@@ -36,10 +38,9 @@ item says who has to do it.
 2. **Apple Developer ID** (owner). Skipped for now (2026-12-22): the app will not be in the App
    Store. Without it people can still open the app, after a warning from macOS. To add it, join the Apple Developer Program and create a Developer ID
    Application certificate. Then the build must:
-   - sign the helper and the app with that identity and the hardened runtime
-     (`codesign --options runtime`);
-   - check the Keychain and Touch ID (Secure Enclave) features still work under the hardened
-     runtime, and add entitlements if they need them;
+   - sign the helper and the app with that identity. The hardened runtime is already on
+     (2026-12-23);
+   - check that Touch ID works with a real fingerprint in that build;
    - notarize with `xcrun notarytool` and staple the ticket.
    Without this, macOS warns that the app is from an unidentified developer, and the Keychain
    asks again after every update.
@@ -76,8 +77,8 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
 - full parity groups of 40 production-size blobs;
 - Touch ID with a real fingerprint.
 
-The mount smoke test passed on 2026-12-21 with the current build, including a Finder tag. A Mac that
-really falls asleep during an upload has not been tried.
+The mount smoke test and the dropped-connection test on the real Google Drive passed on 2026-12-23
+with the audited build. A Mac that really falls asleep during an upload has not been tried.
 
 ## Edge cases
 

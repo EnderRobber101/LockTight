@@ -1,7 +1,8 @@
 //! `locktight backup …`: encrypted backups of folders on this Mac (plan §12, Phase 5).
 
 use crate::{
-    Cli, confirm, fmt_bytes, interactive, make_backend, parse_size, secret, settings, with_progress,
+    Cli, ask_secret, confirm, fmt_bytes, interactive, make_backend, parse_size, secret, settings,
+    with_progress,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 #[derive(Args)]
 pub struct BackupArgs {
@@ -160,19 +162,21 @@ fn read_key(path: &Path) -> Result<BackupKey> {
                     bail!("type the key with --stdin-secrets (BACKUP_KEY=…) or give the key file");
                 }
                 eprint!("Type the 24 words or the key characters: ");
-                let mut s = String::new();
+                let mut s = Zeroizing::new(String::new());
                 std::io::stdin().read_line(&mut s)?;
                 s
             }
         }
     } else {
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+        Zeroizing::new(
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+        )
     };
     match BackupKey::parse(&text, None) {
         Err(locktight_core::error::Error::BadRecoveryKit(m)) if m.contains("passphrase") => {
             let pass = match secret("KEY_PASSPHRASE") {
                 Some(p) => p,
-                None => rpassword::prompt_password("Key file passphrase: ")?,
+                None => ask_secret("Key file passphrase: ")?,
             };
             Ok(BackupKey::parse(&text, Some(pass.as_bytes()))?)
         }
@@ -202,16 +206,16 @@ fn key_passphrase(with: bool) -> Result<Option<(Vec<u8>, KdfParams)>> {
     };
     if let Some(p) = secret("KEY_PASSPHRASE") {
         rule(&p)?;
-        return Ok(Some((p.into_bytes(), kdf)));
+        return Ok(Some((p.as_bytes().to_vec(), kdf)));
     }
     eprintln!("The passphrase needs {}.", locktight_core::passphrase::RULE);
-    let a = rpassword::prompt_password("Passphrase for the key file: ")?;
+    let a = ask_secret("Passphrase for the key file: ")?;
     rule(&a)?;
-    let b = rpassword::prompt_password("Repeat it: ")?;
+    let b = ask_secret("Repeat it: ")?;
     if a != b {
         bail!("the passphrases did not match");
     }
-    Ok(Some((a.into_bytes(), kdf)))
+    Ok(Some((a.as_bytes().to_vec(), kdf)))
 }
 
 fn params(cli: &Cli) -> BackupParams {

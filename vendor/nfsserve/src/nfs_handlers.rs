@@ -706,15 +706,17 @@ pub async fn nfsproc3_fsstat(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
+    // LockTight: the real numbers, and no promise that they stay the same.
+    let (total, free) = context.vfs.space();
     let res = FSSTAT3resok {
         obj_attributes: obj_attr,
-        tbytes: 1024 * 1024 * 1024 * 1024,
-        fbytes: 1024 * 1024 * 1024 * 1024,
-        abytes: 1024 * 1024 * 1024 * 1024,
+        tbytes: total,
+        fbytes: free,
+        abytes: free,
         tfiles: 1024 * 1024 * 1024,
         ffiles: 1024 * 1024 * 1024,
         afiles: 1024 * 1024 * 1024,
-        invarsec: u32::MAX,
+        invarsec: 0,
     };
     make_success_reply(xid).serialize(output)?;
     nfs::nfsstat3::NFS3_OK.serialize(output)?;

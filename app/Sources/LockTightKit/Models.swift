@@ -330,6 +330,8 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var thisMacWrites: Bool?
     /// Google refuses this Mac's sign-in since this Unix time.
     public var signedOutSince: Int64?
+    /// Room on this Mac for changes that are not uploaded yet.
+    public var disk: DiskRoom?
 
     /// What the mode allows at once (older mounts do not report it).
     public var downloadsAtOnce: Int?
@@ -339,6 +341,36 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var internetMode: InternetMode { InternetMode(status: mode) }
     public var hasPending: Bool { !(pending?.isEmpty ?? true) }
     public var readOnly: Bool { thisMacWrites == false }
+}
+
+/// Room on this Mac for changes that wait in the LockTight folder.
+public struct DiskRoom: Codable, Equatable, Sendable {
+    public var free: UInt64
+    /// Free space that copies into the LockTight folder never use.
+    public var reserve: UInt64
+    /// "ok", "low" (changes wait and little room is left for more) or "full" (large files are refused).
+    public var level: String
+    /// When a file was last refused for lack of room.
+    public var refusedAt: Int64?
+
+    public var isFull: Bool { level == "full" }
+    public var needsAttention: Bool { level != "ok" }
+
+    public var title: String {
+        isFull ? "This Mac's disk is almost full" : "This Mac's disk is getting full"
+    }
+
+    /// What it means, and what helps. `staged` is what an upload would free.
+    public func advice(staged: UInt64, items: Int) -> String {
+        let keep = Fmt.bytes(reserve)
+        let state = isFull
+            ? "\(Fmt.bytes(free)) is free. LockTight takes no large files now, because it leaves \(keep) free for macOS. Small files can still be saved."
+            : "\(Fmt.bytes(free)) is free. LockTight stops taking large files when \(keep) is left."
+        let help = items > 0
+            ? " Upload your changes to free up to \(Fmt.bytes(staged)) on this Mac."
+            : " Empty the Trash, or delete files you do not need on this Mac."
+        return state + help
+    }
 }
 
 public struct PendingWork: Codable, Equatable, Sendable {

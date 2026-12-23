@@ -701,3 +701,7 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   connection of any length and continue from the blob that was cut off. Vaults can have a name.
 - **2026-12-23:** license chosen: Apache 2.0 with the Commons Clause (`LICENSE`). Anyone may use and
   change LockTight, but not sell it. The app build copies the file into the app.
+- **2026-12-23:** security audit of LockTight's own code, with 12 fixes and a test for each kind of
+  attack. New failsafe: LockTight always leaves 5 GiB free on this Mac's disk, and the app says so
+  when space is low (DESIGN.md §19). Checked afterwards by the owner: the mount smoke test passed, and
+  `scripts/live-outage-test.py` passed 23 of 23 on the real Google Drive.

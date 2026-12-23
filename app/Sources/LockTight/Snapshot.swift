@@ -87,6 +87,17 @@ enum Snapshot {
         render(ask.environment(paused).padding(14).frame(width: 330), "stop-asking-menu", dir)
         render(ask.environment(paused).padding(14).frame(width: 640), "stop-asking-window", dir)
 
+        // This Mac's disk is nearly full.
+        for (level, refused) in [("full", "1766400000"), ("low", "null")] {
+            let m = AppModel(preview: .unlocked)
+            m.vaults = [vault]
+            m.mountpoint = "/Users/you/LockTight"
+            m.status = sampleStatus(job: "null", lastJob: "null", staged: 9)
+            m.status?.disk = decode(#"{"free":\#(level == "full" ? 4_831_838_208 : 8_160_437_862),"reserve":5368709120,"level":"\#(level)","refused_at":\#(refused)}"#)
+            render(MainWindow().environment(m).frame(width: 900, height: 620), "window-disk-\(level)", dir)
+            render(MenuContent().environment(m), "menu-disk-\(level)", dir)
+        }
+
         let setup = AppModel(preview: .setup)
         setup.banner = Banner(text: "Google sign-in was cancelled.", isError: true)
 
