@@ -51,6 +51,16 @@ pub enum Error {
     Stale(String),
     #[error("Google Drive authorization required: {0}")]
     Auth(String),
+    /// Google no longer accepts this Mac's sign-in (it expired or was withdrawn). Uploads that
+    /// can be paused wait for a new sign-in; everything else stops with this.
+    #[error("Google signed LockTight out on this Mac. Sign in with Google again to continue")]
+    SignedOut,
+    /// The storage provider has no room for what is being uploaded.
+    #[error("{0}")]
+    NoRoom(String),
+    /// The provider no longer knows an upload that was under way. That object is sent again.
+    #[error("the storage provider dropped an unfinished upload: {0}")]
+    UploadLost(String),
     #[error("operation cancelled")]
     Cancelled,
     /// Something on this Mac or in storage has a format this build does not know.

@@ -157,6 +157,12 @@ public struct BackupProgress: Codable, Equatable, Sendable {
     public let pausing: Bool?
     public let paused: Bool?
     public let stopping: Bool?
+    /// Waiting for a lost Internet connection, since this Unix time.
+    public let offlineSince: Int64?
+    /// Waiting for someone to sign in with Google again.
+    public let needsSignIn: Bool?
+
+    public var wait: TransferWait? { TransferWait(offlineSince: offlineSince, needsSignIn: needsSignIn) }
 
     public var transferState: TransferState {
         TransferState(canPause: canPause ?? false, pausing: pausing ?? false,
@@ -292,7 +298,7 @@ extension CLIResult {
 
     /// The last JSON object printed (the command's result), decoded.
     public func lastJSON<T: Decodable>(_ type: T.Type) throws -> T {
-        guard status == 0 else { throw LTError.cli(errorMessage) }
+        guard status == 0 else { throw failure }
         let text = String(decoding: stdout, as: UTF8.self)
         guard let line = text.split(separator: "\n").last(where: {
             $0.hasPrefix("{") && !$0.contains("\"event\":")

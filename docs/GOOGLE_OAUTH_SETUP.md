@@ -37,8 +37,8 @@ Go to **Google Auth Platform** (older consoles call it **APIs & Services → OAu
 
    *Testing (simplest, fine to start with):* nothing else to do, as long as your address is in
    **Test users**. Google issues refresh tokens that **expire after 7 days** for External apps in
-   Testing, so about once a week LockTight reports `invalid_grant` and you run
-   `locktight drive login` again. Your vault and data are unaffected.
+   Testing, so about once a week LockTight says **Google signed LockTight out**. Choose **Sign In
+   with Google** in the app, and what waited continues. Your vault and data are unaffected.
 
    *In production (no weekly sign-in):* the **Publish app** button stays greyed out until the
    **Branding** page has an app name, support email, **application home page** and
@@ -47,8 +47,8 @@ Go to **Google Auth Platform** (older consoles call it **APIs & Services → OAu
    domain you own. Do **not** upload a logo: with a logo, Google requires verification. Without
    one, and with only the non-sensitive `drive.file` scope, publishing needs no review. You may
    still see an "unverified app" notice when signing in. Choose *Advanced → Go to LockTight*:
-   it is your own app. Tokens issued while in Testing keep their 7-day expiry, so run
-   `locktight drive login` once more after publishing.
+   it is your own app. Tokens issued while in Testing keep their 7-day expiry, so sign in once more
+   after publishing: **Account & Security → Sign In Again…** in the app.
 
 ## 4. Create the Desktop OAuth client
 
@@ -130,14 +130,15 @@ same files.
 ## Revoking access
 
 <https://myaccount.google.com/permissions> → your app → **Remove access**. LockTight then stops
-being able to reach Drive until you run `locktight drive login` again. Your vault data stays in
-Drive.
+being able to reach Drive until you sign in again (**Sign In with Google** in the app, or
+`locktight drive login`). Your vault data stays in Drive.
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `refreshing the Google access token failed (400) … invalid_grant` after a week | The app is in **Testing** (7-day tokens). Run `locktight drive login` again, or publish the app (step 3.4). |
+| *Google signed LockTight out* after a week | The app is in **Testing** (7-day tokens). Choose **Sign In with Google** in the app or run `locktight drive login`, or publish the app (step 3.4). |
+| *this Google account does not hold the LockTight folder this Mac uses* | You chose another Google account in the browser. Sign in again with the one you used before. |
 | *Google hasn't verified this app* on the sign-in page | Expected for your personal client. Choose **Continue** (or *Advanced → Go to LockTight*). |
 | `this is a web client` error on login | You downloaded a *Web application* client. Create a **Desktop app** client. |
 | `recover` says *no LockTight vaults found* | You're signed in with a client from a different Cloud project, or a different Google account. |

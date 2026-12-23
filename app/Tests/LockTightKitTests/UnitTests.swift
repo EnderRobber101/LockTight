@@ -174,6 +174,32 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(r.vaults.first?.backendLabel, "Google Drive")
     }
 
+    func testVaultTitles() throws {
+        let json = #"{"vaults":[{"id":"0b9e92e583e069b9","name":"Family photos","backend":"drive","created_at":1,"default":true,"dir":"/x","quick_unlock":false,"mounted":null},{"id":"5e0a71c4aaaaaaaa","name":null,"backend":"drive","created_at":1,"default":false,"dir":"/y","quick_unlock":false,"mounted":null}]}"#
+        let v = try LT.decoder.decode(VaultsReply.self, from: Data(json.utf8)).vaults
+        XCTAssertEqual(v.map(\.title), ["Family photos", "Vault 5e0a71c4"])
+        XCTAssertEqual(v.map(\.titleWithId), ["Family photos (0b9e92e5)", "Vault 5e0a71c4"])
+    }
+
+    /// Exit status 3 means Google signed LockTight out; the app then shows its sign-in card.
+    func testSignedOutIsToldApart() {
+        let out = CLIResult(status: 3, stdout: Data(), stderr: "error: Google signed LockTight out on this Mac\n")
+        XCTAssertEqual(out.failure, .signedOut("Google signed LockTight out on this Mac"))
+        XCTAssertThrowsError(try out.lastJSON(JSONValue.self)) { XCTAssertEqual($0 as? LTError, out.failure) }
+        let other = CLIResult(status: 1, stdout: Data(), stderr: "error: wrong passphrase\n")
+        XCTAssertEqual(other.failure, .cli("wrong passphrase"))
+    }
+
+    func testWhatARunningUploadWaitsFor() throws {
+        XCTAssertNil(TransferWait(offlineSince: nil, needsSignIn: nil))
+        XCTAssertNil(TransferWait(offlineSince: nil, needsSignIn: false))
+        XCTAssertEqual(TransferWait(offlineSince: 100, needsSignIn: false),
+                       .internet(since: Date(timeIntervalSince1970: 100)))
+        XCTAssertEqual(TransferWait(offlineSince: 100, needsSignIn: true), .signIn)
+        let line = #"{"event":"progress","phase":"uploading","bytes_read":1,"total_bytes":2,"bytes_uploaded":1,"bytes_downloaded":0,"files_done":0,"total_files":1,"can_pause":true,"pausing":false,"paused":false,"stopping":false,"offline_since":null,"needs_sign_in":true}"#
+        XCTAssertEqual(BackupProgress.parse(line)?.wait, .signIn)
+    }
+
     func testMountEvents() {
         XCTAssertEqual(MountEvent.parse(#"{"event":"mounted","mountpoint":"/m","socket":"/s","pid":42}"#),
                        .mounted(mountpoint: "/m", socket: "/s", pid: 42))

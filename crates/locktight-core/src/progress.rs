@@ -1,6 +1,7 @@
 //! Lock-free progress counters shared between the engine and a UI, and the pause and stop
 //! switch of a running upload.
 
+use crate::backend::RetryPolicy;
 use crate::error::{Error, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,12 +195,13 @@ impl JobControl {
         }
     }
 
-    /// Run `f` to its end even if the job is stopped, unless the connection is lost: giving up
+    /// Run `f` to its end even if the job is stopped, unless storage is out of reach (no
+    /// connection, or Google refuses the sign-in): giving up
     /// on the last piece of a file, or on the vault's lock, could leave it behind in storage.
     pub async fn unless_stopped_offline<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
         let give_up = async {
             self.stopped().await;
-            while crate::backend::offline_since().is_none() {
+            while !crate::backend::cut_off() {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
         };
@@ -226,6 +228,17 @@ impl JobControl {
             if closed {
                 return Ok(());
             }
+        }
+    }
+
+    /// `policy` for a step of this job. While the job can be stopped by a person, it waits for
+    /// a lost connection or a new Google sign-in as long as it takes, and then goes on where
+    /// it was; otherwise it gives up when `policy` says so.
+    pub fn policy(&self, policy: RetryPolicy) -> RetryPolicy {
+        if self.is_open() {
+            policy.patient()
+        } else {
+            policy
         }
     }
 

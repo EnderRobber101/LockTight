@@ -89,6 +89,10 @@ pub enum Request {
         #[serde(default)]
         set: Option<String>,
     },
+    /// Name the vault (an empty name takes it away).
+    Name {
+        set: String,
+    },
     /// Change this Mac's passphrase (the current one is checked first).
     Passwd {
         current: String,

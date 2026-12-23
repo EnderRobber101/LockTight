@@ -5,10 +5,10 @@
 //! catalog commit that switches to the new objects, then delete what the commit made obsolete
 //! (queued in `pending_deletes`, removed once the snapshot is on the backend).
 
-use crate::backend::{ObjectInfo, finish_with_retry, retry, send_piece};
+use crate::backend::{ObjectInfo, ObjectSource, retry, send_object};
 use crate::catalog::*;
 use crate::error::{Error, Result};
-use crate::format::{BlobHeader, UploadChunk, decrypt_frames};
+use crate::format::{BlobHeader, decrypt_frames};
 use crate::names::ObjectName;
 use crate::parity::{ParityFiles, ParityIdx, ParityTxn, StripeKey, mask_xor, parity_key};
 use crate::preflight::fmt_bytes;
@@ -88,6 +88,28 @@ pub struct ParityStatus {
     pub protected_blobs: u64,
     pub parity_objects: u64,
     pub unprotected_sealed: u64,
+}
+
+/// A parity file on this Mac, masked and hashed as it is uploaded.
+struct ParityFile {
+    file: std::fs::File,
+    key: crate::crypto::SecretKey32,
+    /// Of the bytes as they are stored.
+    sha512: Sha512,
+}
+
+#[async_trait::async_trait]
+impl ObjectSource for ParityFile {
+    async fn read(&mut self, offset: u64, n: usize) -> Result<Bytes> {
+        if offset == 0 {
+            self.sha512 = Sha512::new();
+        }
+        let mut buf = vec![0u8; n];
+        self.file.read_exact_at(&mut buf, offset)?;
+        mask_xor(&self.key, offset, &mut buf);
+        self.sha512.update(&buf);
+        Ok(Bytes::from(buf))
+    }
 }
 
 impl Vault {
@@ -448,34 +470,22 @@ impl Vault {
         let id = self.keys.names().new_parity_id();
         let key = parity_key(&self.keys, &id);
         let size = self.geometry.blob_size;
-        let policy = self.settings.retry;
-        let ctl = &self.progress.control;
-        ctl.checkpoint().await?;
-        let mut up = ctl
-            .unless_stopped(retry(&policy, "begin parity upload", || {
-                self.backend.begin_blob(&id, size)
-            }))
-            .await?;
-        let f = std::fs::File::open(path)?;
-        let mut h = Sha512::new();
-        let step = self.settings.upload_chunk as u64;
-        let mut off = 0u64;
-        while off < size {
-            let len = step.min(size - off) as usize;
-            let mut buf = vec![0u8; len];
-            f.read_exact_at(&mut buf, off)?;
-            mask_xor(&key, off, &mut buf);
-            h.update(&buf);
-            let chunk = UploadChunk {
-                offset: off,
-                last: off + len as u64 == size,
-                data: Bytes::from(buf),
-            };
-            send_piece(&policy, &mut up, &chunk, &self.progress).await?;
-            off += len as u64;
-        }
-        let drive_id = finish_with_retry(&policy, &mut up).await?;
-        Ok((id, drive_id, h.finalize().into()))
+        let mut source = ParityFile {
+            file: std::fs::File::open(path)?,
+            key,
+            sha512: Sha512::new(),
+        };
+        let drive_id = send_object(
+            &self.backend,
+            &self.upload_retry(),
+            &id,
+            size,
+            self.settings.upload_chunk,
+            &self.progress,
+            &mut source,
+        )
+        .await?;
+        Ok((id, drive_id, source.sha512.finalize().into()))
     }
 
     /// Upload the parity of every stripe the transaction changed (and that still holds data),

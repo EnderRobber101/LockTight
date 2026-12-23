@@ -199,7 +199,7 @@ struct BackupStatusView: View {
 
     var body: some View {
         Group {
-            Page(title: "Backups", symbol: Section.backups.symbol, tint: Section.backups.tint) {
+            Page(title: "Backups", symbol: Section.backups.symbol, tint: Section.backups.tint, showsSignIn: true) {
                 if let s = backups.status {
                     if s.needsKeyCheck {
                         KeyCheckCard(status: s)
@@ -322,6 +322,7 @@ struct BackupStatusView: View {
                         } else {
                             ProgressView().progressViewStyle(.linear)
                         }
+                        if let w = backups.progress?.wait { TransferWaitLabel(wait: w, patient: true) }
                         Text(backups.progress?.detail ?? "Starting…")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }

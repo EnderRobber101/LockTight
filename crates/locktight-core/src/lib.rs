@@ -32,6 +32,7 @@ pub mod stable;
 pub mod storage;
 pub mod stripes;
 pub mod vault;
+pub mod vault_name;
 pub mod vaultfile;
 pub mod write_gate;
 pub mod writer;

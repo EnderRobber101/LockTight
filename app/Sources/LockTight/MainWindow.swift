@@ -47,6 +47,7 @@ struct MainWindow: View {
             if model.phase == .locking {
                 ProgressView("Locking…")
             } else {
+                SignInCard().frame(width: 420)
                 UnlockForm().frame(width: 320)
                 Button("Create or Recover Another Vault…") {
                     model.banner = nil
@@ -183,6 +184,7 @@ struct OverviewView: View {
         if let v = model.vault {
             Card("Unlocked", symbol: "lock.open.fill", tint: .mint) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
+                    if let n = v.name { InfoRow(label: "Vault") { Text(n).textSelection(.enabled) } }
                     InfoRow(label: "Stored on") { Text(v.backendLabel) }
                     if let mp = model.mountpoint {
                         InfoRow(label: "In Finder") { Text(mp).textSelection(.enabled) }

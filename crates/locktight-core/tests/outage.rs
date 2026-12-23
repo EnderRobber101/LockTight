@@ -165,6 +165,7 @@ struct Fx {
     root: PathBuf,
     v: Vault,
     line: Arc<Line>,
+    words: String,
 }
 
 /// Retries as in the app, but quick: a lost connection is waited out for `patience`.
@@ -174,17 +175,22 @@ fn policy(patience: Duration) -> RetryPolicy {
         base_delay: Duration::from_millis(2),
         max_delay: Duration::from_millis(20),
         offline_patience: patience,
+        wait_for_sign_in: false,
     }
 }
 
 async fn fixture(patience: Duration) -> Fx {
+    fixture_with(patience, Settings::default().lease_secs).await
+}
+
+async fn fixture_with(patience: Duration, lease_secs: u64) -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     let drive = root.join("drive");
     let home = Home::new(root.join("home")).unwrap();
     let line = Line::new(Arc::new(LocalBackend::new(&drive)));
     let backend: DynBackend = Arc::new(LineBackend(line.clone()));
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -197,6 +203,7 @@ async fn fixture(patience: Duration) -> Fx {
         Settings {
             retry: policy(patience),
             lease_settle: Duration::ZERO,
+            lease_secs,
             upload_chunk: 256 * 1024,
             slice_size: 256 * 1024,
             upload_concurrency: 3,
@@ -212,6 +219,7 @@ async fn fixture(patience: Duration) -> Fx {
         root,
         v,
         line,
+        words: seed.to_words().to_string(),
     }
 }
 
@@ -470,4 +478,87 @@ async fn reads_someone_waits_on_do_not_wait_for_the_connection() {
     assert!(retry(&patient, "busy", busy).await.is_err());
     assert_eq!(tries.load(Ordering::SeqCst), patient.max_attempts as usize);
     assert_eq!(offline_since(), None);
+}
+
+/// An upload in the app (one a person can stop) outlasts any outage: far longer than the
+/// patience of a command, it continues with what was not sent yet and leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_someone_can_stop_waits_out_a_long_outage() {
+    let _turn = SERIAL.lock().await;
+    let mut fx = fixture(Duration::from_millis(100)).await;
+    let src = fx.root.join("src/trip");
+    write_files(&src, 8, 70);
+    let before = fx.v.version();
+    fx.line.cut_after(13, Some(Duration::from_millis(2500)));
+    let plan = fx.v.plan_put(std::slice::from_ref(&src), "/").unwrap();
+    fx.v.progress.control.open();
+    let t = Instant::now();
+    fx.v.execute_put(plan).await.unwrap();
+    fx.v.progress.control.end();
+    assert!(t.elapsed() >= Duration::from_millis(2400), "never waited");
+    assert_eq!(fx.v.version(), before + 1);
+    assert_reads_back(&mut fx.v, "trip", 8, 70).await;
+    let rep = fx.v.verify(true).await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert!(rep.orphan_blobs.is_empty(), "{:?}", rep.orphan_blobs);
+}
+
+/// While an upload waits out an outage its lease runs out, and another Mac takes the vault
+/// over. The upload must then record nothing and remove what it had sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_taken_over_during_an_outage_is_left_alone() {
+    let _turn = SERIAL.lock().await;
+    let mut fx = fixture_with(Duration::from_millis(100), 1).await;
+    let src = fx.root.join("src/trip");
+    write_files(&src, 8, 90);
+    let drive = fx.root.join("drive");
+    let home_b = Home::new(fx.root.join("home-b")).unwrap();
+    let mut b = Vault::recover(
+        &home_b,
+        BackendSpec::Local {
+            path: drive.clone(),
+        },
+        Arc::new(LocalBackend::new(&drive)),
+        &fx.words,
+        b"pw-b",
+        KdfParams::INSECURE_FAST,
+        Settings {
+            retry: RetryPolicy::fast(),
+            lease_settle: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    fx.line.cut_after(13, None);
+    let plan = fx.v.plan_put(std::slice::from_ref(&src), "/").unwrap();
+    fx.v.progress.control.open();
+    let line = fx.line.clone();
+    let done = AtomicBool::new(false);
+    let upload = async {
+        let r = tokio::time::timeout(Duration::from_secs(30), fx.v.execute_put(plan)).await;
+        done.store(true, Ordering::SeqCst);
+        r.expect("the upload never ended")
+    };
+    let (r, theirs) = tokio::join!(upload, async {
+        while !line.down.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!done.load(Ordering::SeqCst));
+        let plan = b.plan_takeover().await.unwrap();
+        b.take_over_writer(plan.token, true).await.unwrap();
+        line.restore();
+        b.version()
+    });
+    fx.v.progress.control.end();
+    let e = r.unwrap_err();
+    assert!(matches!(e, Error::Locked(_)), "{e}");
+    // The other Mac's vault is untouched, and none of the upload's files stay behind.
+    b.sync_down(false).await.unwrap();
+    assert_eq!(b.version(), theirs);
+    let rep = b.verify(true).await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert!(rep.orphan_blobs.is_empty(), "{:?}", rep.orphan_blobs);
 }

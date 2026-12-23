@@ -213,6 +213,16 @@ expect "ls --deleted still lists it" has "pic2.raw"
 lt undelete /photos/pic2.raw
 expect "undelete brings it back bit-exact" all_match
 
+scenario "vault name"
+lt name
+expect "a vault starts without a name" has "no name"
+lt name "LTMARKER-7f3a holiday vault"
+expect "it can be named" has "LTMARKER-7f3a holiday vault"
+env -u LOCKTIGHT_PASSPHRASE "$LT" vaults >"$OUT" 2>&1
+expect "the vault list shows the name without unlocking" has "LTMARKER-7f3a holiday vault"
+lt name "$(printf 'two\nlines')"
+expect "a name of two lines is refused" rc_fail
+
 scenario "gc and defrag"
 cp "$SRC/photos/pic.raw" "$W/pic-copy.raw"
 lt put "$W/pic-copy.raw" --to /photos -y
@@ -265,11 +275,49 @@ expect "changed back" rc_ok
 scenario "a second Mac recovers from the 24 words alone"
 LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
 expect "recover" rc_ok
+LOCKTIGHT_HOME="$W/home2" lt vaults
+expect "the vault's name came with it" has "LTMARKER-7f3a holiday vault"
 expect "the second Mac reads every file bit-exact" env LOCKTIGHT_HOME="$W/home2" bash -c "$(declare -f all_match); LT='$LT' W='$W' all_match"
 WRONG_WORDS=$(echo "$WORDS" | awk '{ $5 = ($5 == "abandon" ? "ability" : "abandon"); print }')
 LOCKTIGHT_HOME="$W/home3" LOCKTIGHT_RECOVERY_WORDS="$WRONG_WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
 expect "one wrong word is refused" rc_fail
 rm -rf "$W/home2" "$W/home3"
+
+scenario "Google signs LockTight out"
+# A stand-in for Google's sign-in server that refuses every sign-in, as Google does after 7 days.
+python3 -I -c 'import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        b = b"{\"error\": \"invalid_grant\"}"
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_port))
+s.serve_forever()' "$W/port" &
+SRV=$!
+for _ in $(seq 50); do [ -s "$W/port" ] && break; sleep 0.1; done
+mkdir -p "$W/home4/drive"
+echo '{"client_id": "test.apps.googleusercontent.com", "client_secret": "test"}' >"$W/home4/drive/oauth_client.json"
+# signed_out ARGS...: run locktight there with a sign-in that Google refuses
+signed_out() {
+    LOCKTIGHT_HOME="$W/home4" LOCKTIGHT_TOKEN_FILE="$W/token" \
+        LOCKTIGHT_DRIVE_TOKEN_URL="http://127.0.0.1:$(cat "$W/port")/token" lt "$@"
+}
+signed_out drive space
+expect "without a sign-in the command ends with status 3, which the app looks for" [ "$RC" = 3 ]
+echo "expired-token" >"$W/token"
+signed_out drive space
+expect "a refused sign-in ends with status 3 too" [ "$RC" = 3 ]
+expect "and says what to do in plain words" has "Sign in with Google again"
+signed_out --json drive status --verify
+expect "the app's check reports it" has '"signed_in":false'
+kill "$SRV" 2>/dev/null
+wait "$SRV" 2>/dev/null
+rm -rf "$W/home4"
 
 save_clean
 

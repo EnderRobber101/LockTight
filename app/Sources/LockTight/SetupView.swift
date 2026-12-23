@@ -21,6 +21,7 @@ struct SetupView: View {
     @State private var backend = "drive"
     @State private var signIn: CLITask?
     @State private var working = false
+    @State private var vaultName = ""
     @State private var passphrase = ""
     @State private var confirmPassphrase = ""
     @State private var wordsText = ""
@@ -153,7 +154,8 @@ struct SetupView: View {
 
     var chooseStep: some View {
         Page(title: model.addingVault ? "Add Another Vault" : "Set Up This Mac",
-             subtitle: backend == "drive" ? "Google Drive is connected." : "Using the folder \(backend.dropFirst(6)).") {
+             subtitle: backend == "drive" ? "Google Drive is connected." : "Using the folder \(backend.dropFirst(6)).",
+             showsSignIn: backend == "drive") {
             HStack(alignment: .top, spacing: 16) {
                 choice("Create a New Vault", "plus.circle",
                        "Start fresh. You'll get a 24-word recovery kit to print or write down.") { step = .create }
@@ -208,13 +210,16 @@ struct SetupView: View {
 
     var createStep: some View {
         Page(title: "Create a New Vault",
-             subtitle: "Choose a passphrase. Next you'll see your recovery kit: the only way to open the vault on another Mac.") {
+             subtitle: "Choose a passphrase. Next you'll see your recovery kit: the only way to open the vault on another Mac.",
+             showsSignIn: true) {
+            VaultNameField(name: $vaultName).frame(maxWidth: 420)
             passphraseFields
             HStack {
                 Button("Back") { step = .choose }
                 Button("Create Vault") { Task { await create() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(working || passphraseProblem(passphrase, confirm: confirmPassphrase) != nil)
+                    .disabled(working || vaultName.count > VaultEntry.maxName
+                        || passphraseProblem(passphrase, confirm: confirmPassphrase) != nil)
                 if working { ProgressView().controlSize(.small) }
             }
         }
@@ -224,7 +229,7 @@ struct SetupView: View {
         working = true
         defer { working = false }
         do {
-            kit = try await model.createVault(backend: backend, passphrase: passphrase)
+            kit = try await model.createVault(backend: backend, name: vaultName, passphrase: passphrase)
             wroteDown = false
             step = .kit
         } catch {
@@ -236,7 +241,8 @@ struct SetupView: View {
 
     var recoverStep: some View {
         Page(title: "Recover with Your Recovery Kit",
-             subtitle: "Type or paste your 24 words. LockTight finds your vault on Drive from the words alone.") {
+             subtitle: "Type or paste your 24 words. LockTight finds your vault on Drive from the words alone.",
+             showsSignIn: true) {
             TextEditor(text: $wordsText)
                 .font(.body.monospaced())
                 .frame(maxWidth: 520, minHeight: 90, maxHeight: 120)

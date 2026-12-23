@@ -17,7 +17,9 @@
 //! The packer is synchronous (it runs on a blocking thread) and spawns async upload tasks on the
 //! tokio runtime, one per blob, bounded by a semaphore.
 
-use crate::backend::{DynBackend, RetryPolicy, delete_unfinished, retry, send_piece};
+use crate::backend::{
+    DynBackend, ObjectSource, RetryPolicy, delete_unfinished, retry, send_object, send_piece,
+};
 use crate::catalog::Compression;
 use crate::consts::*;
 use crate::crypto::VaultKeys;
@@ -121,7 +123,8 @@ pub struct PackerConfig {
     pub zstd_level: i32,
     pub retry: RetryPolicy,
     /// Folder where finished blobs (ciphertext) wait for their upload, so several upload at
-    /// once. `None`: stream each blob straight from RAM (one upload at a time in practice).
+    /// once and a blob whose upload was lost can be sent again. `None`: stream each blob
+    /// straight from RAM (one upload at a time in practice).
     pub spool: Option<PathBuf>,
     /// Folder for a clone of a file that changed while it was being read (see `stable`).
     pub clones: Option<PathBuf>,
@@ -289,9 +292,6 @@ impl Packer {
         let n = cfg.upload_concurrency.max(1);
         let sem = Arc::new(Semaphore::new(n));
         let mut cfg = cfg;
-        if n == 1 {
-            cfg.spool = None;
-        }
         if let Some(d) = &cfg.spool {
             // Leftovers of an interrupted run (the vault's write lock makes this the only
             // packer using the folder).
@@ -882,32 +882,38 @@ async fn upload_spooled(
     chunk: usize,
     progress: Arc<Progress>,
 ) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-    let mut f = tokio::fs::File::open(path).await?;
+    let f = tokio::fs::File::open(path).await?;
     let len = f.metadata().await?.len();
     if len != total {
         return Err(Error::Backend(format!(
             "spooled blob is {len} bytes, expected {total}"
         )));
     }
-    let mut up = begin(&backend, &policy, &blob_id, total, &progress).await?;
-    let mut off = 0u64;
-    while off < total {
-        let n = chunk.min((total - off) as usize);
-        let mut buf = vec![0u8; n];
-        if let Err(e) = f.read_exact(&mut buf).await {
-            up.abort().await;
-            return Err(e.into());
+    send_object(
+        &backend,
+        &policy,
+        &blob_id,
+        total,
+        chunk,
+        &progress,
+        &mut SpoolFile(f),
+    )
+    .await
+}
+
+struct SpoolFile(tokio::fs::File);
+
+#[async_trait::async_trait]
+impl ObjectSource for SpoolFile {
+    async fn read(&mut self, offset: u64, n: usize) -> Result<bytes::Bytes> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if offset == 0 {
+            self.0.rewind().await?;
         }
-        let c = UploadChunk {
-            offset: off,
-            data: buf.into(),
-            last: off + n as u64 == total,
-        };
-        send_piece(&policy, &mut up, &c, &progress).await?;
-        off += n as u64;
+        let mut buf = vec![0u8; n];
+        self.0.read_exact(&mut buf).await?;
+        Ok(buf.into())
     }
-    crate::backend::finish_with_retry(&policy, &mut up).await
 }
 
 /// Start a blob upload, once the job is not paused.
@@ -982,6 +988,8 @@ fn copy_err(e: &Error) -> Error {
         Error::Network(m) => Error::Network(m.clone()),
         Error::Transient(m) => Error::Transient(m.clone()),
         Error::Auth(m) => Error::Auth(m.clone()),
+        Error::NoRoom(m) => Error::NoRoom(m.clone()),
+        Error::SignedOut => Error::SignedOut,
         Error::Cancelled => Error::Cancelled,
         other => Error::Backend(other.to_string()),
     }

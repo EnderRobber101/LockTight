@@ -490,7 +490,8 @@ struct BackupsPage: View {
 struct SecurityView: View {
     @Environment(AppModel.self) private var model
     @State private var drive: DriveStatus?
-    @State private var signIn: CLITask?
+    @State private var vaultName = ""
+    @State private var renaming = false
     @State private var changing = false
     @State private var current = ""
     @State private var newPass = ""
@@ -513,6 +514,7 @@ struct SecurityView: View {
         Page(.security, subtitle: "Who can open this vault, and how it protects itself.") {
             Group {
                 VStack(alignment: .leading, spacing: 14) {
+                    nameCard
                     accountCard
                     WriterCard()
                     passphraseCard
@@ -524,24 +526,50 @@ struct SecurityView: View {
             }
         }
         .task {
+            vaultName = model.vault?.name ?? ""
             if isDrive { drive = await model.driveStatus() }
             await loadParity()
+        }
+        .onChange(of: model.signInTask == nil) { _, ended in
+            if ended && isDrive { Task { drive = await model.driveStatus() } }
         }
         .sheet(isPresented: $deleting) {
             if let v = model.vault { DeleteVaultSheet(vault: v, shown: $deleting) }
         }
     }
 
+    var nameCard: some View {
+        Card("Vault name", symbol: "tag.fill", tint: .slate) {
+            HStack(alignment: .top) {
+                VaultNameField(name: $vaultName).frame(maxWidth: 420)
+                Spacer()
+                Button("Save") {
+                    Task {
+                        renaming = true
+                        await model.renameVault(newName)
+                        vaultName = model.vault?.name ?? ""
+                        renaming = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(renaming || model.jobRunning || model.status?.readOnly == true
+                    || newName.count > VaultEntry.maxName || newName == model.vault?.name ?? "")
+            }
+        }
+    }
+
+    private var newName: String { vaultName.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var accountCard: some View {
         Card(isDrive ? "Google account" : "Storage", symbol: isDrive ? "person.crop.circle.fill" : "folder.fill",
              tint: .sky) {
             if isDrive {
                 if let d = drive {
-                    if d.signedIn {
+                    if d.signedIn && !model.googleSignedOut {
                         Label("Signed in. LockTight can see only the files it created.", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(Tint.mint.base)
                     } else {
-                        Label("Signed out. Sign in again so LockTight can reach the vault.", systemImage: "exclamationmark.circle.fill")
+                        Label("Signed out. Uploads wait until you sign in again. Nothing is lost.", systemImage: "exclamationmark.circle.fill")
                             .foregroundStyle(Tint.rose.base)
                     }
                 } else {
@@ -551,14 +579,18 @@ struct SecurityView: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    if signIn != nil {
+                    if let signIn = model.signInTask {
                         ProgressView().controlSize(.small)
                         Text("Finish signing in in your browser…").foregroundStyle(.secondary)
                         Spacer()
-                        Button("Cancel") { signIn?.cancel() }
+                        Button("Cancel") { signIn.cancel() }
+                    } else if model.googleSignedOut || drive?.signedIn == false {
+                        Spacer()
+                        Button("Sign In with Google") { model.signInWithGoogle() }
+                            .buttonStyle(.borderedProminent)
                     } else {
                         Spacer()
-                        Button(drive?.signedIn == false ? "Sign In with Google…" : "Sign In Again…") { runLogin() }
+                        Button("Sign In Again…") { model.signInWithGoogle() }
                     }
                 }
             } else {
@@ -674,22 +706,6 @@ struct SecurityView: View {
         }
     }
 
-    func runLogin() {
-        guard let cli = model.cli else { return }
-        let t = CLITask(cli: cli, args: ["drive", "login"])
-        signIn = t
-        Task {
-            do {
-                let r = try await t.run()
-                if r.status != 0 { model.show(r.errorMessage, error: true) }
-            } catch {
-                model.show(error)
-            }
-            signIn = nil
-            drive = await model.driveStatus()
-        }
-    }
-
     func resetPassphrase() {
         changing = false
         current = ""
@@ -752,8 +768,8 @@ struct DeleteVaultSheet: View {
                 Text("Delete this vault?").font(.title3.weight(.semibold))
             }
             Text(vault.backend == "drive"
-                ? "Every file of vault \(vault.shortId) moves to your Google Drive trash. Google keeps trashed files for 30 days, then deletes them for good. This Mac forgets the vault, and other Macs can no longer open it."
-                : "Every file of vault \(vault.shortId) in \(vault.backendLabel) moves to the trash, and this Mac forgets the vault.")
+                ? "Every file of \(vault.titleWithId) moves to your Google Drive trash. Google keeps trashed files for 30 days, then deletes them for good. This Mac forgets the vault, and other Macs can no longer open it."
+                : "Every file of \(vault.titleWithId) in \(vault.backendLabel) moves to the trash, and this Mac forgets the vault.")
                 .fixedSize(horizontal: false, vertical: true)
             Text("LockTight locks first. Type **\(vault.shortId)** and your passphrase to confirm.")
                 .fixedSize(horizontal: false, vertical: true)

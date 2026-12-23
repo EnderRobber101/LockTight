@@ -32,6 +32,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 cp "$BIN_DIR/LockTight" "$APP/Contents/MacOS/LockTight"
 cp "$ROOT/target/$CONFIG/locktight" "$APP/Contents/Helpers/locktight"
 cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 
 VERSION=$("$ROOT/target/$CONFIG/locktight" --version | awk '{print $2}')
 cat > "$APP/Contents/Info.plist" <<PLIST

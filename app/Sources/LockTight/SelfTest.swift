@@ -15,11 +15,15 @@ enum SelfTest {
             exit(2)
         }
         let passphrase = readLine() ?? ""
+        setvbuf(stdout, nil, _IOLBF, 0) // show each step at once, also in a log
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         Task { @MainActor in
-            let upload = ProcessInfo.processInfo.environment["LOCKTIGHT_SELFTEST"] == "upload"
-            let ok = upload ? await uploadSteps(passphrase: passphrase) : await steps(passphrase: passphrase)
+            let ok = switch ProcessInfo.processInfo.environment["LOCKTIGHT_SELFTEST"] {
+            case "upload": await uploadSteps(passphrase: passphrase)
+            case "signin": await signInSteps(passphrase: passphrase)
+            default: await steps(passphrase: passphrase)
+            }
             exit(ok ? 0 : 1)
         }
         // Keep the main thread running the main queue, as the app does.
@@ -143,6 +147,65 @@ enum SelfTest {
         check(model.vault?.id == first, "switching back opens the first vault with its own passphrase")
         await model.lock()
         _ = await wait("the first vault to lock") { model.phase == .locked }
+    }
+
+    /// `LOCKTIGHT_SELFTEST=signin`: Google has signed LockTight out, and a Finder change is due for
+    /// upload. scripts/app-signin-test.sh stands in for Google, the browser and the storage.
+    static func signInSteps(passphrase: String) async -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        guard let account = env["LOCKTIGHT_SELFTEST_ACCOUNT"], let storage = env["LOCKTIGHT_SELFTEST_STORAGE"] else {
+            check(false, "the script set up the stand-ins")
+            return false
+        }
+        let fm = FileManager.default
+        func storageWritable(_ yes: Bool) {
+            try? fm.setAttributes([.posixPermissions: yes ? 0o700 : 0o500], ofItemAtPath: storage)
+        }
+        defer { storageWritable(true) }
+        let name = "locktight-selftest-\(getpid())"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.set(1000.0, forKey: "autoUploadConfiguredAt")
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        await model.start()
+        check(model.googleSignedOut, "the app notices at launch that Google signed it out")
+        await model.unlock(passphrase: passphrase)
+        guard await wait("unlocking", { model.phase == .unlocked && model.status != nil }) else { return false }
+        await model.poll()
+        check(model.googleSignedOut && model.autoUploadDue && !model.jobRunning
+              && model.autoUploadWaiting?.contains("sign in with Google") == true,
+              "a due automatic upload waits for the sign-in and says so")
+
+        // The person picks another Google account in the browser.
+        try? "other".write(toFile: account, atomically: true, encoding: .utf8)
+        model.signInWithGoogle()
+        _ = await wait("the wrong account to be refused", timeout: 30) { model.signInTask == nil }
+        check(model.googleSignedOut && model.banner?.isError == true
+              && model.banner?.text.contains("account you used before") == true,
+              "another Google account is refused with a clear message")
+
+        // The right account, but this upload fails for another reason.
+        storageWritable(false)
+        try? "mine".write(toFile: account, atomically: true, encoding: .utf8)
+        let handled = model.settings.autoUploadHandledThrough
+        model.signInWithGoogle()
+        _ = await wait("signing in", timeout: 30) { model.signInTask == nil }
+        check(!model.googleSignedOut, "signing in from the app works")
+        _ = await wait("the upload to fail", timeout: 60) {
+            !model.jobRunning && model.autoUploadWaiting?.contains("the last try failed") == true
+        }
+        check(model.autoUploadDue && model.settings.autoUploadHandledThrough == handled && model.status?.stagedItems ?? 0 > 0,
+              "the waiting upload starts by itself; when it fails it stays due and nothing is lost")
+
+        storageWritable(true)
+        model.signInWithGoogle()
+        _ = await wait("the next try", timeout: 60) { model.status?.stagedItems == 0 && !model.jobRunning && !model.autoUploadDue }
+        check(!model.autoUploadDue && model.autoUploadWaiting == nil, "the next try uploads it")
+        await model.lock()
+        _ = await wait("locking") { model.phase == .locked }
+        print(failures == 0 ? "PASS: sign-in self-test" : "FAIL: \(failures) step(s) failed")
+        return failures == 0
     }
 
     /// `LOCKTIGHT_SELFTEST=upload`: a Finder change waits in the vault and an upload time has

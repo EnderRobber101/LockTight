@@ -6,7 +6,8 @@ exclude = ["vendor/nfsserve"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "UNLICENSED"
+# Apache 2.0 with the Commons Clause. It has no short SPDX name, so the file is named instead.
+license-file = "LICENSE"
 
 [profile.release]
 lto = "thin"

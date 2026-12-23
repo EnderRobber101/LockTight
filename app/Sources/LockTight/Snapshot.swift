@@ -14,7 +14,7 @@ enum Snapshot {
 
         let vault = VaultEntry(id: "0b9e92e583e069b9a4834a34f97b80ca", backend: "drive",
                                createdAt: 0, isDefault: true, dir: "/tmp", quickUnlock: true,
-                               mounted: nil)
+                               mounted: nil, name: "Family photos")
 
         let locked = AppModel(preview: .locked)
         locked.vaults = [vault]
@@ -39,6 +39,25 @@ enum Snapshot {
              "warning":{"level":"low","message":"Google Drive is getting full: 1.30 GiB of 15.00 GiB left. Emptying the Drive trash frees 800.00 MiB."}}
             """)
         unlocked.storageUpdated = Date().addingTimeInterval(-120)
+
+        // Google signed LockTight out: locked, and in the middle of an upload.
+        let outLocked = AppModel(preview: .locked)
+        outLocked.vaults = [vault]
+        outLocked.googleSignedOut = true
+        render(MenuContent().environment(outLocked), "menu-signed-out", dir)
+        render(MainWindow().environment(outLocked).frame(width: 900, height: 620), "main-signed-out-locked", dir)
+        let outUploading = AppModel(preview: .unlocked)
+        outUploading.vaults = [vault]
+        outUploading.mountpoint = "/Users/you/LockTight"
+        outUploading.googleSignedOut = true
+        outUploading.status = sampleStatus(job: """
+            {"kind":"commit","started":0,"phase":"uploading","bytes_read":734003200,
+             "bytes_uploaded":536870912,"bytes_downloaded":0,"total_bytes":1258291200,
+             "files_done":41,"total_files":96,"pausing":false,"can_pause":true,"paused":false,"stopping":false,
+             "needs_sign_in":true}
+            """, lastJob: "null", staged: 3)
+        render(MenuContent().environment(outUploading), "menu-signed-out-upload", dir)
+        render(OverviewView().environment(outUploading).frame(width: 760, height: 900), "overview-signed-out", dir)
 
         let checked = AppModel(preview: .unlocked)
         checked.vaults = [vault]

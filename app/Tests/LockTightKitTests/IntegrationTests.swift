@@ -94,7 +94,7 @@ final class IntegrationTests: XCTestCase {
 
     func testAppFlowEndToEnd() async throws {
         // 1. Create a vault the way the setup screen does.
-        let initArgs = ["init", "--backend", "local:\(root.appendingPathComponent("drive").path)",
+        let initArgs = ["init", "--name=-Family photos", "--backend", "local:\(root.appendingPathComponent("drive").path)",
                         "--blob-size", "4MiB", "--kdf-memory-mib", "8", "--parity", "4+1"]
         let created = try await cli.json(InitReply.self, initArgs, secrets: ["NEW_PASSPHRASE": "Correct-Horse-Battery!"])
         XCTAssertEqual(created.wordList.count, 24)
@@ -103,6 +103,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(vaults.map(\.id), [created.vaultId])
         XCTAssertEqual(vaults.first?.quickUnlock, false)
         XCTAssertNil(vaults.first?.mounted)
+        XCTAssertEqual(vaults.first?.title, "-Family photos")
 
         // 2. A wrong passphrase fails before mounting, with the CLI's message.
         do {
@@ -199,6 +200,23 @@ final class IntegrationTests: XCTestCase {
         st = try await ctl.send(.status, as: MountStatus.self)
         XCTAssertEqual(st.ssd.cap, 128 << 20)
         XCTAssertEqual(st.ram.cap, 32 << 20)
+
+        // The vault can be renamed while it is open, and lose its name.
+        try await ctl.send(.name("Tax papers"), timeout: 60)
+        var named = try await cli.json(VaultsReply.self, ["vaults"]).vaults
+        XCTAssertEqual(named.first?.name, "Tax papers")
+        do {
+            try await ctl.send(.name("two\nlines"), timeout: 60)
+            XCTFail("a name of two lines must be refused")
+        } catch LTError.control(let m) {
+            XCTAssertTrue(m.contains("one line"), m)
+        }
+        try await ctl.send(.name(""), timeout: 60)
+        named = try await cli.json(VaultsReply.self, ["vaults"]).vaults
+        XCTAssertNil(named.first?.name)
+        XCTAssertEqual(named.first?.title, "Vault \(created.vaultId.prefix(8))")
+        st = try await ctl.send(.status, as: MountStatus.self)
+        XCTAssertNil(st.signedOutSince)
 
         // 9. Full Check: notice first, then run it.
         let notice = try await ctl.send(.checkPlan(), as: CheckPlanReply.self, timeout: 60)

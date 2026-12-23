@@ -14,12 +14,16 @@ item says who has to do it.
 
 ## Before publishing the source code
 
-1. **Choose a license** (owner). The workspace says `UNLICENSED`, which means all rights
-   reserved. Set `license` in `Cargo.toml` and add a `LICENSE` file.
+1. **License: done (2026-12-23).** Apache 2.0 with the Commons Clause, in [LICENSE](../LICENSE).
+   Two things for the owner to settle before publishing:
+   - **The name.** The file names "The LockTight Authors" as the licensor. A real person or
+     company name is clearer if the license ever has to be enforced.
+   - **The wording.** Call the project "source available" and not "open source", because the
+     Commons Clause bars selling.
 2. **Keep the vendored license.** `vendor/nfsserve` is BSD 3-Clause. Its `LICENSE` file and
    copyright lines must stay with the code, and its README lists LockTight's changes.
-3. **Commit the work** (owner decides when). Everything after the first commit (`c9092ac`) is
-   not committed yet.
+3. **Commit the work: done (2026-12-23).** Everything is on the branch `main`.
+   It still has to be merged into `main`, and there is no copy outside this Mac yet.
 4. **Add continuous testing** (optional). A macOS runner can run `cargo test --workspace`,
    `cargo clippy` and `swift test` on every change.
 
@@ -29,7 +33,8 @@ item says who has to do it.
    implement the standards but have not been independently audited. All calls are in
    `crates/locktight-core/src/crypto.rs`. Moving to `aws-lc-rs` needs care with the recovery kit
    (DESIGN.md §20). A security review of the whole design is also worth having.
-2. **Apple Developer ID** (owner). Join the Apple Developer Program and create a Developer ID
+2. **Apple Developer ID** (owner). Skipped for now (2026-12-22): the app will not be in the App
+   Store. Without it people can still open the app, after a warning from macOS. To add it, join the Apple Developer Program and create a Developer ID
    Application certificate. Then the build must:
    - sign the helper and the app with that identity and the hardened runtime
      (`codesign --options runtime`);
@@ -52,7 +57,8 @@ item says who has to do it.
      privacy policy.
 5. **Third-party notices** (developer). The Rust and Swift dependencies' licenses (mostly MIT and
    Apache 2.0) ask for their notices to ship with the app. A tool such as `cargo-about` can
-   collect them into one file for the app bundle.
+   collect them into one file for the app bundle. LockTight's own `LICENSE` is already copied into
+   the app by `scripts/build-app.sh`.
 6. **Version numbers** (developer). The version comes from the workspace (`0.1.0`) and goes into
    the app's `Info.plist`. Raise it for each release.
 
@@ -61,6 +67,8 @@ item says who has to do it.
 These work against the local stand-in for Drive and the fake Drive API, but have not run on the
 real Google Drive yet (DESIGN.md §20 keeps the full list):
 
+- signing in again after Google's own 7-day sign-out, an outage longer than 15 minutes, and an upload
+  refused for lack of room;
 - Clean Up of duplicate files;
 - pausing and stopping a backup (uploads and Finder tags passed on 2026-12-21);
 - most of the developer-review fixes;

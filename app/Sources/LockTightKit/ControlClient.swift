@@ -97,6 +97,13 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
         return r
     }
 
+    /// Name the open vault (an empty name takes it away).
+    public static func name(_ name: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "name")
+        r.set = name
+        return r
+    }
+
     public static func passwd(current: String, new: String) -> ControlRequest {
         var r = ControlRequest(cmd: "passwd")
         r.current = current

@@ -25,10 +25,10 @@ Vault and transfer speed). The mount is tested in-process. Its run through macOS
 is a script you run once ([below](#trying-the-finder-mount)). The app's logic is tested end to end
 against the real CLI; its screens are checked from rendered snapshots and were clicked through.
 
-**If the connection drops:** uploads continue from the last byte Google confirmed. Uploads,
-restores, checks and backups wait up to 15 minutes for the connection to come back, and the app
-says so. After that the job stops without publishing anything half done, and it can simply be run
-again. Opening a file in Finder does not wait: it gives an error after about a minute.
+**If the connection drops:** uploads and backups started in the app wait as long as it takes, say so,
+and continue from the last byte Google confirmed. The same happens when Google asks you to sign in
+again. Restores, checks and commands in Terminal wait up to 15 minutes, then stop without publishing
+anything half done, and can simply be run again. Opening a file in Finder does not wait: it gives an error after about a minute.
 
 **Not ready to publish yet.** The post-quantum libraries are not independently audited, the app
 is signed only for this Mac, and the Google sign-in is in Testing mode.
@@ -92,6 +92,8 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
   for you to review instead. LockTight must be unlocked; a time missed while it was locked, asleep
   or offline is made up at the next chance. **Pause Automatic Uploads** holds them for an hour,
   until tomorrow morning, or until you resume them. Scheduled backups wait too.
+- **Room on Drive:** an upload starts only if Google Drive has room for it plus 1 GiB. Otherwise
+  nothing is sent, and LockTight says how much to free.
 - **Upload:** takes files dropped on it straight from where they are. Nothing is copied to the
   Mac first.
 - **Pause, Resume and Stop** are under the progress bar of every upload and backup, in the window
@@ -176,6 +178,7 @@ anything. `--yes` skips the question (the diff is still printed); `--dry-run` on
 | `init [--backend drive\|local:PATH] [--parity 40+2] [--save-kit FILE]` | Create a vault and print the 24-word recovery kit (`--save-kit` also writes it to a text file) |
 | `recover [--backend …] [--kit-file FILE]` | Set up this Mac from the recovery kit: typed, or read from the kit's text file (the 24 words find the vault) |
 | `storage` | Room left on Google Drive, the vault's size, wasted space, the last Full Check, and a warning when Drive is filling up |
+| `name [NEW]` | Show or change the vault's name (`init --name` sets it from the start). It is encrypted on Drive |
 | `inspect` | Show exactly what Google sees in the `LockTight` folder, and what each file is |
 | `destroy [-y]` | Move all of this vault's files to the Drive trash (restorable for 30 days, then `recover`) and remove it from this Mac |
 | `drive login \| status \| space` | Connect your own Google OAuth client; `space` shows the Google account's storage (free, used, in the trash) |
@@ -266,6 +269,7 @@ The Mac app:
 ```bash
 (cd app && swift test)                 # app logic + an end-to-end run against the real CLI
 scripts/app-plumbing-test.sh           # the CLI and socket features the app uses
+scripts/app-signin-test.sh            # Google's sign-out, seen from the app (needs test tools)
 scripts/build-app.sh && scripts/app-selftest.sh   # the built app's own unlock/status/lock
 app/.build/debug/LockTight --snapshot /tmp/lt-snap   # render every screen to PNG
 ```
@@ -329,3 +333,15 @@ folder mode 0700). The mount adds two folders inside each vault's folder there:
 - `stage/` holds changes not yet uploaded. These are unencrypted, like any file on your Mac. The Drive refresh token is kept in the macOS Keychain.
 
 The app adds `app/` there: the Touch ID unlock key, sealed to this Mac's Secure Enclave.
+
+## License
+
+LockTight is under the [Apache License 2.0 with the Commons Clause](LICENSE).
+- **Allowed:** using it, at home or at work, changing it, and sharing it with or without changes.
+- **Not allowed:** selling it. That includes charging for a product or service, such as hosting or
+  support, whose value comes mostly from LockTight.
+
+This summary is only a guide. The [LICENSE](LICENSE) file is what counts.
+
+Because of the rule against selling, LockTight is "source available" and not "open source".
+`vendor/nfsserve` keeps its own BSD 3-Clause license.

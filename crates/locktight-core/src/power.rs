@@ -1,7 +1,7 @@
 //! Keep the Mac awake while a job runs.
 //!
 //! An idle Mac goes to sleep after a few minutes, which would stop an upload that takes hours.
-//! While at least one job runs (and is not paused), macOS is asked not to sleep from idleness.
+//! While at least one job runs (and is not paused, or long offline), macOS is asked not to sleep from idleness.
 //! The display may still turn off, and closing the lid or choosing Sleep still works.
 
 use std::sync::Mutex;
@@ -10,18 +10,21 @@ use std::sync::Mutex;
 struct State {
     jobs: usize,
     paused: bool,
+    /// Waiting for the Internet, or for a Google sign-in, for so long that sleep is fine.
+    waiting: bool,
     held: Option<u32>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     jobs: 0,
     paused: false,
+    waiting: false,
     held: None,
 });
 
 impl State {
     fn apply(&mut self) {
-        let want = self.jobs > 0 && !self.paused;
+        let want = self.jobs > 0 && !self.paused && !self.waiting;
         if want && self.held.is_none() {
             self.held = sys::hold();
         } else if !want && let Some(id) = self.held.take() {
@@ -53,6 +56,14 @@ impl Drop for Awake {
 pub fn set_paused(paused: bool) {
     let mut s = STATE.lock().unwrap();
     s.paused = paused;
+    s.apply();
+}
+
+/// A job that has been waiting for a long time does not keep the Mac awake either. It goes on
+/// when the Mac is awake and what it waits for is there.
+pub(crate) fn set_waiting(waiting: bool) {
+    let mut s = STATE.lock().unwrap();
+    s.waiting = waiting;
     s.apply();
 }
 

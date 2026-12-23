@@ -20,10 +20,11 @@ pub mod local;
 mod pace;
 
 use crate::error::{Error, Result};
-use crate::format::UploadChunk;
+use crate::format::{UploadChunk, blob_name};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +98,8 @@ pub struct RetryPolicy {
     /// timed out, reset) before it gives up. Server errors still count against `max_attempts`.
     /// Background jobs wait; reading a file in Finder does not (`interactive`).
     pub offline_patience: Duration,
+    /// Also wait when Google signed this Mac out, until someone signs in again (`patient`).
+    pub wait_for_sign_in: bool,
 }
 
 impl Default for RetryPolicy {
@@ -106,12 +109,17 @@ impl Default for RetryPolicy {
             base_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(64),
             offline_patience: Duration::from_secs(15 * 60),
+            wait_for_sign_in: false,
         }
     }
 }
 
 /// While waiting for the connection, try again at least this often.
 const OFFLINE_POLL: Duration = Duration::from_secs(20);
+/// While waiting for a new sign-in, look for it this often (on this Mac; Google is not asked).
+const SIGN_IN_POLL: Duration = Duration::from_secs(3);
+/// A job that has been waiting for longer than this no longer keeps the Mac awake.
+const KEEP_AWAKE_FOR: i64 = 15 * 60;
 
 impl RetryPolicy {
     pub fn fast() -> Self {
@@ -120,6 +128,17 @@ impl RetryPolicy {
             base_delay: Duration::from_millis(1),
             max_delay: Duration::from_millis(5),
             offline_patience: Duration::ZERO,
+            wait_for_sign_in: false,
+        }
+    }
+
+    /// The same policy for a job that a person can stop at any time: it waits for a lost
+    /// connection, or for a new Google sign-in, as long as it takes, and then continues.
+    pub fn patient(self) -> Self {
+        RetryPolicy {
+            offline_patience: Duration::MAX,
+            wait_for_sign_in: true,
+            ..self
         }
     }
 
@@ -128,6 +147,7 @@ impl RetryPolicy {
     pub fn interactive(self) -> Self {
         RetryPolicy {
             offline_patience: Duration::ZERO,
+            wait_for_sign_in: false,
             ..self
         }
     }
@@ -147,37 +167,69 @@ impl RetryPolicy {
 /// When the connection was lost (Unix seconds), or 0 while it works. Set when an operation
 /// starts waiting for the connection and cleared by the next one that succeeds; the Finder
 /// mount reports it so the app can say a job is waiting for the Internet.
-static OFFLINE_SINCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static OFFLINE_SINCE: AtomicI64 = AtomicI64::new(0);
+/// When Google refused this Mac's sign-in (Unix seconds), or 0 while it works. Unlike the
+/// connection, this is known whether or not anything waits for it.
+static SIGNED_OUT_SINCE: AtomicI64 = AtomicI64::new(0);
 
-/// Since when operations have been waiting for a lost connection, if they are.
-pub fn offline_since() -> Option<i64> {
-    match OFFLINE_SINCE.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        t => Some(t),
-    }
+fn since(at: &AtomicI64) -> Option<i64> {
+    Some(at.load(Ordering::Relaxed)).filter(|&t| t != 0)
 }
 
-pub(crate) fn mark_online() {
-    OFFLINE_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn mark_offline() {
+/// Set `at` to now if it is not set; whether that was longer ago than `KEEP_AWAKE_FOR`.
+fn start(at: &AtomicI64) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(1)
         .max(1);
-    let _ = OFFLINE_SINCE.compare_exchange(
-        0,
-        now,
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    match at.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => false,
+        Err(from) => now - from > KEEP_AWAKE_FOR,
+    }
+}
+
+/// Since when operations have been waiting for a lost connection, if they are.
+pub fn offline_since() -> Option<i64> {
+    since(&OFFLINE_SINCE)
+}
+
+/// Since when Google has refused this Mac's sign-in, if it does.
+pub fn signed_out_since() -> Option<i64> {
+    since(&SIGNED_OUT_SINCE)
+}
+
+/// Nothing gets through to the storage right now.
+pub(crate) fn cut_off() -> bool {
+    offline_since().is_some() || signed_out_since().is_some()
+}
+
+pub(crate) fn mark_online() {
+    if OFFLINE_SINCE.swap(0, Ordering::Relaxed) != 0 {
+        crate::power::set_waiting(false);
+    }
+}
+
+pub(crate) fn mark_signed_in() {
+    if SIGNED_OUT_SINCE.swap(0, Ordering::Relaxed) != 0 {
+        crate::power::set_waiting(false);
+    }
+}
+
+pub(crate) fn mark_signed_out() {
+    start(&SIGNED_OUT_SINCE);
+}
+
+/// An operation is waiting. After a while the Mac may go to sleep over it.
+fn wait_on(at: &AtomicI64) {
+    if start(at) {
+        crate::power::set_waiting(true);
+    }
 }
 
 /// The retry decision for one operation: server errors get `max_attempts` tries with
 /// exponential backoff; a lost connection is waited out for up to `offline_patience`, trying
-/// again at least every 20 seconds.
+/// again at least every 20 seconds; a refused sign-in only with `wait_for_sign_in`.
 #[derive(Default)]
 pub(crate) struct Backoff {
     attempt: u32,
@@ -192,7 +244,7 @@ impl Backoff {
                 .offline_from
                 .get_or_insert_with(std::time::Instant::now);
             if from.elapsed() < policy.offline_patience {
-                mark_offline();
+                wait_on(&OFFLINE_SINCE);
                 let d = policy.delay(self.attempt).min(OFFLINE_POLL);
                 self.attempt = (self.attempt + 1).min(16);
                 return Some(d);
@@ -200,6 +252,10 @@ impl Backoff {
             // Gave up: this one is no longer waiting. Others still waiting set it again.
             mark_online();
             return None;
+        }
+        if matches!(e, Error::SignedOut) && policy.wait_for_sign_in {
+            wait_on(&SIGNED_OUT_SINCE);
+            return Some(policy.max_delay.min(SIGN_IN_POLL));
         }
         if e.is_transient() && self.attempt + 1 < policy.max_attempts {
             let d = policy.delay(self.attempt);
@@ -290,12 +346,95 @@ pub(crate) async fn send_piece(
     Ok(())
 }
 
+/// How often one object is started over because the provider dropped its unfinished upload.
+const MAX_RESTARTS: usize = 3;
+
+/// The bytes of an object to upload, readable again from the start.
+#[async_trait]
+pub(crate) trait ObjectSource: Send {
+    /// The next `n` bytes, which begin at `offset`: in order, and again from 0 if the upload
+    /// starts over.
+    async fn read(&mut self, offset: u64, n: usize) -> Result<Bytes>;
+}
+
+/// Upload one whole object (a blob or a parity file) of `total` bytes in `chunk`-sized pieces.
+///
+/// A piece that was cut off continues from the last byte the provider confirmed. Google keeps an
+/// unfinished upload for a week; when it is gone, only this object is sent again, after removing
+/// whatever the first try left under its name.
+pub(crate) async fn send_object(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    id: &[u8; 16],
+    total: u64,
+    chunk: usize,
+    progress: &crate::progress::Progress,
+    source: &mut dyn ObjectSource,
+) -> Result<String> {
+    use crate::progress::Progress;
+    let ctl = &progress.control;
+    let mut restarts = 0;
+    loop {
+        ctl.checkpoint().await?;
+        let mut up = ctl
+            .unless_stopped(retry(policy, "begin upload", || {
+                backend.begin_blob(id, total)
+            }))
+            .await?;
+        let mut off = 0u64;
+        let r = async {
+            while off < total {
+                let n = chunk.min((total - off) as usize);
+                let data = match source.read(off, n).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        up.abort().await;
+                        return Err(e);
+                    }
+                };
+                let c = UploadChunk {
+                    offset: off,
+                    data,
+                    last: off + n as u64 == total,
+                };
+                send_piece(policy, &mut up, &c, progress).await?;
+                off += n as u64;
+            }
+            ctl.unless_stopped_offline(finish_with_retry(policy, &mut up))
+                .await
+        }
+        .await;
+        match r {
+            Err(Error::UploadLost(why)) if restarts < MAX_RESTARTS => {
+                tracing::warn!("sending an object again from its start: {why}");
+                restarts += 1;
+                Progress::sub(&progress.bytes_uploaded, off);
+                ctl.unless_stopped(remove_copies(backend, policy, id))
+                    .await?;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Delete every object named by `id`. Google may have stored one whose upload was lost at the
+/// very end, before the answer with its file id arrived.
+async fn remove_copies(backend: &DynBackend, policy: &RetryPolicy, id: &[u8; 16]) -> Result<()> {
+    let name = blob_name(id);
+    for o in retry(policy, "list folder", || backend.list()).await? {
+        if o.name == name {
+            retry(policy, "delete a lost upload", || backend.delete(&o.id)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Best effort: delete objects that a failed or stopped job had already uploaded. Without a
 /// connection the rest are left for Clean Up, which finds them as strays.
 pub(crate) async fn delete_unfinished(backend: &DynBackend, ids: &[String]) {
     for id in ids {
         match tokio::time::timeout(Duration::from_secs(20), backend.delete(id)).await {
-            Ok(Err(e)) if e.is_network() => return,
+            Ok(Err(e)) if e.is_network() || matches!(e, Error::SignedOut) => return,
             Ok(_) => {}
             Err(_) => return,
         }

@@ -8,10 +8,12 @@ public enum LTError: LocalizedError, Equatable {
     case control(String)
     case notFound(String)
     case invalid(String)
+    /// Google no longer accepts this Mac's sign-in; the app's sign-in card fixes it.
+    case signedOut(String)
 
     public var errorDescription: String? {
         switch self {
-        case .cli(let m), .control(let m), .notFound(let m), .invalid(let m): return m
+        case .cli(let m), .control(let m), .notFound(let m), .invalid(let m), .signedOut(let m): return m
         }
     }
 }
@@ -20,6 +22,13 @@ public struct CLIResult: Sendable {
     public let status: Int32
     public let stdout: Data
     public let stderr: String
+
+    /// The CLI exits with this status when Google no longer accepts this Mac's sign-in.
+    public static let signedOutStatus: Int32 = 3
+    public var isSignedOut: Bool { status == CLIResult.signedOutStatus }
+
+    /// Why the command failed.
+    public var failure: LTError { isSignedOut ? .signedOut(errorMessage) : .cli(errorMessage) }
 
     /// The CLI's own error message (its `error: …` lines), or the last stderr line.
     public var errorMessage: String { CLIResult.errorMessage(stderr: stderr, status: status) }
@@ -224,7 +233,7 @@ public struct CLI: Sendable {
                                    secrets: [String: String] = [:]) async throws -> T
     {
         let r = try await run(args, vault: vault, json: true, secrets: secrets)
-        guard r.status == 0 else { throw LTError.cli(r.errorMessage) }
+        guard r.status == 0 else { throw r.failure }
         // The JSON object is the last non-empty stdout line.
         let text = String(decoding: r.stdout, as: UTF8.self)
         guard let line = text.split(separator: "\n").last(where: { $0.hasPrefix("{") }) else {
@@ -243,7 +252,7 @@ public struct CLI: Sendable {
                       secrets: [String: String] = [:]) async throws -> String
     {
         let r = try await run(args, vault: vault, secrets: secrets)
-        guard r.status == 0 else { throw LTError.cli(r.errorMessage) }
+        guard r.status == 0 else { throw r.failure }
         return String(decoding: r.stdout, as: UTF8.self)
     }
 }
@@ -252,6 +261,8 @@ public struct CLI: Sendable {
 /// browser).
 public final class CLITask: @unchecked Sendable {
     private let process = Process()
+    /// The person cancelled it: its error message is then no news.
+    public private(set) var cancelled = false
 
     public init(cli: CLI, args: [String]) {
         process.executableURL = cli.binary
@@ -289,6 +300,7 @@ public final class CLITask: @unchecked Sendable {
     }
 
     public func cancel() {
+        cancelled = true
         if process.isRunning { process.terminate() }
     }
 }

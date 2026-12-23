@@ -29,6 +29,10 @@ final class BackupModel {
     @ObservationIgnored private var client: BackupClient?
     @ObservationIgnored private var network: () -> NetworkState = { NetworkState() }
     @ObservationIgnored private var autoPaused: () -> Bool = { false }
+    @ObservationIgnored private var signedOut: () -> Bool = { false }
+    @ObservationIgnored private var noteSignedOut: () -> Void = {}
+    /// The last backup ended because Google had signed LockTight out.
+    @ObservationIgnored private var lostSignIn = false
     @ObservationIgnored private var runTask: CLIStream?
     @ObservationIgnored private var restoreTask: CLIStream?
     @ObservationIgnored private var schedulerTask: Task<Void, Never>?
@@ -79,15 +83,24 @@ final class BackupModel {
     }
 
     func show(_ error: Error) {
+        if case LTError.signedOut = error {
+            // The sign-in card on the page says it, with the button that fixes it.
+            noteSignedOut()
+            return
+        }
         show(error.localizedDescription, error: true)
     }
 
     // MARK: Start and refresh
 
-    func attach(cli: CLI, network: @escaping () -> NetworkState, autoPaused: @escaping () -> Bool) {
+    func attach(cli: CLI, network: @escaping () -> NetworkState, autoPaused: @escaping () -> Bool,
+                signedOut: @escaping () -> Bool, noteSignedOut: @escaping () -> Void)
+    {
         client = BackupClient(cli: cli)
         self.network = network
         self.autoPaused = autoPaused
+        self.signedOut = signedOut
+        self.noteSignedOut = noteSignedOut
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -217,6 +230,7 @@ final class BackupModel {
         runIsScheduled = scheduled
         progress = nil
         lastAttempt = Date()
+        lostSignIn = false
         defer {
             running = false
             runTask = nil
@@ -227,7 +241,10 @@ final class BackupModel {
             runTask = t
             let r = try await t.run { [weak self] line in
                 if let p = BackupProgress.parse(line) {
-                    Task { @MainActor in self?.progress = p }
+                    Task { @MainActor in
+                        self?.progress = p
+                        if p.needsSignIn == true { self?.noteSignedOut() }
+                    }
                 }
             }
             if r.wasStopped {
@@ -252,8 +269,24 @@ final class BackupModel {
             }
         } catch {
             await refresh()
+            if case LTError.signedOut = error {
+                lostSignIn = true
+                noteSignedOut()
+                return
+            }
             show("The backup didn't finish: \(error.localizedDescription)", error: true)
             Notifier.post("Backup didn't finish", error.localizedDescription, force: true)
+        }
+    }
+
+    /// After a new sign-in: run the backup the old one held up. One that waits in the middle
+    /// carries on by itself.
+    func retryAfterSignIn() async {
+        guard !running else { return }
+        if lostSignIn {
+            await backUpNow(scheduled: runIsScheduled)
+        } else {
+            await maybeRunScheduled()
         }
     }
 
@@ -287,6 +320,10 @@ final class BackupModel {
         }
         guard BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date()) else {
             waitingReason = nil
+            return
+        }
+        if s.isDriveTarget && signedOut() {
+            waitingReason = "The scheduled backup waits: sign in with Google again first."
             return
         }
         let available = s.localTargetPath.map { FileManager.default.fileExists(atPath: $0) } ?? true

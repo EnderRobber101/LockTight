@@ -96,14 +96,17 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     public var dir: String
     public var quickUnlock: Bool
     public var mounted: MountInfo?
+    /// The name the person gave it, if any.
+    public var name: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, backend, createdAt, dir, quickUnlock, mounted
+        case id, backend, createdAt, dir, quickUnlock, mounted, name
         case isDefault = "default"
     }
 
     public init(id: String, backend: String, createdAt: Int64, isDefault: Bool, dir: String,
-                quickUnlock: Bool, mounted: MountInfo?) {
+                quickUnlock: Bool, mounted: MountInfo?, name: String? = nil) {
+        self.name = name
         self.id = id
         self.backend = backend
         self.createdAt = createdAt
@@ -115,6 +118,15 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
 
     /// The first 8 hex digits, as shown to people.
     public var shortId: String { String(id.prefix(8)) }
+
+    /// The name, or "Vault 0b9e92e5" for one without.
+    public var title: String { name ?? "Vault \(shortId)" }
+
+    /// The title with the ID as well, where two vaults may have the same name.
+    public var titleWithId: String { name.map { "\($0) (\(shortId))" } ?? "Vault \(shortId)" }
+
+    /// Names are one line of at most 40 characters (the CLI checks this too).
+    public static let maxName = 40
 
     /// "Google Drive" or the stand-in folder for a local backend.
     public var backendLabel: String {
@@ -211,6 +223,23 @@ public enum TransferState: Equatable, Sendable {
     }
 }
 
+/// What a running upload, check or backup waits for before it carries on by itself.
+public enum TransferWait: Equatable, Sendable {
+    case internet(since: Date)
+    case signIn
+
+    /// A lost sign-in comes first: signing in needs the connection too, and the person can act.
+    public init?(offlineSince: Int64?, needsSignIn: Bool?) {
+        if needsSignIn == true {
+            self = .signIn
+        } else if let t = offlineSince {
+            self = .internet(since: Date(timeIntervalSince1970: TimeInterval(t)))
+        } else {
+            return nil
+        }
+    }
+}
+
 /// The vault job running now (commit, upload, check or repair).
 public struct JobView: Codable, Equatable, Sendable {
     public var kind: String
@@ -231,14 +260,16 @@ public struct JobView: Codable, Equatable, Sendable {
     public var stopping: Bool?
     /// The job is waiting for a lost Internet connection, since this Unix time.
     public var offlineSince: Int64?
+    /// The job is waiting for someone to sign in with Google again.
+    public var needsSignIn: Bool?
+
+    public var wait: TransferWait? { TransferWait(offlineSince: offlineSince, needsSignIn: needsSignIn) }
 
     /// How far a pause or stop has got.
     public var transferState: TransferState {
         TransferState(canPause: canPause ?? false, pausing: pausing, paused: paused ?? false,
                       stopping: stopping ?? false)
     }
-
-    public var waitingForInternet: Bool { offlineSince != nil }
 
     /// 0…1, or nil when the total is not known yet.
     public var fraction: Double? {
@@ -297,6 +328,8 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var pending: PendingWork?
     /// False when another Mac is the vault's writer (this one can only read).
     public var thisMacWrites: Bool?
+    /// Google refuses this Mac's sign-in since this Unix time.
+    public var signedOutSince: Int64?
 
     /// What the mode allows at once (older mounts do not report it).
     public var downloadsAtOnce: Int?

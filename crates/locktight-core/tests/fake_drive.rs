@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
 use locktight_core::backend::drive::{
-    DriveBackend, DriveEndpoints, OAuthClient, TokenProvider, http_client,
+    DriveBackend, DriveEndpoints, OAuthClient, TokenProvider, TokenStore, http_client,
 };
 use locktight_core::backend::{Backend, BackendSpec, DynBackend, RetryPolicy};
 use locktight_core::backend::{finish_with_retry, upload_chunk_with_retry};
@@ -24,6 +24,7 @@ use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,6 +65,9 @@ struct Stats {
     unauthorized: u64,
     tokens_issued: u64,
     range_reads: u64,
+    sessions_started: u64,
+    refused_full: u64,
+    dropped: u64,
 }
 
 struct Rates {
@@ -82,6 +86,14 @@ struct FakeDrive {
     challenge: Option<String>,
     files: HashMap<String, FakeFile>,
     sessions: HashMap<String, Session>,
+    /// The refresh token Google accepts now. A new one makes it forget the old sign-in.
+    refresh: String,
+    /// Forget this many upload sessions as their second piece arrives (Google answers 404).
+    /// Each object is dropped at most once.
+    drop_midway: u32,
+    /// Store the finished file, but lose the answer and forget the session.
+    drop_finished: u32,
+    dropped_names: std::collections::HashSet<String>,
     /// Valid access tokens and how often each has been used.
     tokens: HashMap<String, u32>,
     next: u64,
@@ -251,7 +263,7 @@ impl FakeDrive {
                 );
             }
             if form.get("grant_type").map(String::as_str) != Some("refresh_token")
-                || form.get("refresh_token").map(String::as_str) != Some(REFRESH)
+                || form.get("refresh_token") != Some(&self.refresh)
             {
                 return json(
                     StatusCode::BAD_REQUEST,
@@ -367,10 +379,14 @@ impl FakeDrive {
                 json(StatusCode::OK, serde_json::json!({"id": id}))
             }
             (Method::GET, ["drive", "v3", "files", id]) => {
-                assert_eq!(q.get("alt").map(String::as_str), Some("media"));
                 let Some(f) = self.files.get(*id).filter(|f| f.by_app) else {
                     return status(404, "File not found");
                 };
+                if q.get("alt").is_none() {
+                    assert_eq!(q.get("fields").map(String::as_str), Some("id"));
+                    return json(StatusCode::OK, serde_json::json!({"id": id}));
+                }
+                assert_eq!(q.get("alt").map(String::as_str), Some("media"));
                 let data = f.data.clone();
                 if let Some(r) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) {
                     if self.roll(self.rates.ignore_range) {
@@ -444,6 +460,18 @@ impl FakeDrive {
                     .unwrap()
                     .parse()
                     .unwrap();
+                let used: u64 = self.files.values().map(|f| f.data.len() as u64).sum();
+                if self
+                    .quota
+                    .is_some_and(|q| used + self.other_usage + total > q)
+                {
+                    self.stats.refused_full += 1;
+                    return status(
+                        403,
+                        r#"{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}"#,
+                    );
+                }
+                self.stats.sessions_started += 1;
                 let (sid, _) = self.new_id();
                 self.sessions.insert(
                     sid.clone(),
@@ -524,6 +552,12 @@ impl FakeDrive {
             // Drive rejects non-contiguous chunks; the client must resume from the Range header.
             return Self::session_range(s);
         }
+        if a > 0 && self.drop_midway > 0 && self.dropped_names.insert(s.name.clone()) {
+            self.drop_midway -= 1;
+            self.stats.dropped += 1;
+            self.sessions.remove(sid);
+            return status(404, "upload session not found");
+        }
         let last = b + 1 == s.total;
         if !last && !body.len().is_multiple_of(ALIGN) {
             return status(400, "non-final chunk is not a multiple of 256 KiB");
@@ -537,6 +571,7 @@ impl FakeDrive {
         if s.data.len() as u64 == s.total {
             let data = std::mem::take(&mut s.data);
             let (name, parent) = (s.name.clone(), s.parent.clone());
+            let dropped = name.clone();
             self.next += 1;
             let seq = self.next;
             let id = format!("id{seq:06}");
@@ -552,6 +587,12 @@ impl FakeDrive {
                     trashed: false,
                 },
             );
+            if self.drop_finished > 0 && self.dropped_names.insert(dropped) {
+                self.drop_finished -= 1;
+                self.stats.dropped += 1;
+                self.sessions.remove(sid);
+                return status(503, "connection reset");
+            }
             self.sessions.get_mut(sid).unwrap().done = Some(id.clone());
             return json(StatusCode::OK, serde_json::json!({"id": id}));
         }
@@ -664,6 +705,10 @@ async fn start_fake(rates: Rates, seed: u64) -> (Shared, String) {
         challenge: None,
         files: HashMap::new(),
         sessions: HashMap::new(),
+        refresh: REFRESH.into(),
+        drop_midway: 0,
+        drop_finished: 0,
+        dropped_names: Default::default(),
         tokens: HashMap::new(),
         next: 0,
         rng: seed | 1,
@@ -682,6 +727,15 @@ fn drive_backend(base: &str, layout_cache: Option<std::path::PathBuf>) -> DynBac
 }
 
 fn drive_client(base: &str, layout_cache: Option<std::path::PathBuf>) -> DriveBackend {
+    drive_signed_in(base, layout_cache, None)
+}
+
+/// With `store`, a refused sign-in looks there for a newer one, as in the app.
+fn drive_signed_in(
+    base: &str,
+    layout_cache: Option<std::path::PathBuf>,
+    store: Option<TokenStore>,
+) -> DriveBackend {
     let endpoints = DriveEndpoints {
         api_base: base.into(),
         token_url: format!("{base}/token"),
@@ -693,12 +747,11 @@ fn drive_client(base: &str, layout_cache: Option<std::path::PathBuf>) -> DriveBa
         client_id: "test.apps.googleusercontent.com".into(),
         client_secret: "test-secret".into(),
     };
-    let tokens = Arc::new(TokenProvider::new(
-        http.clone(),
-        endpoints.clone(),
-        client,
-        REFRESH.into(),
-    ));
+    let mut tokens = TokenProvider::new(http.clone(), endpoints.clone(), client, REFRESH.into());
+    if let Some(s) = store {
+        tokens = tokens.with_store(s);
+    }
+    let tokens = Arc::new(tokens);
     DriveBackend::new(http, tokens, endpoints, layout_cache, RetryPolicy::fast())
 }
 
@@ -1960,4 +2013,388 @@ async fn credentials_go_only_to_approved_addresses() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("outside the Drive API"), "{err}");
+}
+
+// ------------------------------------------------------------------ a lost sign-in, a full Drive
+
+/// A vault whose sign-in is kept in a file, as the app keeps it in the Keychain.
+async fn vault_with_store(tmp: &Path, base: &str) -> (Vault, TokenStore) {
+    let file = tmp.join("token");
+    std::fs::write(&file, REFRESH).unwrap();
+    let backend = drive_signed_in(base, None, Some(TokenStore::File(file.clone())));
+    let (v, _) = Vault::create(
+        &Home::new(tmp.join("home")).unwrap(),
+        BackendSpec::Drive,
+        Arc::new(backend),
+        new_vault_id(),
+        b"pw",
+        Geometry::new(1024 * 1024).unwrap(),
+        KdfParams::INSECURE_FAST,
+        settings(),
+    )
+    .await
+    .unwrap();
+    (v, TokenStore::File(file))
+}
+
+/// Google signs the Mac out: no access token works any more, and the refresh token is refused.
+fn sign_out(fake: &Shared) {
+    let mut st = fake.0.lock().unwrap();
+    st.refresh = "second-sign-in".into();
+    st.tokens.clear();
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+fn names_on(fake: &Shared) -> Vec<String> {
+    let mut n: Vec<String> = fake
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .values()
+        .filter(|f| f.mime != FOLDER && !f.trashed)
+        .map(|f| f.name.clone())
+        .collect();
+    n.sort();
+    n
+}
+
+fn assert_no_duplicates(fake: &Shared) {
+    let mut n = names_on(fake);
+    let all = n.len();
+    n.dedup();
+    assert_eq!(n.len(), all, "two files with one name on Drive");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_waits_for_a_new_sign_in_and_continues() {
+    let (fake, base) = start_fake(CALM, 51).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, store) = vault_with_store(tmp.path(), &base).await;
+    let data = random(9_000_000, 95);
+    write(&tmp.path().join("src/big.bin"), &data);
+    let before = names_on(&fake).len();
+    let started = fake.0.lock().unwrap().stats.sessions_started;
+    let version = v.version();
+
+    let progress = v.progress.clone();
+    progress.control.open();
+    let plan = v.plan_put(&[tmp.path().join("src/big.bin")], "/").unwrap();
+    let done = AtomicBool::new(false);
+    let upload = async {
+        let r = tokio::time::timeout(Duration::from_secs(30), v.execute_put(plan)).await;
+        done.store(true, SeqCst);
+        r.expect("the upload did not continue")
+    };
+    let (r, _) = tokio::join!(upload, async {
+        until("a few blobs on Drive", || {
+            names_on(&fake).len() >= before + 3
+        })
+        .await;
+        sign_out(&fake);
+        // It waits, and says nothing is recorded yet.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!done.load(SeqCst), "the upload gave up");
+        let refused = fake.0.lock().unwrap().stats.requests;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let asked = fake.0.lock().unwrap().stats.requests - refused;
+        assert!(
+            asked <= 8,
+            "kept asking Google ({asked} requests) with a refused sign-in"
+        );
+
+        // The person signs in again; the running upload finds the new sign-in by itself.
+        store
+            .save("test.apps.googleusercontent.com", "second-sign-in")
+            .unwrap();
+    });
+    r.unwrap();
+    v.progress.control.end();
+    assert_eq!(v.version(), version + 1);
+    assert!(v.read_to_memory("/big.bin").await.unwrap() == data);
+    assert_no_duplicates(&fake);
+    // Every object was started once: nothing already sent was sent again.
+    let started = fake.0.lock().unwrap().stats.sessions_started - started;
+    let made = names_on(&fake).len() - before;
+    assert!(
+        started as usize <= made + 1,
+        "{started} uploads were started for {made} new objects"
+    );
+    let rep = v.verify(true).await.unwrap();
+    assert!(rep.is_clean() && rep.orphan_blobs.is_empty(), "{rep:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_waits_for_a_sign_in_can_be_stopped() {
+    let (fake, base) = start_fake(CALM, 52).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, store) = vault_with_store(tmp.path(), &base).await;
+    write(&tmp.path().join("src/big.bin"), &random(9_000_000, 96));
+    let before = names_on(&fake).len();
+    let version = v.version();
+    let progress = v.progress.clone();
+    progress.control.open();
+    let plan = v.plan_put(&[tmp.path().join("src/big.bin")], "/").unwrap();
+    let upload = tokio::time::timeout(Duration::from_secs(15), v.execute_put(plan));
+    let (r, _) = tokio::join!(upload, async {
+        until("a blob on Drive", || names_on(&fake).len() > before).await;
+        sign_out(&fake);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(progress.control.stop());
+    });
+    let r = r.expect("the stop was not heard");
+    assert!(
+        matches!(r, Err(locktight_core::Error::Cancelled)),
+        "{:?}",
+        r.err()
+    );
+    v.progress.control.end();
+    assert_eq!(v.version(), version);
+
+    // What it had sent could not be removed while signed out; Clean Up does that later.
+    store
+        .save("test.apps.googleusercontent.com", "second-sign-in")
+        .unwrap();
+    let gc = v.plan_gc(None).await.unwrap();
+    v.execute_gc(gc).await.unwrap();
+    let rep = v.verify(true).await.unwrap();
+    assert!(rep.is_clean() && rep.orphan_blobs.is_empty(), "{rep:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_says_at_once_that_google_signed_it_out() {
+    let (fake, base) = start_fake(CALM, 53).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, store) = vault_with_store(tmp.path(), &base).await;
+    write(&tmp.path().join("src/a.bin"), &random(300_000, 97));
+    sign_out(&fake);
+    let plan = v.plan_put(&[tmp.path().join("src/a.bin")], "/").unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(5), v.execute_put(plan))
+        .await
+        .expect("a command must not wait for a sign-in")
+        .unwrap_err();
+    assert!(matches!(e, locktight_core::Error::SignedOut), "{e}");
+    assert!(e.to_string().contains("Sign in with Google again"), "{e}");
+    // The same open vault works again after the new sign-in.
+    store
+        .save("test.apps.googleusercontent.com", "second-sign-in")
+        .unwrap();
+    let plan = v.plan_put(&[tmp.path().join("src/a.bin")], "/").unwrap();
+    v.execute_put(plan).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_does_not_fit_is_refused_before_anything_is_sent() {
+    const GIB: u64 = 1 << 30;
+    let (fake, base) = start_fake(CALM, 54).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, _) = vault_with_store(tmp.path(), &base).await;
+    write(&tmp.path().join("src/a.bin"), &random(3_000_000, 98));
+    write(&tmp.path().join("small.txt"), b"hello");
+    let plan = v.plan_put(&[tmp.path().join("small.txt")], "/").unwrap();
+    v.execute_put(plan).await.unwrap();
+
+    // 1 GiB and one blob free: the file needs more than one blob.
+    let used: u64 = fake
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .values()
+        .map(|f| f.data.len() as u64)
+        .sum();
+    fake.0.lock().unwrap().quota = Some(used + GIB + 1024 * 1024);
+    let (before, version) = (names_on(&fake), v.version());
+    let started = fake.0.lock().unwrap().stats.sessions_started;
+    let plan = v.plan_put(&[tmp.path().join("src/a.bin")], "/").unwrap();
+    let e = v.execute_put(plan).await.unwrap_err();
+    assert!(matches!(e, locktight_core::Error::NoRoom(_)), "{e}");
+    let m = e.to_string();
+    assert!(
+        m.contains("Google Drive has too little space, so nothing was uploaded")
+            && m.contains("Free up at least"),
+        "{m}"
+    );
+    assert_eq!(names_on(&fake), before, "something was sent");
+    assert_eq!(v.version(), version);
+    assert_eq!(
+        fake.0.lock().unwrap().stats.sessions_started,
+        started,
+        "an upload was started"
+    );
+    // Changes that need no room still go through.
+    v.mv("/small.txt", "/renamed.txt").await.unwrap();
+
+    // With enough room, or in an account without a limit, the same upload works.
+    fake.0.lock().unwrap().quota = Some(used + GIB + 64 * 1024 * 1024);
+    let plan = v.plan_put(&[tmp.path().join("src/a.bin")], "/").unwrap();
+    v.execute_put(plan).await.unwrap();
+    fake.0.lock().unwrap().quota = None;
+    write(&tmp.path().join("src/b.bin"), &random(3_000_000, 99));
+    let plan = v.plan_put(&[tmp.path().join("src/b.bin")], "/").unwrap();
+    v.execute_put(plan).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_google_dropped_is_sent_again_without_a_second_copy() {
+    let (fake, base) = start_fake(CALM, 55).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, _) = vault_with_store(tmp.path(), &base).await;
+    let data = random(9_000_000, 100);
+    write(&tmp.path().join("src/big.bin"), &data);
+    {
+        let mut st = fake.0.lock().unwrap();
+        st.drop_midway = 2;
+        st.drop_finished = 2;
+    }
+    let before = names_on(&fake).len();
+    let started = fake.0.lock().unwrap().stats.sessions_started;
+    let plan = v.plan_put(&[tmp.path().join("src/big.bin")], "/").unwrap();
+    v.execute_put(plan).await.unwrap();
+    let st = fake.0.lock().unwrap().stats.clone();
+    assert_eq!(st.dropped, 4, "the test never dropped an upload");
+    assert_no_duplicates(&fake);
+    let made = names_on(&fake).len() - before;
+    let started = (st.sessions_started - started) as usize;
+    assert!(
+        started <= made + 4 + 1,
+        "only the 4 dropped objects may be sent again: {started} uploads for {made} objects"
+    );
+    assert!(v.read_to_memory("/big.bin").await.unwrap() == data);
+    let rep = v.verify(true).await.unwrap();
+    assert!(rep.is_clean() && rep.orphan_blobs.is_empty(), "{rep:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_google_account_is_told_apart() {
+    let (_mine, base) = start_fake(CALM, 56).await;
+    let (_other, other) = start_fake(CALM, 57).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("layout.json");
+    let d = drive_client(&base, Some(cache.clone()));
+    // Before this Mac has used any folder there is nothing to compare with.
+    assert_eq!(d.has_known_folder(&cache).await.unwrap(), None);
+    d.prepare().await.unwrap();
+    assert_eq!(
+        drive_client(&base, None)
+            .has_known_folder(&cache)
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        drive_client(&other, None)
+            .has_known_folder(&cache)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+}
+
+/// Another app fills the Drive while an upload runs: the upload says so and removes what it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_that_fills_up_during_an_upload_keeps_nothing_of_it() {
+    let (fake, base) = start_fake(CALM, 59).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut v, _) = vault_with_store(tmp.path(), &base).await;
+    write(&tmp.path().join("src/big.bin"), &random(12_000_000, 102));
+    let (before, version) = (names_on(&fake), v.version());
+    let plan = v.plan_put(&[tmp.path().join("src")], "/").unwrap();
+    let progress = v.progress.clone();
+    progress.control.open();
+    let (r, _) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(30), v.execute_put(plan)),
+        async {
+            until("a blob on Drive", || {
+                names_on(&fake).len() > before.len() + 1
+            })
+            .await;
+            fake.0.lock().unwrap().quota = Some(1);
+        }
+    );
+    progress.control.end();
+    let e = r.expect("the upload hung").unwrap_err();
+    assert!(matches!(e, locktight_core::Error::NoRoom(_)), "{e}");
+    assert_eq!(names_on(&fake), before, "something was left on Drive");
+    assert_eq!(v.version(), version);
+}
+
+/// A backup asks for its room first too, and waits for a lost sign-in like an upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_needs_room_and_waits_for_a_new_sign_in() {
+    use locktight_core::backup::{Backup, BackupParams, InitOptions};
+    let (fake, base) = start_fake(CALM, 58).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let token = tmp.path().join("token");
+    std::fs::write(&token, REFRESH).unwrap();
+    let docs = tmp.path().join("Documents");
+    write(&docs.join("a.bin"), &random(7_000_000, 101));
+    let (mut b, rep) = Backup::init(
+        &Home::new(tmp.path().join("home")).unwrap(),
+        "main",
+        BackendSpec::Drive,
+        Arc::new(drive_signed_in(
+            &base,
+            None,
+            Some(TokenStore::File(token.clone())),
+        )),
+        InitOptions {
+            folders: vec![docs],
+            excludes: None,
+            existing_key: None,
+            key_dir: Some(tmp.path().join("usb")),
+            passphrase: None,
+            allow_synced: false,
+            params: BackupParams {
+                blob_size: 2 * 1024 * 1024,
+                piece_size: 256 * 1024,
+                upload_chunk: 512 * 1024,
+                slice_size: 512 * 1024,
+                retry: RetryPolicy::fast(),
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let key = std::fs::read_to_string(rep.key_file.unwrap()).unwrap();
+    let key = locktight_core::backup::key::BackupKey::parse(&key, None).unwrap();
+    b.verify_key(&key, None).unwrap();
+
+    let before = names_on(&fake);
+    fake.0.lock().unwrap().quota = Some((1 << 30) + 4_000_000);
+    let e = b.run().await.unwrap_err();
+    assert!(matches!(e, locktight_core::Error::NoRoom(_)), "{e}");
+    assert_eq!(names_on(&fake), before, "something was sent");
+
+    fake.0.lock().unwrap().quota = Some(15 << 30);
+    let progress = b.progress.clone();
+    progress.control.open();
+    let done = AtomicBool::new(false);
+    let run = async {
+        let r = tokio::time::timeout(Duration::from_secs(30), b.run()).await;
+        done.store(true, SeqCst);
+        r.expect("the backup did not continue")
+    };
+    let (r, _) = tokio::join!(run, async {
+        until("a blob on Drive", || names_on(&fake).len() > before.len()).await;
+        sign_out(&fake);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!done.load(SeqCst), "the backup gave up");
+        std::fs::write(&token, "second-sign-in").unwrap();
+    });
+    let r = r.unwrap();
+    progress.control.end();
+    assert!(r.unfixable.is_empty(), "{:?}", r.unfixable);
+    assert_eq!(r.blobs_deleted, 0);
+    assert_no_duplicates(&fake);
 }

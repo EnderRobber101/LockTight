@@ -21,7 +21,7 @@ pub mod restore;
 
 use crate::backend::BackendSpec;
 use crate::backend::{
-    DynBackend, ObjectInfo, ObjectKind, RetryPolicy, finish_with_retry, retry, send_piece,
+    DynBackend, ObjectInfo, ObjectKind, ObjectSource, RetryPolicy, retry, send_object,
 };
 use crate::catalog::now_unix;
 use crate::consts::*;
@@ -785,7 +785,7 @@ impl Writer {
             })
             .await?;
         let backend = self.backend.clone();
-        let retry_policy = self.params.retry;
+        let retry_policy = self.progress.control.policy(self.params.retry);
         let total = self.geometry.blob_size;
         let progress = self.progress.clone();
         let run = self.run;
@@ -1084,17 +1084,31 @@ async fn upload_blob(
     policy: &RetryPolicy,
     progress: &Progress,
 ) -> Result<String> {
-    progress.control.checkpoint().await?;
-    let mut up = progress
-        .control
-        .unless_stopped(retry(policy, "start backup upload", || {
-            backend.begin_blob(id, total)
-        }))
-        .await?;
-    for c in &chunks {
-        send_piece(policy, &mut up, c, progress).await?;
+    // Pieces are sent as the blob was cut up, all of one size but the last.
+    let step = chunks.first().map_or(1, |c| c.data.len());
+    send_object(
+        backend,
+        policy,
+        id,
+        total,
+        step,
+        progress,
+        &mut InMemory(chunks),
+    )
+    .await
+}
+
+struct InMemory(Vec<UploadChunk>);
+
+#[async_trait::async_trait]
+impl ObjectSource for InMemory {
+    async fn read(&mut self, offset: u64, n: usize) -> Result<bytes::Bytes> {
+        self.0
+            .iter()
+            .find(|c| c.offset == offset && c.data.len() == n)
+            .map(|c| c.data.clone())
+            .ok_or_else(|| Error::Backend(format!("no piece of {n} bytes at {offset}")))
     }
-    finish_with_retry(policy, &mut up).await
 }
 
 /// SHA-512 of a whole object, downloaded in slices.
@@ -1604,14 +1618,17 @@ impl Backup {
         p.set_phase("scanning");
         let mut rep = RunReport::default();
         let names = self.names();
-        retry(&self.params.retry, "open the backup folder", || {
-            self.backend.prepare()
-        })
-        .await?;
-        let listing = retry(&self.params.retry, "list the backup folder", || {
-            self.backend.list()
-        })
-        .await?;
+        let patient = p.control.policy(self.params.retry);
+        let listing = p
+            .control
+            .unless_stopped(async {
+                retry(&patient, "open the backup folder", || {
+                    self.backend.prepare()
+                })
+                .await?;
+                retry(&patient, "list the backup folder", || self.backend.list()).await
+            })
+            .await?;
         let mut remote_blobs: HashMap<String, ObjectInfo> = HashMap::new();
         let mut remote_versions: BTreeMap<u64, ObjectInfo> = BTreeMap::new();
         let settings = settings_name(&self.state.public);
@@ -1825,6 +1842,12 @@ impl Backup {
                     .sum::<u64>(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        // Whole blobs, without counting on compression. Nothing has been uploaded yet.
+        let bytes = Progress::get(&p.total_bytes);
+        if bytes > 0 {
+            let needed = bytes.div_ceil(capacity) * self.state.blob_size;
+            crate::storage::check_room(&self.backend, &patient, &p.control, needed).await?;
+        }
         let clones = self.dir.join("clones");
         crate::stable::clean_clones(&clones);
         let mut writer = Writer {
@@ -1901,18 +1924,17 @@ impl Backup {
                 id: b.object_id.clone(),
                 size: self.state.blob_size,
             };
-            let ok = match object_sha512(
-                &self.backend,
-                &info,
-                self.params.slice_size,
-                &self.params.retry,
-                &p,
-            )
-            .await
+            let ok = match object_sha512(&self.backend, &info, self.params.slice_size, &patient, &p)
+                .await
             {
                 Ok(h) => h == b.sha512,
-                Err(e) if e.is_transient() => return Err(e),
-                Err(_) => false,
+                // Only an answer about the blob itself says that it is damaged. A lost
+                // sign-in, for one, says nothing about it.
+                Err(e @ (Error::NotFound(_) | Error::Integrity(_) | Error::Backend(_))) => {
+                    tracing::warn!("spot check: {e}");
+                    false
+                }
+                Err(e) => return Err(e),
             };
             rep.blobs_checked += 1;
             if !ok {

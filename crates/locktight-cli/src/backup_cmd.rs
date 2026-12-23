@@ -280,6 +280,8 @@ async fn with_events<T>(
                         "pausing": p.control.pause_requested(),
                         "paused": p.control.is_paused(),
                         "stopping": p.control.is_stopping(),
+                        "offline_since": locktight_core::backend::offline_since(),
+                        "needs_sign_in": locktight_core::backend::signed_out_since().is_some(),
                     })
                 );
             }

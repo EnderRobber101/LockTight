@@ -181,6 +181,20 @@ pub struct PutPlan {
     pub strict: bool,
 }
 
+impl PutPlan {
+    /// The size of the files that will be uploaded, before compression.
+    pub fn upload_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EntryKind::File)
+                    && matches!(e.action, PutAction::Add | PutAction::Overwrite { .. })
+            })
+            .map(|e| e.size)
+            .sum()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PutReport {
     pub files: u64,
@@ -437,6 +451,7 @@ impl Vault {
         let catalog = Catalog::open(&dir.join("catalog.db"))?;
         let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
         v.sync_down(false).await?;
+        v.keep_local_name()?;
         Ok(v)
     }
 
@@ -530,6 +545,7 @@ impl Vault {
                 "catalog.db-shm",
                 "tail.bin",
                 "state.json",
+                "name",
             ] {
                 let _ = std::fs::remove_file(dir.join(f));
             }
@@ -1225,7 +1241,7 @@ impl Vault {
         self.state.high_water = self.state.high_water.max(r);
         self.tail_cache = None;
         self.save_state()?;
-        Ok(())
+        self.keep_local_name()
     }
 
     fn replace_catalog(&mut self, sqlite: &[u8]) -> Result<()> {
@@ -1358,21 +1374,25 @@ impl Vault {
 
     // ================================================================ tail cache & reading
 
+    /// The retry policy for the steps of an upload up to its point of no return.
+    pub(crate) fn upload_retry(&self) -> RetryPolicy {
+        self.progress.control.policy(self.settings.retry)
+    }
+
     pub(crate) fn packer_config(&self) -> PackerConfig {
-        // Parallel uploads need a spool for finished blobs: room for one more blob than run
-        // at once, plus 1 GiB to spare. Without the room, blobs stream from RAM one at a time.
+        // Finished blobs wait for their upload in a spool: room for one more blob than run at
+        // once, plus 1 GiB to spare. Without the room, blobs stream from RAM one at a time.
         let n = self.settings.upload_concurrency.max(1) as u64;
         let dir = self.dir.join("upload-spool");
         let need = (n + 1) * self.geometry.blob_size + (1 << 30);
-        let spool = (n > 1
-            && crate::safe_write::disk_free(&self.dir).is_none_or(|free| free >= need))
-        .then_some(dir);
+        let room = crate::safe_write::disk_free(&self.dir).is_none_or(|free| free >= need);
+        let spool = room.then_some(dir);
         PackerConfig {
             geometry: self.geometry,
             upload_chunk: self.settings.upload_chunk,
             upload_concurrency: self.settings.upload_concurrency,
             zstd_level: self.settings.zstd_level,
-            retry: self.settings.retry,
+            retry: self.upload_retry(),
             spool,
             clones: Some(self.dir.join("clones")),
         }
@@ -1406,10 +1426,13 @@ impl Vault {
         // Download only the used frames of the tail.
         let (f0, f1) = self.geometry.frames_covering(0, used.max(1));
         let (off, len) = self.geometry.ct_span(f0, f1);
-        let ct = retry(&self.settings.retry, "download tail", || {
-            self.backend.read_range(&tail.drive_file_id, off, len)
-        })
-        .await?;
+        let ct = self
+            .progress
+            .control
+            .unless_stopped(retry(&self.upload_retry(), "download tail", || {
+                self.backend.read_range(&tail.drive_file_id, off, len)
+            }))
+            .await?;
         let keys = self.keys.clone();
         let g = self.geometry;
         let bid = tail.blob_id;
@@ -1611,6 +1634,8 @@ impl Vault {
         }
         let _awake = crate::power::stay_awake();
         let progress = self.progress.clone();
+        // Before anything is written. This also waits until storage can be reached.
+        self.check_room(plan.upload_bytes()).await?;
         if let Err(e) = progress
             .control
             .unless_stopped_offline(self.begin_write())
@@ -1760,6 +1785,17 @@ impl Vault {
 
         // The last chance to pause or stop: from here on the upload only finishes.
         if let Err(e) = self.progress.control.close().await {
+            if let Some(o) = &out {
+                delete_unfinished(&self.backend, &sent(o)).await;
+            }
+            self.delete_new_parity(&uploaded).await;
+            return Err(e);
+        }
+        // The upload may have waited for hours. If another Mac took the vault over meanwhile,
+        // nothing is recorded here either.
+        if let Some(l) = &self.lease
+            && let Err(e) = l.confirm().await
+        {
             if let Some(o) = &out {
                 delete_unfinished(&self.backend, &sent(o)).await;
             }

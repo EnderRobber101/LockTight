@@ -245,8 +245,20 @@ final class AppModel {
     /// How the last Full Check was started from the app (sample, speed limit), to continue it.
     @ObservationIgnored private var checkOptions: (sample: Double?, maxRate: UInt64?) = (nil, nil)
     @ObservationIgnored private var pausedByNetwork = false
+    /// Google no longer accepts this Mac's sign-in. Every page and the menu then show a card with
+    /// the button that fixes it, and nothing uploads by itself until it is fixed.
+    var googleSignedOut = false
+    /// The browser sign-in under way.
+    var signInTask: CLITask?
+    @ObservationIgnored private var signedInAt: Date?
+    @ObservationIgnored private var signInChecked: Date?
     @ObservationIgnored private var autoUploading = false
     @ObservationIgnored private var autoUploadAttempt: Date?
+    /// The running commit was started by the schedule.
+    @ObservationIgnored private var autoCommitRunning = false
+    /// Why the last scheduled upload failed. It is tried again every 15 minutes.
+    @ObservationIgnored private var autoUploadFailure: String?
+    @ObservationIgnored private var autoUploadFailureNotified: String?
 
     init(settings: AppSettings? = nil) {
         self.settings = settings ?? AppSettings()
@@ -317,7 +329,77 @@ final class AppModel {
     }
 
     func show(_ error: Error) {
+        if case LTError.signedOut = error {
+            // The sign-in card says it, with the button that fixes it.
+            noteSignedOut()
+            return
+        }
         show(error.localizedDescription, error: true)
+    }
+
+    // MARK: Google sign-in
+
+    /// Something on this Mac keeps its files in Google Drive.
+    var usesDrive: Bool {
+        vaults.contains { $0.backend == "drive" } || backups.status?.isDriveTarget == true
+    }
+
+    func noteSignedOut() {
+        guard !googleSignedOut else { return }
+        // A command that started before the new sign-in may still report the old one.
+        if let t = signedInAt, -t.timeIntervalSinceNow < 60 { return }
+        googleSignedOut = true
+        Notifier.post("Sign in with Google again",
+                      "Google signed LockTight out. Open LockTight and choose Sign In with Google. Uploads wait until then.")
+    }
+
+    /// Ask Google whether the sign-in still works, so an expired one shows up before the next
+    /// upload needs it. While a vault is open the mount notices by itself.
+    private func checkSignIn() async {
+        guard let cli, usesDrive, signInTask == nil, phase == .locked || phase == .setup else { return }
+        // While signed out it looks more often, in case someone signed in from Terminal.
+        if let t = signInChecked, -t.timeIntervalSinceNow < (googleSignedOut ? 300 : 6 * 3600) { return }
+        signInChecked = Date()
+        guard let s = try? await cli.json(DriveStatus.self, ["drive", "status", "--verify"]), s.configured else { return }
+        if s.signedIn { googleSignedOut = false } else { noteSignedOut() }
+    }
+
+    /// Sign in through the browser. `sameAccount` refuses a Google account that does not hold
+    /// this Mac's LockTight folder, so a wrong choice in the browser changes nothing.
+    func signInWithGoogle(sameAccount: Bool = true) {
+        guard let cli, signInTask == nil else { return }
+        let t = CLITask(cli: cli, args: ["drive", "login"] + (sameAccount ? ["--same-account"] : []))
+        signInTask = t
+        Task {
+            do {
+                let r = try await t.run()
+                if r.status == 0 {
+                    signedInAgain()
+                } else if !t.cancelled {
+                    show(r.errorMessage, error: true)
+                }
+            } catch {
+                show(error)
+            }
+            signInTask = nil
+        }
+    }
+
+    /// Carry on with everything the lost sign-in held up.
+    private func signedInAgain() {
+        let wasOut = googleSignedOut
+        signedInAt = Date()
+        signInChecked = Date()
+        googleSignedOut = false
+        autoUploadAttempt = nil
+        now = Date()
+        show(wasOut ? "Signed in with Google. Anything that waited continues now." : "Signed in with Google.")
+        maybeAutoUpload()
+        Task {
+            // The first request with the new sign-in; an upload that waits finds it by itself.
+            await refreshStorage()
+            await backups.retryAfterSignIn()
+        }
     }
 
     // MARK: Start
@@ -330,7 +412,9 @@ final class AppModel {
         }
         cli = CLI(binary: bin)
         backups.attach(cli: CLI(binary: bin), network: { [weak self] in self?.network ?? NetworkState() },
-                       autoPaused: { [weak self] in self?.autoUploadsPaused ?? false })
+                       autoPaused: { [weak self] in self?.autoUploadsPaused ?? false },
+                       signedOut: { [weak self] in self?.googleSignedOut ?? false },
+                       noteSignedOut: { [weak self] in self?.noteSignedOut() })
         touchIDUnavailable = Biometry.unavailableReason()
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
@@ -349,6 +433,7 @@ final class AppModel {
             }
         }
         await refreshVaults()
+        await checkSignIn()
     }
 
     func refreshVaults() async {
@@ -442,6 +527,8 @@ final class AppModel {
             lockWhenIdle = false
             phase = .unlocked
             startPolling()
+            // Another Mac may have renamed the vault.
+            Task { await refreshVaults() }
         case .unmountRetry:
             show("Finder or another app is still using files in the vault; closing them.")
         case .error(let e):
@@ -454,7 +541,9 @@ final class AppModel {
             let wasUnlocking = phase == .unlocking
             daemon = nil
             clearUnlocked()
-            if status != 0, let message, wasUnlocking || banner == nil {
+            if status == CLIResult.signedOutStatus {
+                noteSignedOut()
+            } else if status != 0, let message, wasUnlocking || banner == nil {
                 show(message, error: true)
             }
             Task { await refreshVaults() }
@@ -475,6 +564,8 @@ final class AppModel {
         ownsMount = false
         checkWaitsForNetwork = false
         pausedByNetwork = false
+        // An upload that locking cut off is still due.
+        autoCommitRunning = false
         phase = vaults.isEmpty ? .setup : .locked
         for w in lockWaiters { w.resume() }
         lockWaiters.removeAll()
@@ -548,6 +639,7 @@ final class AppModel {
         now = Date()
         if let t = settings.autoUploadsPausedUntil, t <= now { resumeAutoUploads() }
         maybeAutoUpload()
+        Task { await checkSignIn() }
         guard phase == .unlocked, let t = unlockedAt else { return }
         if lockWhenIdle && !jobRunning {
             Task { await lockNow() }
@@ -630,7 +722,7 @@ final class AppModel {
 
     /// Run the auto upload if an upload time has passed and this Mac is ready for it.
     private func maybeAutoUpload() {
-        if autoUploadsPaused { return }
+        if autoUploadsPaused || autoCommitRunning { return }
         let s = settings.autoUpload
         guard s.enabled, !autoUploading else {
             if !s.enabled { autoUploadWaiting = nil; autoUploadHeld = false }
@@ -644,7 +736,12 @@ final class AppModel {
             if autoUploadHeld && phase == .unlocked && (status?.stagedItems ?? 0) == 0 {
                 autoUploadHeld = false
             }
-            if !autoUploadHeld { autoUploadWaiting = nil }
+            // Between two tries the reason of the last failure stays on screen.
+            if !autoUploadHeld { autoUploadWaiting = autoUploadDue ? autoUploadFailure : nil }
+            return
+        }
+        if googleSignedOut {
+            autoUploadWaiting = "sign in with Google again first"
             return
         }
         autoUploadHeld = false
@@ -688,13 +785,35 @@ final class AppModel {
                 return
             }
             // The mount checks the limit again on the exact plan it commits, under the lock.
+            // The upload time counts as handled when the upload ends, not when it starts: see
+            // `autoCommitEnded`.
+            autoCommitRunning = true
             try await c.send(.commit(token: plan.token, maxReplacedOrDeleted: settings.autoUploadAskAbove))
-            settings.autoUploadHandledThrough = Date()
             settings.lastAutoUpload = Date()
             await poll()
         } catch {
-            // Tried again in 15 minutes (or at the next upload time).
-            autoUploadWaiting = "the last try failed (\(error.localizedDescription))"
+            autoCommitRunning = false
+            autoUploadFailed(error.localizedDescription)
+        }
+    }
+
+    /// Tried again in 15 minutes (or at the next upload time).
+    private func autoUploadFailed(_ why: String) {
+        autoUploadAttempt = Date()
+        autoUploadFailure = "the last try failed, and the next is within 15 minutes. \(why)"
+        autoUploadWaiting = autoUploadFailure
+    }
+
+    /// The upload the schedule started has ended. One that failed stays due, so it is tried
+    /// again. One the person stopped is not started again behind their back.
+    private func autoCommitEnded(_ j: JobResult) {
+        autoCommitRunning = false
+        if j.ok || j.stopped == true {
+            settings.autoUploadHandledThrough = Date()
+            autoUploadFailure = nil
+            autoUploadFailureNotified = nil
+        } else {
+            autoUploadFailed(j.message)
         }
     }
 
@@ -718,8 +837,15 @@ final class AppModel {
         guard let c = control, phase == .unlocked else { return }
         do {
             let st = try await c.send(.status, as: MountStatus.self, timeout: 10)
+            let previous = status
             status = st
             if settings.internetMode != st.internetMode { settings.internetMode = st.internetMode }
+            if st.signedOutSince != nil || st.job?.needsSignIn == true {
+                noteSignedOut()
+            } else if googleSignedOut, previous?.signedOutSince != nil {
+                // Signed in from Terminal, or by the upload that waited for it.
+                googleSignedOut = false
+            }
             if let lj = st.lastJob {
                 if let seen = lastJobSeen, seen != lj.finished { announce(lj) }
                 lastJobSeen = lj.finished
@@ -766,13 +892,19 @@ final class AppModel {
         if ["commit", "upload", "repair", "check", "cleanup"].contains(j.kind) {
             Task { await refreshStorage() }
         }
+        let automatic = autoCommitRunning && j.kind == "commit"
+        if automatic { autoCommitEnded(j) }
         if j.stopped == true {
             show(j.message)
             return
         }
         guard j.ok else {
             show("\(JobView.title(j.kind)) failed: \(j.message)", error: true)
-            Notifier.post("\(JobView.title(j.kind)) failed", j.message)
+            // A scheduled upload tries again every 15 minutes: say the same thing only once.
+            if !automatic || autoUploadFailureNotified != j.message {
+                Notifier.post("\(JobView.title(j.kind)) failed", j.message, force: automatic)
+            }
+            if automatic { autoUploadFailureNotified = j.message }
             return
         }
         switch j.kind {
@@ -980,6 +1112,8 @@ final class AppModel {
             if r.downloaded {
                 show("Changes from another Mac are now in Finder." + (r.notes.isEmpty ? "" : " " + r.notes.joined(separator: " ")))
                 await poll()
+                // The other Mac may have renamed the vault.
+                await refreshVaults()
                 Task { await refreshStorage() }
             } else {
                 show("Up to date: no changes from other Macs.")
@@ -995,9 +1129,22 @@ final class AppModel {
         guard let cli, let v = vault else { return }
         await lockNow()
         let r = try await cli.run(["destroy", "--yes"], vault: v.id, secrets: ["PASSPHRASE": passphrase])
-        if r.status != 0 { throw LTError.cli(r.errorMessage) }
+        if r.status != 0 { throw r.failure }
         settings.selectedVault = nil
         await refreshVaults()
+    }
+
+    /// Name the open vault, or take its name away with an empty one.
+    func renameVault(_ name: String) async {
+        guard let c = control else { return }
+        do {
+            try await c.send(.name(name), timeout: 180)
+            await refreshVaults()
+            await poll()
+            show(name.isEmpty ? "The vault has no name now." : "The vault is now called \(vault?.title ?? name).")
+        } catch {
+            show(error)
+        }
     }
 
     // MARK: Setup
@@ -1008,9 +1155,11 @@ final class AppModel {
     }
 
     /// Create a vault; returns the recovery kit.
-    func createVault(backend: String, passphrase: String) async throws -> InitReply {
+    func createVault(backend: String, name: String, passphrase: String) async throws -> InitReply {
         guard let cli else { throw LTError.notFound("the locktight tool is missing") }
-        return try await cli.json(InitReply.self, ["init", "--backend", backend],
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await cli.json(InitReply.self,
+                                  ["init", "--backend", backend] + (name.isEmpty ? [] : ["--name=" + name]),
                                   secrets: ["NEW_PASSPHRASE": passphrase])
     }
 

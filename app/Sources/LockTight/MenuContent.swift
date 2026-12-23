@@ -14,6 +14,7 @@ struct MenuContent: View {
             if let b = model.banner {
                 BannerView(banner: b) { model.banner = nil }
             }
+            if model.phase != .setup { SignInCard(compact: true) }
             switch model.phase {
             case .starting:
                 ProgressView().frame(maxWidth: .infinity)
@@ -111,7 +112,7 @@ struct MenuContent: View {
                 .foregroundStyle(model.phase == .unlocked ? Tint.mint.base : .secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text("LockTight").font(.headline)
-                Text(stateLine).font(.caption).foregroundStyle(.secondary)
+                Text(stateLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
     }
@@ -120,6 +121,7 @@ struct MenuContent: View {
         switch model.phase {
         case .unlocked:
             var s = "Unlocked"
+            if let n = model.vault?.name { s += " · \(n)" }
             if let v = model.status?.vaultVersion { s += " · version \(v)" }
             return s
         case .unlocking: return model.awaitingTouchID ? "Waiting for Touch ID…" : "Unlocking…"
@@ -234,7 +236,7 @@ struct VaultPicker: View {
             set: { model.settings.selectedVault = $0 }
         )) {
             ForEach(model.vaults) { v in
-                Text("\(v.shortId) · \(v.backendLabel) · \(created(v))").tag(v.id)
+                Text("\(v.titleWithId) · \(v.backendLabel) · \(created(v))").tag(v.id)
             }
         }
         .disabled(model.phase != .locked)
@@ -257,7 +259,7 @@ struct UnlockForm: View {
             if model.vaults.count > 1 {
                 VaultPicker()
             } else if let v = model.vault, !compact {
-                Text("Vault \(v.shortId) · \(v.backendLabel)").foregroundStyle(.secondary)
+                Text("\(v.title) · \(v.backendLabel)").foregroundStyle(.secondary)
             }
             SecureField("Passphrase", text: $passphrase)
                 .textFieldStyle(.roundedBorder)

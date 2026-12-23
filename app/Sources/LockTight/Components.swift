@@ -117,6 +117,97 @@ struct TransferControls: View {
     }
 }
 
+/// A vault's name while it is typed, with what is wrong with it or where it shows.
+struct VaultNameField: View {
+    @Binding var name: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Vault name (optional), such as Family photos", text: $name)
+                .textFieldStyle(.roundedBorder)
+            if name.count > VaultEntry.maxName {
+                Text("At most \(VaultEntry.maxName) characters.").font(.caption).foregroundStyle(Tint.rose.base)
+            } else {
+                Text("Shown on your Macs, also while the vault is locked. On Google Drive it is encrypted.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Google signed LockTight out: what that means, and the button that fixes it. Shown on every
+/// page, on the lock page and in the menu until the sign-in works again.
+struct SignInCard: View {
+    @Environment(AppModel.self) private var model
+    var compact = false
+
+    var body: some View {
+        if model.googleSignedOut || (compact && model.signInTask != nil) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Google signed LockTight out", systemImage: "person.crop.circle.badge.exclamationmark")
+                    .font(compact ? .callout.weight(.semibold) : .headline)
+                Text("Sign in again to continue. Until then uploads wait, and nothing is lost.")
+                    .font(compact ? .caption : .callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let t = model.signInTask {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Finish signing in in your browser…").font(compact ? .caption : .callout)
+                        Spacer(minLength: 0)
+                        Button("Cancel") { t.cancel() }
+                    }
+                } else {
+                    Button { model.signInWithGoogle() } label: {
+                        Label("Sign In with Google", systemImage: "arrow.right.circle.fill")
+                            .frame(maxWidth: compact ? .infinity : nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Tint.peach.soft))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Tint.peach.base.opacity(0.35), lineWidth: 1))
+        }
+    }
+}
+
+/// What a running upload, check or backup waits for, under its progress bar.
+struct TransferWaitLabel: View {
+    let wait: TransferWait
+    /// Waits as long as it takes (uploads and backups). Other jobs stop after 15 minutes.
+    var patient: Bool
+    /// A vault job keeps the vault open while it waits.
+    var staysUnlocked = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            switch wait {
+            case .signIn:
+                Label("Waiting for you to sign in with Google", systemImage: "person.crop.circle.badge.exclamationmark")
+                    .foregroundStyle(Tint.peach.base)
+            case .internet(let since):
+                Label {
+                    Text("Waiting for the Internet connection since \(since, style: .time)")
+                } icon: {
+                    Image(systemName: "wifi.exclamationmark")
+                }
+                .foregroundStyle(Tint.peach.base)
+            }
+            Text(patient
+                ? "It continues by itself, however long that takes. What is already on Drive is not sent again.\(staysUnlocked ? " LockTight stays unlocked until then." : "")"
+                : "It continues by itself when the connection is back. After 15 minutes it stops, and nothing half done is kept.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+    }
+}
+
 /// "Pause Automatic Uploads" with its choices, or "Resume Automatic Uploads" while they are paused.
 struct AutoUploadPauseButton: View {
     @Environment(AppModel.self) private var model
@@ -162,15 +253,8 @@ struct JobProgressView: View {
             } else {
                 ProgressView().progressViewStyle(.linear)
             }
-            if let t = job.offlineSince {
-                Label {
-                    Text("Waiting for the Internet connection since \(Date(timeIntervalSince1970: TimeInterval(t)), style: .time)")
-                } icon: {
-                    Image(systemName: "wifi.exclamationmark")
-                }
-                .font(.caption)
-                .foregroundStyle(Tint.peach.base)
-                .help("The job carries on by itself when the connection is back. After 15 minutes without a connection it stops, and nothing half done is kept.")
+            if let w = job.wait {
+                TransferWaitLabel(wait: w, patient: job.canPause == true, staysUnlocked: true)
             }
             Text(detail).font(.caption).foregroundStyle(.secondary).monospacedDigit()
             if job.transferState == .paused {
@@ -303,6 +387,9 @@ struct Page<Content: View>: View {
     /// and the padding is inside it, so nothing is cut off short of the edge. Pages built around
     /// a List or Table pass false: the list scrolls by itself and fills the height.
     var scrolls = true
+    /// Whether the page shows the card for a lost Google sign-in. The pages with their own
+    /// sign-in button leave it out.
+    var showsSignIn = false
     @ViewBuilder var content: Content
 
     /// The page for a sidebar section: its name, icon and tint.
@@ -313,14 +400,16 @@ struct Page<Content: View>: View {
         self.subtitle = subtitle
         symbol = section.symbol
         tint = section.tint
+        showsSignIn = section != .security
         self.scrolls = scrolls
         self.content = content()
     }
 
     init(title: String, subtitle: String? = nil, symbol: String? = nil, tint: Tint = .sky,
-         scrolls: Bool = true, @ViewBuilder content: () -> Content)
+         scrolls: Bool = true, showsSignIn: Bool = false, @ViewBuilder content: () -> Content)
     {
         self.title = title
+        self.showsSignIn = showsSignIn
         self.subtitle = subtitle
         self.symbol = symbol
         self.tint = tint
@@ -359,6 +448,7 @@ struct Page<Content: View>: View {
                     }
                 }
             }
+            if showsSignIn { SignInCard() }
             content
         }
     }

@@ -4,11 +4,13 @@
 
 use serde::Serialize;
 
-use crate::backend::retry;
+use crate::backend::{DynBackend, RetryPolicy, retry};
 use crate::catalog::BlobState;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::format::Geometry;
 use crate::names::{ObjectName, config_name};
 use crate::preflight::fmt_bytes;
+use crate::progress::JobControl;
 use crate::vault::Vault;
 
 const GIB: u64 = 1 << 30;
@@ -87,6 +89,99 @@ pub fn upload_headroom(blob_size: u64, parity_m: u64) -> u64 {
     blob_size * (1 + parity_m)
 }
 
+/// Room an upload must leave on the storage: for the file list, for other apps, and so the
+/// account is never filled to the brim (a full Google account also stops receiving mail).
+pub const SPARE: u64 = GIB;
+
+/// The most that `bytes` of new files can take on the storage while they upload, before
+/// compression: the Active Tail again with the new data after it, in whole blobs, and the
+/// parity files of every group that gets a new blob. `open` is the group still being filled, as
+/// (free places, parity files); new groups have `k` places and `m` parity files.
+fn room_needed(
+    geometry: Geometry,
+    tail_used: u64,
+    bytes: u64,
+    open: Option<(u64, u64)>,
+    (k, m): (u64, u64),
+) -> u64 {
+    let data = tail_used + bytes;
+    let sealed = data / geometry.capacity();
+    let blobs = data.div_ceil(geometry.capacity()).max(1);
+    let (mut left, mut parity) = (sealed, 0);
+    if left > 0
+        && let Some((free, open_m)) = open
+        && free > 0
+    {
+        parity += open_m;
+        left = left.saturating_sub(free);
+    }
+    if m > 0 {
+        parity += left.div_ceil(k.max(1)) * m;
+    }
+    (blobs + parity) * geometry.blob_size
+}
+
+/// Refuse an upload that would leave less than [`SPARE`] free. No known limit always passes.
+fn refuse_if_short(space: &Space, needed: u64) -> Result<()> {
+    let Some(free) = space.free else {
+        return Ok(());
+    };
+    if free >= needed.saturating_add(SPARE) {
+        return Ok(());
+    }
+    let mut m = format!(
+        "{} has too little space, so nothing was uploaded. This upload can take up to {} and \
+         LockTight keeps {} free, but only {} is left. Free up at least {}",
+        space.service,
+        fmt_bytes(needed),
+        fmt_bytes(SPARE),
+        fmt_bytes(free),
+        fmt_bytes(needed + SPARE - free),
+    );
+    match space.trash {
+        Some(t) if t >= 100 << 20 => {
+            m.push_str(&format!(
+                " (emptying the Drive trash frees {})",
+                fmt_bytes(t)
+            ));
+        }
+        _ => {}
+    }
+    m.push_str(", then upload again.");
+    Err(Error::NoRoom(m))
+}
+
+/// Ask the storage for its free space and refuse an upload of up to `needed` bytes that would
+/// not fit. Waits for storage as `policy` allows; a provider that cannot tell never refuses.
+pub(crate) async fn check_room(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    control: &JobControl,
+    needed: u64,
+) -> Result<()> {
+    match ask_space(backend, policy, control).await? {
+        Some(space) => refuse_if_short(&space, needed),
+        None => Ok(()),
+    }
+}
+
+/// The storage's space, if it can tell. Fails only when the storage cannot be reached.
+async fn ask_space(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    control: &JobControl,
+) -> Result<Option<Space>> {
+    let ask = retry(policy, "ask for the free space", || backend.space());
+    match control.unless_stopped(ask).await {
+        Err(e @ (Error::Cancelled | Error::SignedOut | Error::Network(_))) => Err(e),
+        Err(e) => {
+            tracing::warn!("the free space is unknown: {e}");
+            Ok(None)
+        }
+        r => r,
+    }
+}
+
 /// Warn when the storage is getting full (less than a tenth left, at least 1 GiB and at most
 /// 20 GiB), and more strongly when the changes waiting to upload, plus the room an upload
 /// session needs, would not fit.
@@ -151,6 +246,46 @@ pub fn space_warning(
 }
 
 impl Vault {
+    /// At the start of an upload that can be stopped: wait until the storage answers, however
+    /// long the connection or the Google sign-in is missing. Does nothing for other jobs, which
+    /// fail or wait by themselves.
+    pub async fn wait_for_storage(&self) -> Result<()> {
+        let ctl = &self.progress.control;
+        if ctl.is_open() {
+            ask_space(&self.backend, &self.upload_retry(), ctl).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse to upload `bytes` of new files (their size before compression) if the storage
+    /// would have less than [`SPARE`] left. Nothing is written.
+    pub async fn check_room(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let cap = self.geometry.capacity();
+        let tail = self
+            .catalog
+            .active_tail()?
+            .map_or(0, |t| cap - t.padding_bytes);
+        let open = match self.catalog.open_stripe()? {
+            Some(s) => {
+                let used = self.catalog.stripe_members(s.stripe_id)?.len();
+                Some((s.k.saturating_sub(used) as u64, s.m as u64))
+            }
+            None => None,
+        };
+        let (k, m) = self.catalog.parity_params()?;
+        let needed = room_needed(self.geometry, tail, bytes, open, (k as u64, m as u64));
+        check_room(
+            &self.backend,
+            &self.upload_retry(),
+            &self.progress.control,
+            needed,
+        )
+        .await
+    }
+
     /// The storage overview. Lists the LockTight folder once and asks the provider for the room
     /// left; when that fails (offline), the rest of the report still comes back.
     pub async fn storage(&self, pending_upload: u64) -> Result<StorageReport> {
@@ -229,6 +364,37 @@ mod tests {
             free: Some(free),
             trash: Some(0),
         }
+    }
+
+    #[test]
+    fn an_upload_needs_whole_blobs_parity_and_a_gib_to_spare() {
+        let g = Geometry::new(BLOB).unwrap();
+        let cap = g.capacity();
+        // One small file: one blob, and no full blob that needs parity yet.
+        assert_eq!(room_needed(g, 0, 10, None, (40, 2)), BLOB);
+        // Two full blobs and a bit: three blobs, and the two parity files of a new group.
+        assert_eq!(room_needed(g, 0, 2 * cap + 1, None, (40, 2)), 5 * BLOB);
+        // What is in the tail is written again with it, and pushes it over a blob.
+        assert_eq!(room_needed(g, cap - 5, 10, None, (40, 2)), 4 * BLOB);
+        // The open group is written again, and has no room for all: a second group.
+        assert_eq!(
+            room_needed(g, 0, 3 * cap, Some((1, 2)), (40, 2)),
+            (3 + 2 + 2) * BLOB
+        );
+        // Without parity only the blobs count.
+        assert_eq!(room_needed(g, 0, 3 * cap, None, (0, 0)), 3 * BLOB);
+
+        // Exactly enough with 1 GiB to spare passes, one byte less does not.
+        assert!(refuse_if_short(&drive(15 * GIB, BLOB + GIB), BLOB).is_ok());
+        let e = refuse_if_short(&drive(15 * GIB, BLOB + GIB - 1), BLOB).unwrap_err();
+        assert!(matches!(e, Error::NoRoom(_)));
+        assert!(e.to_string().contains("Google Drive has too little space"));
+        let no_limit = Space {
+            total: None,
+            free: None,
+            ..drive(GIB, GIB)
+        };
+        assert!(refuse_if_short(&no_limit, 900 * GIB).is_ok());
     }
 
     #[test]

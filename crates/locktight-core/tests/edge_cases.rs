@@ -122,6 +122,7 @@ fn settings() -> Settings {
     Settings {
         retry: RetryPolicy {
             offline_patience: Duration::from_secs(60),
+            wait_for_sign_in: false,
             ..RetryPolicy::fast()
         },
         lease_settle: Duration::ZERO,

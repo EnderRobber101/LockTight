@@ -69,15 +69,16 @@ owner's other Drive files are never touched; Google itself enforces that.
 | 4 | The SwiftUI menu bar app, Touch ID, auto-lock, the recovery kit screens | 2026-12-19 |
 | 5 | Encrypted backups of Mac folders, with a key file kept on a USB drive | 2026-12-19 |
 | Reviews | Every everyday feature in the app, storage overview, Clean Up, What Google Sees, Finder name, automatic upload, stray cleanup | 2026-12-20 |
+| Reviews | Pause and Stop, sign-in from the app, a check for room, uploads that wait out any outage, vault names | 2026-12-21 and 22 |
 
 ### Size of the code
 
 | Part | Language | Lines |
 |---|---|---|
-| `crates/locktight-core` (engine, with its tests) | Rust | about 29,800 |
-| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 8,700 |
-| `crates/locktight-cli` (command-line tool) | Rust | about 3,400 |
-| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 10,600 |
+| `crates/locktight-core` (engine, with its tests) | Rust | about 31,600 |
+| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 8,800 |
+| `crates/locktight-cli` (command-line tool) | Rust | about 3,500 |
+| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 11,200 |
 | `vendor/nfsserve` (patched NFS server library) | Rust | about 5,000 |
 
 ---
@@ -934,7 +935,23 @@ app needs no Google review. With it, LockTight cannot see the owner's other file
 - **What was decided.** Stay in **Testing** mode with the owner listed as a test user. That needs
   nothing else.
 - **The cost.** Google expires refresh tokens after 7 days for apps in Testing, so about once a
-  week LockTight asks to sign in again (**Sign In Again…** in the app). Data is not affected.
+  week LockTight asks to sign in again. Data is not affected.
+- **Fixed in the app (owner, 2026-12-22).** Before, uploads failed with a technical message that
+  told the owner to use Terminal, and a failed automatic upload waited for its next scheduled time.
+  Now:
+  - Google's refusal is its own kind of error (`Error::SignedOut`). The command-line tool ends with
+    status 3 for it, so the app never has to read the message text.
+  - The app shows a card, **Google signed LockTight out**, with a **Sign In with Google** button. It
+    is in the menu bar window, on the lock page and on every page. One notification is sent.
+  - The app looks for it by itself: at launch, every 6 hours while the vault is locked, and all the
+    time while it is open.
+  - An upload or backup that is running when it happens waits, then continues after the sign-in.
+  - After the sign-in, an automatic upload or backup that was due starts at once. One that failed
+    for another reason stays due and is tried again within 15 minutes.
+  - Signing in with a different Google account is refused when that account does not hold this
+    Mac's LockTight folder, and the old sign-in is kept.
+- **How it was checked.** `scripts/app-signin-test.sh` runs the app's own logic with stand-ins for
+  Google and the browser. It has not been tried with a sign-in that Google itself let expire.
 - **How to avoid it.** The guide explains how to publish later (a free GitHub Pages site works, and
   no logo, to avoid verification).
 
@@ -1013,6 +1030,9 @@ app needs no Google review. With it, LockTight cannot see the owner's other file
 
 ### Decision: jobs wait out a lost connection
 
+**Changed on 2026-12-22:** uploads and backups now wait without a limit (next section). The 15
+minutes below still hold for restores, checks and Clean Up.
+
 - **The question.** The owner asked what happens if the Internet drops during an upload or a
   download.
 - **Before.** A lost connection was retried like a server error: 8 tries over about a minute.
@@ -1051,6 +1071,48 @@ app needs no Google review. With it, LockTight cannot see the owner's other file
   answers, and small test servers check a slow upload, a stuck upload and a dead HTTP/2
   connection. The cut-off download was reproduced before it was fixed. The Internet was not
   switched off during a real transfer to Google Drive.
+
+### Decision: an upload never gives up on the connection (owner, 2026-12-22)
+
+- **The request.** A large upload started over when the Internet was out for more than 15 minutes.
+  The owner asked for it to continue from the blob that was cut off, and for that blob to be
+  handled properly.
+- **What was built.** An upload or backup that can be paused now treats a lost connection like a
+  pause. It waits as long as it takes, and the owner can still stop it. Blobs that are already on
+  Drive are not sent again.
+- **The blob that was cut off** (`send_object` in `backend/mod.rs`):
+  1. LockTight asks Google how much of it arrived, and continues from the last confirmed byte.
+  2. Google keeps an unfinished upload for a week. If it is gone, only that blob is sent again, from
+     a copy on the Mac or by encrypting the same data again.
+  3. Before sending it again, LockTight removes a finished copy with the same name, in case Google
+     had stored the blob and only the answer was lost. So there are never two copies.
+- **The lease after a long wait.** Another Mac may have taken over the vault meanwhile. The lease is
+  confirmed again before the file list is published. If it is gone, the upload stops and the other
+  Mac's work is left alone.
+- **What it costs.** LockTight stays unlocked while an upload waits, and the app says so.
+- **What it does not cover.** Quitting LockTight, a crash or a restart of the Mac ends the upload.
+  The next one starts over, and Clean Up removes what was left.
+- **Commands typed in Terminal** still give up after 15 minutes, because they have no Stop button.
+- **How it was checked.** With the fake Drive and the simulated connection: an outage longer than the
+  patience, a dropped upload that had been stored and one that had not, a takeover during the
+  outage, and a sign-out during an upload and during a backup. Not yet on the real Google Drive.
+
+### Decision: check the room before an upload (owner, 2026-12-22)
+
+- **Before.** LockTight warned when space was low but let the upload start. It then failed with
+  Google's own error text.
+- **The rule.** An upload starts only if the storage has room for the most it can take, **plus
+  1 GiB**. Otherwise nothing is sent, and the message says how much is needed, how much is left, how
+  much to free, and what emptying the Drive trash would give.
+- **What is counted** (`storage.rs`): the new files before compression, the Active Tail that is sent
+  again, whole 256 MiB blobs, and the parity files of each group that gets a new blob. So even a
+  small file needs 256 MiB, plus the 1 GiB.
+- **What passes without the check:** renames, moves and deletions. They add no data, and deleting is
+  how to make room.
+- **Backups** follow the same rule.
+- **If the Drive fills anyway**, for example because another app uploads at the same time, the job
+  stops, removes what it sent and says that Google Drive is full.
+- An account without a storage limit always passes.
 
 ### Decision: pause, continue and stop an upload (owner, 2026-12-21)
 
@@ -1453,8 +1515,9 @@ all of these hold:
 - no other job is running;
 - the network is not metered, unless allowed.
 
-A time missed while locked, asleep or offline runs at the next chance. A failed attempt retries
-after 15 minutes.
+A time missed while locked, asleep or offline runs at the next chance. A failed upload stays due and
+is tried again after 15 minutes, and the reason stays on screen until then. The same reason is
+notified once. An upload that the owner stopped is not started again until its next time.
 
 **What it does:**
 
@@ -1489,6 +1552,17 @@ window, in Settings → Uploads, and in the question that Stop asks.
 - **Why the review threshold.** A mistake, or a program gone wrong, could replace or delete many
   files while the owner is away. Holding large batches keeps that from reaching the vault
   unreviewed. Deleted files can still be restored until Clean Up either way.
+
+### Vault names (owner, 2026-12-22)
+
+- **What it is.** A vault can have a name of up to 40 characters, such as "Family photos". It is
+  asked when the vault is made, and can be changed in **Account & Security** or with
+  `locktight name`. A vault without a name shows the first 8 characters of its id.
+- **Where it is kept.** In the encrypted file list on Drive, so Google cannot read it and every Mac
+  gets it. Each Mac also keeps a readable copy next to the vault's other files. The lock page needs
+  it before the vault is unlocked.
+- **What it reveals.** Someone who can read the files of the owner's Mac account can read the name.
+- Only the writer Mac can change it.
 
 ### Other app features
 
@@ -1741,10 +1815,11 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 151 passed, 2 skipped by default (including the 650 MB production-blob test) |
+| Rust tests (`cargo test --workspace`) | 164 passed, 2 skipped by default (including the 650 MB production-blob test) |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 44 passed, including the integration tests |
-| `scripts/feature-tests.sh` (damage and every command) | 129 of 129 |
+| Swift tests (`swift test`) | 47 passed, including the integration tests |
+| `scripts/feature-tests.sh` (damage and every command) | 138 of 138 |
+| `scripts/app-signin-test.sh` (Google's sign-out, seen from the app) | 6 of 6 |
 | `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 70 of 70 |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, and a second vault recovered next to the first |
 | `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-21 with the current build, including a Finder tag |
@@ -1764,11 +1839,12 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | `multimac` | A recovered Mac is read-only until a confirmed takeover; a second operation on one Mac fails before writing; the lease never overwrites another holder; unpublished commits wait for Resume; the file list restored from this Mac; snapshots uploaded but not recorded |
 | `approval` (mount) | A stale Finder preview writes nothing and the fresh one names the replacement; the scheduled upload's limit is checked on the real plan; opening leaves an unfinished upload pending |
 | `safe_restore` and `safe_write` | Restore never follows links, never replaces a file it was not asked to, stays inside the folder, keeps existing folders' metadata, and leaves no partial plaintext |
-| `fake_drive` | The real Drive client against the fake: lifecycle, every failure mode, answers cut off part way, sign-in (including a forged redirect), coexistence with decoys, Delete Vault, old folders, stray cleanup, What Google Sees, and what Google can see (names, sizes, no markers, entropy above 7.99 bits per byte) |
+| `fake_drive` | The real Drive client against the fake: lifecycle, every failure mode, answers cut off part way, sign-in (including a forged redirect), a sign-out during an upload and a backup, another Google account, a Drive without enough room or that fills up half-way, an upload that Google dropped, coexistence with decoys, Delete Vault, old folders, stray cleanup, What Google Sees, and what Google can see (names, sizes, no markers, entropy above 7.99 bits per byte) |
 | `parity` | One and two losses rebuilt exactly with the predicted downloads; three refused; frame-level repair; damaged parity; the tail; pause and resume of the check; sampling; one repair interrupted at about 24 points |
 | `backup` | 11 tests: round trips, damage, swapped and rolled-back versions, lost index, new key, pinning, two targets, interrupted runs, freeing space |
 | Mount tests | The filesystem driven as NFS drives it: zip browsing, Finder-style edits, the exact Pre-Flight Diff, file ids kept after commit, restart, Slow mode, pins, kept-offline pages outside the cache limit, the adjustable download limit, a tampered SSD cache, a blob damaged while mounted |
-| `outage` | The connection cut during an upload and during a restore: a short cut is waited out with exact data and the app's waiting notice; a long cut stops cleanly with nothing published and no partial file, the same job runs again, and Clean Up removes what the cut-off upload left; Finder-style reads and server errors are not waited out |
+| `outage` | The connection cut during an upload and during a restore: a short cut is waited out with exact data and the app's waiting notice; a long cut stops cleanly with nothing published and no partial file, the same job runs again, and Clean Up removes what the cut-off upload left; Finder-style reads and server errors are not waited out; an upload with a Stop button waits out a longer outage, and stops when another Mac took over meanwhile |
+| `vault_name` | Named, renamed and unnamed; the name reaches a second Mac; Google cannot see it |
 | `edge_cases` | Finder tags kept and restored; a file that changes while it is read; one that never holds still; unreadable files left out and named; names that differ only in case or accents; a vault from a newer version; an upload and a backup paused, continued and stopped; stopping while the connection is down |
 | `awake` | macOS is asked to stay awake only while data moves (checked with `pmset`) |
 | `tags` (mount) | Tags set in Finder are saved with their items, follow changes from another Mac unless changed here, and can be removed; a stopped upload keeps the changes staged |
@@ -1936,6 +2012,9 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 - **Edge cases, pause and stop (2026-12-21).** The owner asked which cases had been missed. Testing
   and reading the code found seven, and all are fixed (§20). In the same round the owner asked for
   Pause, Resume and Stop for uploads (§12), and for a break in automatic uploads (§14).
+- **Sign-out, room, long outages and names (2026-12-22).** From a list of what was left, the owner
+  chose four things to build: Google's sign-out shown and fixed in the app, a check for room plus
+  1 GiB before each upload, uploads that wait out any outage (all in §12), and vault names (§14).
 
 ### Changes from the original plan
 
@@ -1966,6 +2045,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | Repair replaced the damaged copy in place | Upload, read back, publish, then trash, with a journal | Developer review: a crash must never leave a blob missing |
 | Standard and Slow Internet modes | Slow Internet, Normal and Fast, setting parallel downloads, uploads and read-ahead | Owner's request: fill a 1 Gbps line, and keep a gentle mode for a slow one |
 | Pins kept inside the SSD cache limit | Kept-offline data has no cap; a free-space check leaves 5 GB | Owner keeps more than 10 GB offline |
+| No license chosen (`UNLICENSED`) | Apache 2.0 with the Commons Clause (2026-12-23) | Owner's request: anyone may use and change the code, but nobody may sell it. Plain Apache 2.0, GPL and AGPL all allow selling. PolyForm Noncommercial also bars use at work. The cost is that LockTight is "source available" and not "open source" |
 
 ## 19. Fixes from the developer review
 
@@ -2227,14 +2307,19 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **On a connection slower than about 0.2 Mbit/s** the end of a chunk can take longer than the 3
   minute limit on silence, because LockTight cannot see data leave macOS's network buffers. It then
   asks Google what arrived and continues from there, so this costs time and no data.
-- **A connection lost for more than 15 minutes stops the job.** A large upload then starts again
-  from the beginning, and the blobs it had finished wait for Clean Up.
+- **A connection lost for more than 15 minutes stops a restore, a check or a Clean Up.** Uploads and
+  backups wait without a limit.
+- **Quitting LockTight, a crash or a restart during an upload starts it over.** The blobs it had
+  finished wait for Clean Up.
+- **Leaked recovery words cannot be replaced.** The words open the vault for good, so the only way
+  out today is a new vault with the files moved into it.
 - **Removing a blob from a parity group** downloads it and the group's parity, unless
   `--keep-dead-blobs` is used.
 - **Folder copies in Finder also copy the `NAME.zip.contents` folders.** Turn zip folders off if
   that matters.
 - **Other apps need the Network Volumes permission** to open files on the mount. Finder does not.
-- **Google sign-in expires weekly** while the OAuth app stays in Testing mode.
+- **Google sign-in expires weekly** while the OAuth app stays in Testing mode. The app asks for it
+  and continues afterwards (§12).
 - **Backups:** after making a new backup key, versions under the old key stay until the first
   complete run under the new one.
 

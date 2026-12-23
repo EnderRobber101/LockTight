@@ -2,7 +2,7 @@
 name = "locktight-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "LockTight command-line client (core engine; the Finder mount is `locktight mount`)"
 
 [[bin]]

@@ -696,3 +696,8 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   checked on the real Google Drive (`scripts/live-outage-test.py`, 23 of 23).
 - **2026-12-22:** a 600 MB file across three 256 MiB blobs checked on the real Google Drive, 9 of 9
   (`scripts/live-bigfile-test.py`).
+- **2026-12-22:** four additions (DESIGN.md §12 and §14). Google's weekly sign-out is shown and fixed
+  in the app. An upload starts only with room for it plus 1 GiB. Uploads and backups wait out a lost
+  connection of any length and continue from the blob that was cut off. Vaults can have a name.
+- **2026-12-23:** license chosen: Apache 2.0 with the Commons Clause (`LICENSE`). Anyone may use and
+  change LockTight, but not sell it. The app build copies the file into the app.

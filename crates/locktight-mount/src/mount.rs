@@ -67,6 +67,9 @@ pub struct Status {
     pub pending: locktight_core::writer::PendingWork,
     /// This Mac is the vault's designated writer (otherwise it can only read).
     pub this_mac_writes: bool,
+    /// Google refuses this Mac's sign-in since this Unix time, until someone signs in again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_out_since: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -101,6 +104,8 @@ pub struct JobView {
     /// The job is waiting for a lost Internet connection, since this Unix time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_since: Option<i64>,
+    /// The job is waiting for someone to sign in with Google again.
+    pub needs_sign_in: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -629,6 +634,7 @@ impl Mount {
             transfer: self.fs.store.stats(),
             pending,
             this_mac_writes,
+            signed_out_since: locktight_core::backend::signed_out_since(),
         }
     }
 
@@ -779,6 +785,7 @@ impl Mount {
             files_done: Progress::get(&p.files_done),
             total_files: Progress::get(&p.total_files),
             offline_since: locktight_core::backend::offline_since(),
+            needs_sign_in: c.is_open() && locktight_core::backend::signed_out_since().is_some(),
         })
     }
 
@@ -1241,6 +1248,19 @@ impl Mount {
             .await
     }
 
+    /// Name the vault. The name is encrypted in the catalog like every file name.
+    pub async fn set_name(&self, name: String) -> Result<serde_json::Value> {
+        self.refuse_if_busy()?;
+        self.vault
+            .run(move |v| {
+                Box::pin(async move {
+                    v.set_name(&name).await?;
+                    Ok(serde_json::json!({ "name": v.name()? }))
+                })
+            })
+            .await
+    }
+
     /// Change this Mac's passphrase after checking the current one.
     pub async fn passwd(&self, current: String, new: String) -> Result<serde_json::Value> {
         self.vault
@@ -1454,6 +1474,7 @@ impl Mount {
                 Request::Restore { path } => self.restore(path).await?,
                 Request::Inspect => self.inspect().await?,
                 Request::Parity { set } => self.parity(set).await?,
+                Request::Name { set } => self.set_name(set).await?,
                 Request::Passwd { current, new } => self.passwd(current, new).await?,
                 Request::ResumePlan => self.resume_plan().await?,
                 Request::Resume { token } => self.resume(token)?,
@@ -1675,6 +1696,7 @@ pub async fn commit_staged(
     fs.first_step_done.store(false, Ordering::SeqCst);
     // It may have waited for another job.
     control.checkpoint().await?;
+    vault.wait_for_storage().await?;
     // Read-only: bring the mount up to date (never publishes anything).
     match control
         .unless_stopped_offline(vault.sync_down(false))
@@ -1764,6 +1786,11 @@ async fn commit_held(
     let fs = fs.clone();
     let progress = vault.progress.clone();
     let result = async {
+        // Before the renames and deletions too: all of these changes go, or none.
+        let size = |p: &Path| std::fs::symlink_metadata(p).map_or(0, |m| m.len());
+        vault
+            .check_room(items.iter().map(|(p, _)| size(p)).sum())
+            .await?;
         if !prep.ops.is_empty() {
             if items.is_empty() {
                 progress.control.close().await?;

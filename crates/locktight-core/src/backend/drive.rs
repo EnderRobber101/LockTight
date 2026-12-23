@@ -230,8 +230,14 @@ pub struct TokenProvider {
     http: reqwest::Client,
     endpoints: DriveEndpoints,
     client: OAuthClient,
-    refresh_token: String,
+    refresh_token: StdMutex<String>,
+    /// The refresh token Google refused last, so it is not sent again and again.
+    refused: StdMutex<Option<String>>,
+    /// Where a new sign-in is saved, to pick it up while the vault is open.
+    store: Option<TokenStore>,
     cached: StdMutex<Option<(String, Instant)>>,
+    /// One refresh at a time: parallel transfers all find the access token expired at once.
+    refreshing: tokio::sync::Mutex<()>,
     /// Shared by everything that signs its requests with this account.
     pace: Pace,
 }
@@ -254,26 +260,80 @@ impl TokenProvider {
             http,
             endpoints,
             client,
-            refresh_token,
+            refresh_token: StdMutex::new(refresh_token),
+            refused: StdMutex::new(None),
+            store: None,
             cached: StdMutex::new(None),
+            refreshing: tokio::sync::Mutex::new(()),
             pace: Pace::new(),
         }
     }
 
+    /// When Google refuses the sign-in, look in `store` for a newer one. Without this, signing
+    /// in again would only help the next time the vault is opened.
+    pub fn with_store(mut self, store: TokenStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    fn cached(&self) -> Option<String> {
+        let c = self.cached.lock().unwrap();
+        c.as_ref()
+            .filter(|(_, exp)| Instant::now() < *exp)
+            .map(|(t, _)| t.clone())
+    }
+
+    /// The refresh token to use now: the one Google accepted so far, else a newer one from the
+    /// store. `Error::SignedOut` when there is none; nothing is sent to Google then.
+    fn sign_in(&self) -> Result<String> {
+        let now = self.refresh_token.lock().unwrap().clone();
+        let refused = self.refused.lock().unwrap().clone();
+        if refused.as_ref() != Some(&now) {
+            return Ok(now);
+        }
+        let stored = match &self.store {
+            Some(s) => s.load(&self.client.client_id)?,
+            None => None,
+        };
+        match stored {
+            Some(t) if t != now => {
+                *self.refresh_token.lock().unwrap() = t.clone();
+                Ok(t)
+            }
+            _ => {
+                super::mark_signed_out();
+                Err(Error::SignedOut)
+            }
+        }
+    }
+
     pub async fn access_token(&self) -> Result<String> {
-        if let Some((t, exp)) = self.cached.lock().unwrap().as_ref()
-            && Instant::now() < *exp
-        {
-            return Ok(t.clone());
+        if let Some(t) = self.cached() {
+            return Ok(t);
+        }
+        let _one = self.refreshing.lock().await;
+        if let Some(t) = self.cached() {
+            return Ok(t);
         }
         self.endpoints.check()?;
+        loop {
+            let token = self.sign_in()?;
+            match self.refresh(&token).await {
+                Err(Error::SignedOut) => *self.refused.lock().unwrap() = Some(token),
+                r => return r,
+            }
+        }
+    }
+
+    /// Trade the refresh token for an access token. `Error::SignedOut` if Google refuses it.
+    async fn refresh(&self, refresh_token: &str) -> Result<String> {
         let resp = self
             .http
             .post(&self.endpoints.token_url)
             .form(&[
                 ("client_id", self.client.client_id.as_str()),
                 ("client_secret", self.client.client_secret.as_str()),
-                ("refresh_token", self.refresh_token.as_str()),
+                ("refresh_token", refresh_token),
                 ("grant_type", "refresh_token"),
             ])
             .send()
@@ -286,9 +346,20 @@ impl TokenProvider {
             )));
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.map_err(map_reqwest)?;
+            #[derive(Deserialize)]
+            struct Refusal {
+                error: String,
+            }
+            // Expired after 7 days (a Google Cloud app in Testing), withdrawn in the Google
+            // account, or unused for six months: Google says the same for all of them.
+            let refusal = serde_json::from_str::<Refusal>(&body).ok();
+            if refusal.is_some_and(|r| r.error == "invalid_grant") {
+                return Err(Error::SignedOut);
+            }
             return Err(Error::Auth(format!(
-                "refreshing the Google access token failed ({status}): {body}. Run `locktight drive login` again."
+                "Google did not renew the sign-in ({status}): {}",
+                body.chars().take(400).collect::<String>()
             )));
         }
         let tr: TokenResponse = resp.json().await.map_err(map_reqwest)?;
@@ -297,6 +368,7 @@ impl TokenProvider {
             tr.access_token.clone(),
             Instant::now() + Duration::from_secs(ttl),
         ));
+        super::mark_signed_in();
         Ok(tr.access_token)
     }
 
@@ -528,7 +600,12 @@ async fn classify(
     Err(match status.as_u16() {
         500 | 502 | 503 | 504 => Error::Transient(msg),
         401 => Error::Auth(msg),
-        404 => Error::NotFound(msg),
+        403 if body.contains("storageQuotaExceeded") => Error::NoRoom(
+            "Google Drive is full. Free up space there (Drive, Gmail and Photos share it), or \
+             use Clean Up, and upload again"
+                .into(),
+        ),
+        404 | 410 => Error::NotFound(msg),
         _ => Error::Backend(msg),
     })
 }
@@ -791,6 +868,23 @@ impl DriveBackend {
             .await?;
         let v: serde_json::Value = resp.json().await.map_err(map_reqwest)?;
         Ok(v["user"]["permissionId"].as_str().map(str::to_string))
+    }
+
+    /// Whether the signed-in account has the LockTight folder this Mac used last (its id is in
+    /// `layout_cache`). `None` when this Mac has not used one yet. A different Google account
+    /// answers that there is no such file.
+    pub async fn has_known_folder(&self, layout_cache: &Path) -> Result<Option<bool>> {
+        let known = std::fs::read(layout_cache)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Layout>(&b).ok())
+            .and_then(|l| l.app_root);
+        let Some(id) = known else { return Ok(None) };
+        let url = self.api(&format!("/drive/v3/files/{id}"));
+        match self.send(|c| c.get(&url).query(&[("fields", "id")])).await {
+            Ok(_) => Ok(Some(true)),
+            Err(Error::NotFound(_)) => Ok(Some(false)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Folders inside the LockTight folder. The current layout never makes subfolders, so every
@@ -1104,6 +1198,14 @@ impl DriveUpload {
         }
     }
 
+    /// Google answers "not found" for an upload it no longer knows.
+    fn lost(e: Error) -> Error {
+        match e {
+            Error::NotFound(m) => Error::UploadLost(m),
+            e => e,
+        }
+    }
+
     async fn query_status(&mut self) -> Result<()> {
         let range = format!("bytes */{}", self.total);
         let session = self.session.clone();
@@ -1112,7 +1214,8 @@ impl DriveUpload {
                 .header(reqwest::header::CONTENT_RANGE, &range)
                 .header(reqwest::header::CONTENT_LENGTH, 0)
         })
-        .await?;
+        .await
+        .map_err(Self::lost)?;
         self.handle(resp).await?;
         self.needs_query = false;
         Ok(())
@@ -1128,8 +1231,8 @@ impl BlobUpload for DriveUpload {
         let end = chunk.offset + chunk.data.len() as u64;
         while self.confirmed < end {
             if self.confirmed < chunk.offset {
-                return Err(Error::Backend(format!(
-                    "upload gap: server has {} bytes, chunk starts at {}",
+                return Err(Error::UploadLost(format!(
+                    "Google has {} bytes, the next piece starts at {}",
                     self.confirmed, chunk.offset
                 )));
             }
@@ -1156,8 +1259,8 @@ impl BlobUpload for DriveUpload {
             };
             if let Err(e) = done {
                 // Google may have more than we heard about, even the whole blob: ask first.
-                self.needs_query |= e.is_transient();
-                return Err(e);
+                self.needs_query |= e.is_transient() || matches!(e, Error::SignedOut);
+                return Err(Self::lost(e));
             }
         }
         Ok(())

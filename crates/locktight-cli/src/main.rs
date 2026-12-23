@@ -121,6 +121,9 @@ enum Cmd {
         /// Allow --save-kit inside a cloud-synced folder (iCloud Drive, Google Drive, Dropbox…)
         #[arg(long)]
         allow_synced: bool,
+        /// A name for the vault (encrypted on Drive, shown on your Macs)
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Set up this Mac from the 24-word recovery kit
     Recover {
@@ -297,6 +300,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WriterCmd,
     },
+    /// Show or change the vault's name (encrypted on Drive, shown on your Macs)
+    Name {
+        /// The new name, or "" to remove it
+        set: Option<String>,
+    },
     /// Show or change parity (Reed–Solomon groups that can rebuild lost blobs)
     Parity {
         /// New setting: K+M (e.g. 40+2, 40+1) or `off`. Applies to blobs written from now on.
@@ -426,9 +434,16 @@ enum DriveCmd {
         /// Print the sign-in URL instead of opening the browser
         #[arg(long)]
         no_browser: bool,
+        /// Refuse a Google account that does not hold the LockTight folder this Mac uses
+        #[arg(long)]
+        same_account: bool,
     },
     /// Show whether Drive credentials are configured
-    Status,
+    Status {
+        /// Also ask Google whether the sign-in still works (with --json)
+        #[arg(long)]
+        verify: bool,
+    },
     /// How much room is left in the Google account (Drive, Gmail and Photos share it)
     Space,
     /// List folders that an earlier LockTight version left inside My Drive/LockTight
@@ -480,9 +495,21 @@ fn main() {
                  (it tells you which folder to remove first)."
             );
         }
+        if matches!(
+            e.downcast_ref::<locktight_core::error::Error>(),
+            Some(locktight_core::error::Error::SignedOut)
+        ) {
+            if std::io::stderr().is_terminal() {
+                eprintln!("Run `locktight drive login`.");
+            }
+            std::process::exit(SIGNED_OUT_EXIT);
+        }
         std::process::exit(1);
     }
 }
+
+/// The exit code when Google refused this Mac's sign-in. The app then offers to sign in.
+const SIGNED_OUT_EXIT: i32 = 3;
 
 fn settings(p: &PerfArgs) -> Settings {
     Settings {
@@ -848,14 +875,21 @@ fn drive_backend(home: &Home, s: &Settings) -> Result<DriveBackend> {
     let client = load_oauth_client(home)?;
     let refresh = token_store()
         .load(&client.client_id)?
-        .ok_or_else(|| anyhow!("no Google Drive sign-in found; run `locktight drive login`"))?;
+        .ok_or(locktight_core::error::Error::SignedOut)?;
+    drive_with(home, s, client, refresh)
+}
+
+/// The Drive of the account that `refresh` signs in to. A newer sign-in saved later is picked up
+/// if Google stops accepting this one.
+fn drive_with(
+    home: &Home,
+    s: &Settings,
+    client: OAuthClient,
+    refresh: String,
+) -> Result<DriveBackend> {
     let http = http_client()?;
-    let tokens = Arc::new(TokenProvider::new(
-        http.clone(),
-        drive_endpoints(),
-        client,
-        refresh,
-    ));
+    let tokens = TokenProvider::new(http.clone(), drive_endpoints(), client, refresh);
+    let tokens = Arc::new(tokens.with_store(token_store()));
     Ok(DriveBackend::new(
         http,
         tokens,
@@ -1244,6 +1278,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             | Cmd::Destroy { .. }
             | Cmd::Parity { set: Some(_) }
+            | Cmd::Name { set: Some(_) }
     );
     if mutating && let Some(info) = mounted(&cli, &home) {
         bail!(
@@ -1260,8 +1295,10 @@ async fn run(cli: Cli) -> Result<()> {
             parity,
             save_kit,
             allow_synced,
+            name,
         } => {
             let (pk, pm) = parse_parity(parity)?;
+            let name = locktight_core::vault_name::clean(name.as_deref().unwrap_or_default())?;
             // Check where the kit file goes before creating anything.
             if let Some(p) = save_kit {
                 if p.exists() {
@@ -1306,6 +1343,12 @@ async fn run(cli: Cli) -> Result<()> {
                 Vault::create(&home, spec, b, id, &pw, geometry, kdf(*kdf_memory_mib), s).await?;
             if (pk, pm) != (40, 2) {
                 v.set_parity(pk, pm).await?;
+            }
+            // The vault exists by now, so its recovery words must be shown whatever happens here.
+            if !name.is_empty()
+                && let Err(e) = v.set_name(&name).await
+            {
+                eprintln!("note: the vault was created without its name ({e}). Name it later.");
             }
             let words = seed.to_words();
             let kit = locktight_core::kit::kit_text(
@@ -1387,6 +1430,7 @@ async fn run(cli: Cli) -> Result<()> {
             DriveCmd::Login {
                 client_secret,
                 no_browser,
+                same_account,
             } => {
                 let client = match client_secret {
                     Some(p) => {
@@ -1412,6 +1456,16 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 })
                 .await?;
+                if *same_account {
+                    let d =
+                        drive_with(&home, &settings(&cli.perf), client.clone(), refresh.clone())?;
+                    if d.has_known_folder(&drive_layout_cache(&home)).await? == Some(false) {
+                        bail!(
+                            "this Google account does not hold the {APP_NAME} folder this Mac \
+                             uses. Nothing was changed. Sign in with the account you used before"
+                        );
+                    }
+                }
                 token_store().save(&client.client_id, &refresh)?;
                 // The account may have changed; look the LockTight folder up again next time.
                 let _ = std::fs::remove_file(drive_layout_cache(&home));
@@ -1419,17 +1473,24 @@ async fn run(cli: Cli) -> Result<()> {
                     "Google Drive connected. The refresh token is stored in the macOS Keychain."
                 );
             }
-            DriveCmd::Status if cli.json => {
-                let (configured, signed_in) = match load_oauth_client(&home) {
+            DriveCmd::Status { verify } if cli.json => {
+                let (configured, mut signed_in) = match load_oauth_client(&home) {
                     Ok(c) => (true, token_store().load(&c.client_id)?.is_some()),
                     Err(_) => (false, false),
                 };
+                if *verify && signed_in {
+                    // Anything but a clear refusal (no connection, say) leaves it as it was.
+                    let r = drive_backend(&home, &settings(&cli.perf))?
+                        .account_id()
+                        .await;
+                    signed_in = !matches!(r, Err(locktight_core::error::Error::SignedOut));
+                }
                 println!(
                     "{}",
                     serde_json::json!({ "configured": configured, "signed_in": signed_in })
                 );
             }
-            DriveCmd::Status => match load_oauth_client(&home) {
+            DriveCmd::Status { .. } => match load_oauth_client(&home) {
                 Ok(c) => {
                     let signed_in = token_store().load(&c.client_id)?.is_some();
                     println!("OAuth client: {}", c.client_id);
@@ -1542,6 +1603,7 @@ async fn run(cli: Cli) -> Result<()> {
                         let dir = vid.map(|v| home.vault_dir(&v));
                         serde_json::json!({
                             "id": id,
+                            "name": dir.as_deref().and_then(locktight_core::vault_name::local),
                             "backend": e.backend.display().to_string(),
                             "created_at": e.created_at,
                             "default": c.default_vault.as_deref() == Some(id.as_str()),
@@ -1565,8 +1627,13 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     " "
                 };
+                let name = hex::decode(id)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .and_then(|v: [u8; 16]| locktight_core::vault_name::local(&home.vault_dir(&v)));
                 println!(
-                    "{d} {id}  {}  created {}",
+                    "{d} {id}  {}{}  created {}",
+                    name.map(|n| format!("{n}  ")).unwrap_or_default(),
                     e.backend.display(),
                     fmt_time(e.created_at)
                 );
@@ -2289,6 +2356,16 @@ async fn run(cli: Cli) -> Result<()> {
                 if !r.failed.is_empty() {
                     bail!("some damage could not be repaired");
                 }
+            }
+        }
+        Cmd::Name { set } => {
+            let mut v = open_vault(&cli, &home).await?;
+            if let Some(s) = set {
+                v.set_name(s).await?;
+            }
+            match v.name()? {
+                Some(n) => println!("{n}"),
+                None => println!("This vault has no name."),
             }
         }
         Cmd::Parity { set } => {

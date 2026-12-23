@@ -38,7 +38,7 @@ echo "Selftest-Passphrase!" > "$T/pass"
 pid=$!
 # A watchdog, so an old build without --selftest (which would open the normal app) or a hang
 # can't keep this running.
-( sleep 150; kill "$pid" 2>/dev/null && echo "FAIL: the self-test did not finish in 150 s" ) &
+( sleep 150 >/dev/null 2>&1; kill "$pid" 2>/dev/null && echo "FAIL: the self-test did not finish in 150 s" ) &
 dog=$!
 wait "$pid"
 status=$?
