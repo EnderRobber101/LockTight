@@ -20,6 +20,7 @@ struct SetupView: View {
     @State private var drive: DriveStatus?
     @State private var backend = "drive"
     @State private var signIn: CLITask?
+    @State private var checking = false
     @State private var working = false
     @State private var vaultName = ""
     @State private var passphrase = ""
@@ -35,10 +36,11 @@ struct SetupView: View {
     init() {}
 
     /// For `--snapshot`: start at a step with sample state.
-    init(previewStep: Step, kit: InitReply? = nil, passphrase: String = "", confirm: String = "",
+    init(previewStep: Step, drive: DriveStatus? = nil, kit: InitReply? = nil, passphrase: String = "", confirm: String = "",
          words: String = "", savedKit: URL? = nil, importedKit: URL? = nil)
     {
         _step = State(initialValue: previewStep)
+        _drive = State(initialValue: drive)
         _kit = State(initialValue: kit)
         _passphrase = State(initialValue: passphrase)
         _confirmPassphrase = State(initialValue: confirm)
@@ -75,8 +77,30 @@ struct SetupView: View {
     // MARK: Google Drive
 
     func loadDrive() async {
-        drive = await model.driveStatus()
-        if step == .drive, drive?.signedIn == true { step = .choose }
+        guard let quick = await model.driveStatus() else { return }
+        drive = quick
+        guard quick.signedIn, step == .drive || step == .choose else { return }
+        // Go on at once, and come back if Google says that the Drive API is still off.
+        step = .choose
+        checking = true
+        let asked = await model.driveStatus(verify: true)
+        checking = false
+        if let asked, asked.apiOff == true, step == .choose, backend == "drive" {
+            drive = asked
+            step = .drive
+        }
+    }
+
+    /// Ask Google again after the owner turned the Drive API on.
+    func checkAgain() {
+        checking = true
+        Task {
+            let asked = await model.driveStatus(verify: true)
+            checking = false
+            guard let asked else { return }
+            drive = asked
+            if asked.signedIn, asked.apiOff != true { step = .choose }
+        }
     }
 
     var driveStep: some View {
@@ -88,15 +112,17 @@ struct SetupView: View {
                     Text("Finish signing in in your browser. This page continues when you're done.")
                 }
                 Button("Cancel") { signIn?.cancel() }
+            } else if drive?.signedIn == true, drive?.apiOff == true {
+                DriveAPIOffCard(checking: checking, checkAgain: checkAgain)
             } else if drive?.configured == true {
-                Text("Your Google Cloud OAuth client is set up. Sign in to allow LockTight to use Drive.")
-                Button("Sign In with Google") { runLogin(clientSecret: nil) }
-                    .buttonStyle(.borderedProminent)
+                Text("Your Google Cloud project is set up. Sign in to allow LockTight to use Drive.")
+                HStack(spacing: 8) {
+                    Button("Sign In with Google") { runLogin(clientSecret: nil) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Use Another File…") { chooseClientSecret() }
+                }
             } else {
-                Text("LockTight uses your own Google Cloud OAuth client (a client_secret_….json file). docs/GOOGLE_OAUTH_SETUP.md explains how to make one in about 10 minutes.")
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Choose OAuth Client File…") { chooseClientSecret() }
-                    .buttonStyle(.borderedProminent)
+                GoogleGuide(chooseFile: chooseClientSecret)
             }
             DisclosureGroup("Testing without Google Drive") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -114,7 +140,7 @@ struct SetupView: View {
     func chooseClientSecret() {
         let p = NSOpenPanel()
         p.allowedContentTypes = [.json]
-        p.message = "Choose the client_secret_….json you downloaded from Google Cloud Console"
+        p.message = "Choose the client_secret_….json file you downloaded from Google"
         if p.runModal() == .OK, let url = p.url {
             runLogin(clientSecret: url)
         }

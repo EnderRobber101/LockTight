@@ -139,6 +139,12 @@ enum Snapshot {
         two.addingVault = true
         render(SetupView(previewStep: .choose).environment(two).frame(width: 760, height: 520), "setup-add-vault", dir)
         render(MainWindow().environment(setup).frame(width: 760, height: 520), "window-setup", dir)
+        let fresh1 = AppModel(preview: .setup)
+        render(MainWindow().environment(fresh1).frame(width: 900, height: 700), "window-first-run", dir)
+        render(SetupView(previewStep: .drive, drive: DriveStatus(configured: true, signedIn: true, apiOff: true))
+            .environment(fresh1).frame(width: 760, height: 420), "setup-drive-off", dir)
+        render(GoogleGuide(chooseFile: {}, showsOtherWay: true).padding(20).frame(width: 680), "setup-guide-other", dir)
+        render(GeneralSettings().environment(fresh1).frame(width: 520), "settings-general", dir)
         let kitWords = "apple river candle orbit maple stone violet ember lunar quiet tiger cloud piano frost amber delta harbor ivory jungle kettle lemon meadow noble olive"
         let sampleKit: InitReply = decode(#"{"vault_id":"\#(vault.id)","words":"\#(kitWords)","kit_text":"(sample)","version":1}"#)
         render(SetupView(previewStep: .create, passphrase: "Correct", confirm: "")

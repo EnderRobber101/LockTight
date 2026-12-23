@@ -1,0 +1,27 @@
+LockTight (beta)
+
+INSTALL
+1. Drag LockTight onto the Applications folder in this window.
+2. Eject this disk, then open LockTight from Applications.
+
+THE FIRST TIME YOU OPEN IT
+macOS says that Apple could not verify LockTight. LockTight is not signed with a
+paid Apple developer account, so macOS cannot check who made it.
+1. Click Done. Do not move it to the Trash.
+2. Open System Settings > Privacy & Security and scroll down.
+3. Next to the message about LockTight, click Open Anyway, and confirm.
+macOS asks only once for each version. If you do not trust this copy, build
+LockTight from its source code instead.
+
+NEXT
+LockTight opens a window with the four steps to connect your Google Drive.
+After that you choose a passphrase and get your recovery kit: 24 words that are
+the only way to open your vault on another Mac. Write them down.
+Later, click the lock icon in the menu bar to open LockTight.
+
+GOOD TO KNOW
+- LockTight needs a Mac with Apple silicon (M1 or later) and macOS 14 or later.
+- This is a beta. Its encryption has not been reviewed by an outside expert yet.
+  Do not let LockTight hold the only copy of anything important.
+- To update, quit LockTight and drag the new version onto Applications. macOS
+  then asks again whether LockTight may use its Keychain item: click Always Allow.

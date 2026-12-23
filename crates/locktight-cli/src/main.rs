@@ -1524,22 +1524,33 @@ async fn run(cli: Cli) -> Result<()> {
                 println!(
                     "Google Drive connected. The refresh token is stored in the macOS Keychain."
                 );
+                // The app asks for this itself, with `status --verify`.
+                if !cli.json {
+                    let d = drive_with(&home, &settings(&cli.perf), client, refresh)?;
+                    if let Err(e @ locktight_core::error::Error::ApiOff) = d.account_id().await {
+                        println!("One step is left: {e}.");
+                    }
+                }
             }
             DriveCmd::Status { verify } if cli.json => {
                 let (configured, mut signed_in) = match load_oauth_client(&home) {
                     Ok(c) => (true, token_store().load(&c.client_id)?.is_some()),
                     Err(_) => (false, false),
                 };
+                let mut api_off = false;
                 if *verify && signed_in {
                     // Anything but a clear refusal (no connection, say) leaves it as it was.
                     let r = drive_backend(&home, &settings(&cli.perf))?
                         .account_id()
                         .await;
                     signed_in = !matches!(r, Err(locktight_core::error::Error::SignedOut));
+                    api_off = matches!(r, Err(locktight_core::error::Error::ApiOff));
                 }
                 println!(
                     "{}",
-                    serde_json::json!({ "configured": configured, "signed_in": signed_in })
+                    serde_json::json!({
+                        "configured": configured, "signed_in": signed_in, "api_off": api_off
+                    })
                 );
             }
             DriveCmd::Status { .. } => match load_oauth_client(&home) {

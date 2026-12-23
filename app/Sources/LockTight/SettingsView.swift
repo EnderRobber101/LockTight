@@ -37,8 +37,33 @@ struct GeneralSettings: View {
                 .font(.caption).foregroundStyle(.secondary)
             LabeledContent("In Finder at", value: model.settings.mountURL.path)
             OpenAtLoginToggle()
+            AboutRow()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// The version, and the licenses that come with the app.
+struct AboutRow: View {
+    var body: some View {
+        LabeledContent("LockTight \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") (beta)") {
+            HStack(spacing: 8) {
+                file("License", "LICENSE", nil)
+                file("Third-Party Notices", "THIRD_PARTY_NOTICES", "txt")
+            }
+        }
+        .help("Built from commit \(Bundle.main.infoDictionary?["LTSourceCommit"] as? String ?? "unknown")")
+    }
+
+    @ViewBuilder
+    func file(_ title: String, _ name: String, _ ext: String?) -> some View {
+        // Both are copied in by scripts/build-app.sh; a plain `swift build` has neither.
+        if let url = Bundle.main.url(forResource: name, withExtension: ext) {
+            Button(title) {
+                let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+                NSWorkspace.shared.open([url], withApplicationAt: textEdit, configuration: NSWorkspace.OpenConfiguration())
+            }
+        }
     }
 }
 

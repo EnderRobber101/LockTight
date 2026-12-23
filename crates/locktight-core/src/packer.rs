@@ -990,6 +990,7 @@ fn copy_err(e: &Error) -> Error {
         Error::Auth(m) => Error::Auth(m.clone()),
         Error::NoRoom(m) => Error::NoRoom(m.clone()),
         Error::SignedOut => Error::SignedOut,
+        Error::ApiOff => Error::ApiOff,
         Error::Cancelled => Error::Cancelled,
         other => Error::Backend(other.to_string()),
     }

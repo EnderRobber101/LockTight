@@ -705,3 +705,7 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   attack. New failsafe: LockTight always leaves 5 GiB free on this Mac's disk, and the app says so
   when space is low (DESIGN.md §19). Checked afterwards by the owner: the mount smoke test passed, and
   `scripts/live-outage-test.py` passed 23 of 23 on the real Google Drive.
+- **2026-12-23:** prepared as a beta for other people. A setup guide in the app and in
+  [SETUP.md](SETUP.md), based on Google's personal mode; the window opens by itself on the first start;
+  a clear message when the Drive API is off; license notices; an installer (`scripts/build-dmg.sh`);
+  and a README that says the project was built with AI (DESIGN.md §12 and §14).

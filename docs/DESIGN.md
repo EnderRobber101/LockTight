@@ -13,7 +13,8 @@ Related documents:
 | [PLAN.md](PLAN.md) | The original plan (imported 2026-12-16), extended sections §9 to §12, and the revision log |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The byte-level reference: formats, key derivations, module tables, test tables |
 | [TESTING.md](TESTING.md) | Step-by-step instructions for running every test yourself |
-| [GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md) | Creating the Google Cloud OAuth client |
+| [SETUP.md](SETUP.md) | The setup guide for users: install, connect Google, first vault, more Macs |
+| [GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md) | Creating the Google Cloud OAuth client, in detail |
 | [README](../README.md) | Building, the Mac app, the CLI commands |
 
 Where this document and ARCHITECTURE.md overlap, ARCHITECTURE.md has the exact byte layouts and
@@ -922,6 +923,8 @@ with the same damage reporting.
   tied to the project, so a different project would not see the vault's files. The setup guide
   says to keep a copy of the client file with the recovery kit.
 - **Setup steps** are in [GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md).
+- **The same for everyone (owner, 2026-12-23).** When LockTight is shared, each person makes their own
+  project. LockTight does not ship a client of its own.
 
 ### Decision: the `drive.file` scope
 
@@ -955,6 +958,23 @@ app needs no Google review. With it, LockTight cannot see the owner's other file
   Google and the browser. It has not been tried with a sign-in that Google itself let expire.
 - **How to avoid it.** The guide explains how to publish later (a free GitHub Pages site works, and
   no logo, to avoid verification).
+
+### Decision: the guide uses Google's personal mode (2026-12-23)
+
+- **What it is.** Google has a [quick setup for personal
+  use](https://support.google.com/cloud/answer/15544987). One page makes the project and the client.
+  Only the account that made it can sign in, and Google says that the 7-day limit and the
+  "unverified app" warning do not apply.
+- **Why.** Strangers have to be able to do this step alone. It takes one page and one switch, and it
+  removes the weekly sign-in.
+- **The limits.** A project that exists cannot be changed to personal mode, and LockTight only sees
+  files made with the same project. The owner's own vault stays on the ordinary project, unless it is
+  made again.
+- **Not tried yet.** The steps come from Google's help pages. No vault has run on a personal mode
+  project so far. The ordinary project stays in the guide as the second way.
+- **When a step is skipped.** If the Drive API is not turned on, Google answers every request with a
+  long technical message. LockTight now recognizes it (`Error::ApiOff`), and the first page of the app
+  says that one step is left, with a button to Google's page and **Check Again**.
 
 ### The client
 
@@ -1380,6 +1400,10 @@ patches are listed in its README).
 
 ### First run and the recovery kit
 
+- **The window opens by itself (2026-12-23)** when there is no vault yet, and when LockTight is opened
+  again while it runs. Before, a new user saw only a small lock icon in the menu bar.
+- **The Google steps are in the app (2026-12-23):** four numbered steps, each with a button for the page
+  it needs. Before, the page named a file that a person with only the app does not have.
 - **Where to store:** Google Drive, or **Testing without Google Drive** (a local folder stands in
   for Drive).
 - **Decision: a passphrase rule (owner, 2026-12-20).** At least 8 characters, a capital letter and
@@ -1566,6 +1590,19 @@ window, in Settings → Uploads, and in the question that Stop asks.
 - **What it reveals.** Someone who can read the files of the owner's Mac account can read the name.
 - Only the writer Mac can change it.
 
+### Decision: a disk image as the installer (2026-12-23)
+
+- **What it is.** `scripts/build-dmg.sh` makes `build/LockTight-VERSION.dmg` with the app, a link to
+  Applications and a short read-me. An installer package (`.pkg`) was not needed: LockTight is one app
+  with nothing to put elsewhere on the Mac.
+- **The first start.** The owner chose not to have an Apple Developer account. macOS therefore blocks the
+  first start of a downloaded copy until the person allows it in System Settings. The read-me is next
+  to the app because it is needed before the app can open.
+- **Which source it is.** The app contains the commit it was built from, and shows it when the pointer is
+  over the version in Settings. The script also writes the SHA-256 of the disk image.
+- **Licenses.** `scripts/make-notices.py` collects the license texts of all libraries inside the app. The
+  build stops if one has no license text.
+
 ### Other app features
 
 - **Notifications** for finished jobs, storage warnings and held uploads.
@@ -1680,7 +1717,8 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 ### First setup with Google Drive
 
-1. The owner creates a Google Cloud OAuth client ([GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md)).
+1. The owner creates a Google Cloud project with an OAuth client, with the steps the app shows
+   ([SETUP.md](SETUP.md)).
 2. LockTight signs in through the browser (PKCE, loopback). The refresh token goes to the
    Keychain.
 3. The owner chooses a passphrase that meets the rule.
@@ -1817,12 +1855,13 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 180 passed, 2 skipped by default (including the 650 MB production-blob test) |
+| Rust tests (`cargo test --workspace`) | 181 passed, 2 skipped by default (including the 650 MB production-blob test) |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
 | Swift tests (`swift test`) | 48 passed, including the integration tests |
 | `scripts/feature-tests.sh` (damage and every command) | 138 of 138 |
-| `scripts/app-signin-test.sh` (Google's sign-out, seen from the app) | 6 of 6 |
+| `scripts/app-signin-test.sh` (Google's sign-out and a Drive API that is off, seen from the app) | 7 of 7 |
 | `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 70 of 70 |
+| `scripts/build-dmg.sh` (the installer checks itself) | passed; the app installed from it opens its setup window on the first start |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, and a second vault recovered next to the first |
 | `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23 with the audited build, including a Finder tag and the free space that Finder sees |
 | `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 |
@@ -2020,6 +2059,9 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
   1 GiB before each upload, uploads that wait out any outage (all in §12), and vault names (§14).
 - **Security audit and disk room (2026-12-23).** The owner asked for a last audit and a failsafe. It
   led to 12 fixes and to the rule that LockTight always leaves 5 GiB on this Mac's disk (§19).
+- **Ready for others as a beta (2026-12-23).** The owner decided that each person sets up their own
+  Google Cloud project. That led to the setup guide, the steps in the app, the installer (§14), the
+  license notices, and a README that says how AI was used.
 
 ### Changes from the original plan
 
@@ -2382,7 +2424,8 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **Folder copies in Finder also copy the `NAME.zip.contents` folders.** Turn zip folders off if
   that matters.
 - **Other apps need the Network Volumes permission** to open files on the mount. Finder does not.
-- **Google sign-in expires weekly** while the OAuth app stays in Testing mode. The app asks for it
+- **Google sign-in expires weekly** with an ordinary Google Cloud project in Testing. A personal mode
+  project should not have this limit (§12). The app asks for it
   and continues afterwards (§12).
 - **Backups:** after making a new backup key, versions under the old key stay until the first
   complete run under the new one.

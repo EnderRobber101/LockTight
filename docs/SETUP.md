@@ -1,0 +1,121 @@
+# Setting up LockTight
+
+From the download to your first encrypted file. It takes about 10 minutes, and you do it once.
+
+LockTight is a **beta**. Its encryption has not been reviewed by an outside expert yet, so keep a
+second copy of anything important.
+
+**You need:**
+- a Mac with Apple silicon (M1 or later) and macOS 14 or later;
+- a Google account with free space in Google Drive;
+- pen and paper, or a USB drive, for your recovery kit.
+
+## 1. Install the app
+
+1. Open `LockTight-0.1.0.dmg` and drag **LockTight** onto **Applications**.
+2. Eject the disk, then open LockTight from Applications.
+3. The first time, macOS says that Apple could not verify LockTight. It is not signed with a paid
+   Apple developer account, so macOS cannot check who made it.
+   - Click **Done**. Do not move it to the Trash.
+   - Open **System Settings → Privacy & Security** and scroll down.
+   - Next to the message about LockTight, click **Open Anyway** and confirm.
+
+If you do not want to trust a download, build the app from this source code. macOS does not ask then:
+
+```bash
+scripts/build-app.sh
+```
+
+To check that a download is complete and unchanged, compare its SHA-256 with the one published next
+to it:
+
+```bash
+shasum -a 256 ~/Downloads/LockTight-0.1.0.dmg
+```
+
+## 2. Connect Google Drive
+
+LockTight opens a window with these four steps and a button for each page.
+
+LockTight signs in through a small Google Cloud project that belongs to **you**. No LockTight server
+sits in between, and nobody else can reach your account. It is free, and Google does not ask for a
+payment card.
+
+1. **Create your Google project.** Open [Google's setup page for personal
+   use](https://console.cloud.google.com/auth/overview/personal) with the Google account whose Drive
+   you want to use. Choose **Desktop app**, agree to Google's terms and click **Continue**.
+2. **Download the file.** Click **Download JSON** before you close Google's window, because Google
+   offers it only once. Keep a copy with your recovery kit: every Mac you use needs this same file.
+3. **Turn on Google Drive.** Open the
+   [Google Drive API page](https://console.cloud.google.com/apis/library/drive.googleapis.com). Check
+   that your new project is selected at the top (Google names it `personal-mode-app`), then click
+   **Enable**.
+4. **Choose the file in LockTight.** Click **Choose File…** and pick the file whose name starts with
+   `client_secret`. Your browser opens. Use the same Google account and allow access.
+
+LockTight asks for one permission: to see and change **only the files it created itself**. It cannot
+read anything else in your Drive.
+
+If Google's page does not work for your account, [GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md) has
+another way and a list of common problems.
+
+## 3. Create your vault
+
+1. Click **Create a New Vault**. A name is optional, and Google cannot see it.
+2. Choose a passphrase with at least 8 characters, a capital letter and a symbol. It unlocks the vault
+   on this Mac only.
+3. LockTight shows your **recovery kit: 24 words**. Write them down, print them, or save them as a text
+   file on a USB drive. LockTight then asks for three of them, to be sure you have them.
+
+> **The 24 words are the only way to open your vault on another Mac.** If this Mac is lost and you
+> do not have them, nobody can open your files, including the people who made LockTight. Anyone who
+> has the words and can reach your Google Drive can read everything, so keep them private.
+
+## 4. Add your files
+
+- **In Finder:** open the **LockTight** folder in your home folder and copy files into it. They wait on
+  your Mac until they are uploaded: once a day at 12:00 PM, or when you click **Upload** in the menu
+  bar.
+- **In the app:** open **Upload** and drop files on the page. They go to Google Drive right away.
+
+Click the lock icon in the menu bar to open LockTight, upload, or lock the vault. LockTight locks by
+itself after a while and when the Mac sleeps. **Settings** has the times.
+
+In Google Drive you see one folder, `LockTight`, with files that have random names. Do not rename,
+move or delete them. **What Google Sees** in the app shows what each one is.
+
+## 5. Add another Mac
+
+1. Install LockTight and open it.
+2. In **Connect Google Drive**, skip to step 4 and choose **the same file** as on your first Mac. With a
+   file from another project, LockTight cannot see your vault.
+3. Click **Recover with My Recovery Kit** and enter the 24 words, or import the text file.
+
+One Mac at a time can change the vault. The others can read it until you make one of them the main
+Mac.
+
+## Updating
+
+Quit LockTight, open the new installer and drag the app onto Applications. macOS asks again whether to
+open it, and whether `locktight` may use its Keychain item. Click **Always Allow**. Your vault and
+settings stay.
+
+## Removing LockTight
+
+1. Upload or copy out anything you still need.
+2. To delete the vault too, use **Account & Security → Delete Vault…**. Its files go to the trash of
+   your Google Drive.
+3. Quit LockTight and move the app to the Trash.
+4. To remove what it kept on this Mac, delete `~/Library/Application Support/LockTight`. **Finder
+   changes that were not uploaded are in there too.**
+5. To end its access to Google, remove it at <https://myaccount.google.com/permissions>.
+
+## Questions
+
+- **Google signed LockTight out.** Click **Sign In with Google** in the app. Nothing is lost, and what
+  waited continues.
+- **"One step is left".** Google Drive is not turned on for your project yet. Do step 2.3, wait a
+  minute and click **Check Again**.
+- **An app other than Finder cannot open files in the LockTight folder.** Allow it in **System Settings
+  → Privacy & Security → Files & Folders → Network Volumes**.
+- **I forgot my passphrase.** Recover the vault with your 24 words and choose a new one.

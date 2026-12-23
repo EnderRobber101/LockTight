@@ -666,6 +666,9 @@ async fn classify(
              use Clean Up, and upload again"
                 .into(),
         ),
+        403 if body.contains("accessNotConfigured") || body.contains("SERVICE_DISABLED") => {
+            Error::ApiOff
+        }
         404 | 410 => Error::NotFound(msg),
         _ => Error::Backend(msg),
     })
@@ -1616,6 +1619,26 @@ mod connection_tests {
             .unwrap_err();
         assert!(e.is_network(), "{e:?}");
         assert!(up.needs_query);
+    }
+
+    /// A setup step was skipped: the owner gets the step, and not Google's raw answer.
+    #[tokio::test]
+    async fn a_drive_api_that_is_off_says_what_to_do() {
+        let answer = |reason: &str| {
+            let body = format!(
+                r#"{{"error":{{"code":403,"message":"Google Drive API has not been used in project 1 before or it is disabled.","errors":[{{"reason":"{reason}"}}]}}}}"#
+            );
+            let r = http::Response::builder().status(403).body(body).unwrap();
+            reqwest::Response::from(r)
+        };
+        let now = tokio::time::Instant::now();
+        let e = classify(answer("accessNotConfigured"), &Pace::new(), now).await;
+        let e = e.unwrap_err();
+        assert!(matches!(e, Error::ApiOff), "{e:?}");
+        assert!(!e.is_transient(), "waiting does not help");
+        assert!(e.to_string().contains("library/drive.googleapis.com"));
+        let e = classify(answer("insufficientPermissions"), &Pace::new(), now).await;
+        assert!(matches!(e, Err(Error::Backend(_))));
     }
 
     /// The network goes away without a word (Wi-Fi change, sleep). Requests share the HTTP/2

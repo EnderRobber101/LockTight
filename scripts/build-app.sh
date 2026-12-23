@@ -37,8 +37,12 @@ cp "$BIN_DIR/LockTight" "$APP/Contents/MacOS/LockTight"
 cp "$ROOT/target/$CONFIG/locktight" "$APP/Contents/Helpers/locktight"
 cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+python3 -I "$ROOT/scripts/make-notices.py" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 VERSION=$("$ROOT/target/$CONFIG/locktight" --version | awk '{print $2}')
+# Which source this app was built from, so that a reviewer can match the two.
+COMMIT=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+[ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] || COMMIT="$COMMIT with changes"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -52,6 +56,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>${VERSION}</string>
+    <key>LTSourceCommit</key><string>${COMMIT}</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>

@@ -55,6 +55,13 @@ pub enum Error {
     /// can be paused wait for a new sign-in; everything else stops with this.
     #[error("Google signed LockTight out on this Mac. Sign in with Google again to continue")]
     SignedOut,
+    /// The owner's Google Cloud project does not have the Drive API turned on (a setup step).
+    #[error(
+        "Google Drive is not turned on for your Google Cloud project yet. Turn on the Google Drive \
+         API at https://console.cloud.google.com/apis/library/drive.googleapis.com, wait a minute \
+         and try again"
+    )]
+    ApiOff,
     /// The storage provider has no room for what is being uploaded.
     #[error("{0}")]
     NoRoom(String),

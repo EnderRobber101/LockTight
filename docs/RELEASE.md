@@ -12,7 +12,9 @@ item says who has to do it.
 - **Security:** audited by the developer on 2026-12-23, with 12 fixes (DESIGN.md §19). An outside
   review is still to come.
 - **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc.
-  That is enough on the Mac that built it. It is not enough to give the app to anyone else.
+  `scripts/build-dmg.sh` makes the installer from it. Other people can use it as a beta, after they
+  allow the first start in System Settings.
+- **Stage:** a beta. The outside security review is still to come.
 
 ## Before publishing the source code
 
@@ -26,7 +28,9 @@ item says who has to do it.
    copyright lines must stay with the code, and its README lists LockTight's changes.
 3. **Commit the work: done (2026-12-23).** Everything is on the branch `main`.
    It still has to be merged into `main`, and there is no copy outside this Mac yet.
-4. **Add continuous testing** (optional). A macOS runner can run `cargo test --workspace`,
+4. **Publish the installer** as a file of a GitHub release, with its SHA-256 (`build/*.sha256`). It is not
+   in the repository.
+5. **Add continuous testing** (optional). A macOS runner can run `cargo test --workspace`,
    `cargo clippy` and `swift test` on every change.
 
 ## Before giving the app to other people
@@ -36,8 +40,8 @@ item says who has to do it.
    `crates/locktight-core/src/crypto.rs`. Moving to `aws-lc-rs` needs care with the recovery kit
    (DESIGN.md §20). A security review of the whole design is also worth having.
 2. **Apple Developer ID** (owner). Skipped for now (2026-12-22): the app will not be in the App
-   Store. Without it people can still open the app, after a warning from macOS. To add it, join the Apple Developer Program and create a Developer ID
-   Application certificate. Then the build must:
+   Store. Without it people can still open the app, after they allow it in System Settings. To add it, join the
+   Apple Developer Program and create a Developer ID Application certificate. Then the build must:
    - sign the helper and the app with that identity. The hardened runtime is already on
      (2026-12-23);
    - check that Touch ID works with a real fingerprint in that build;
@@ -47,20 +51,15 @@ item says who has to do it.
 3. **Intel Macs** (developer, if wanted). The build is Apple silicon only. A universal build
    needs the `x86_64-apple-darwin` Rust target, `lipo` for the helper, and
    `swift build --arch arm64 --arch x86_64` for the app.
-4. **Google sign-in** (owner).
-   - Today each person connects their own Google Cloud OAuth client
-     ([GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md)). For a public app, LockTight would ship
-     one client instead.
-   - Move the OAuth app from Testing to In production. In Testing, Google signs LockTight out
-     every 7 days.
-   - LockTight uses only the `drive.file` scope, which Google lists as non-sensitive, so no
-     security assessment is needed. Google may still ask to verify the app's name, logo and
-     privacy policy.
-5. **Third-party notices** (developer). The Rust and Swift dependencies' licenses (mostly MIT and
-   Apache 2.0) ask for their notices to ship with the app. A tool such as `cargo-about` can
-   collect them into one file for the app bundle. LockTight's own `LICENSE` is already copied into
-   the app by `scripts/build-app.sh`.
-6. **Version numbers** (developer). The version comes from the workspace (`0.1.0`) and goes into
+4. **Google sign-in: decided (2026-12-23).** Each person makes their own Google Cloud project, and
+   [SETUP.md](SETUP.md) and the app show how. One thing is left (owner): try the personal mode steps
+   once with a real Google account, because they have only been checked against Google's help pages.
+5. **Third-party notices: done (2026-12-23).** `scripts/make-notices.py` collects them, and the app shows
+   them under **Settings → General**.
+6. **The installer on another Mac** (owner). Download it there with a browser and follow
+   [SETUP.md](SETUP.md). The first start of a downloaded copy cannot be tested on the Mac that built it
+   without going through macOS's own prompts.
+7. **Version numbers** (developer). The version comes from the workspace (`0.1.0`) and goes into
    the app's `Info.plist`. Raise it for each release.
 
 ## Still to verify on the real Google Drive

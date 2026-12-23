@@ -278,6 +278,11 @@ final class AppModel {
         vaults.first { $0.id == settings.selectedVault } ?? vaults.first { $0.isDefault } ?? vaults.first
     }
 
+    /// Goes up when the main window should open by itself: on the first start, and when LockTight is
+    /// opened again while it runs. The menu bar icon opens it (`MenuBarIcon`).
+    private(set) var windowRequests = 0
+    func requestWindow() { windowRequests += 1 }
+
     /// The setup pages are open to create or recover one more vault, while the others are locked.
     var addingVault = false
 
@@ -408,6 +413,7 @@ final class AppModel {
         CLI.ignoreSigpipe()
         guard let bin = CLI.locate() else {
             phase = .noCLI
+            requestWindow()
             return
         }
         cli = CLI(binary: bin)
@@ -433,6 +439,8 @@ final class AppModel {
             }
         }
         await refreshVaults()
+        // A menu bar icon alone is easy to miss after installing.
+        if phase == .setup { requestWindow() }
         await checkSignIn()
     }
 
@@ -1152,9 +1160,11 @@ final class AppModel {
 
     // MARK: Setup
 
-    func driveStatus() async -> DriveStatus? {
+    /// With `verify`, Google is asked too: whether it still accepts the sign-in, and whether the
+    /// Drive API is turned on.
+    func driveStatus(verify: Bool = false) async -> DriveStatus? {
         guard let cli else { return nil }
-        return try? await cli.json(DriveStatus.self, ["drive", "status"])
+        return try? await cli.json(DriveStatus.self, ["drive", "status"] + (verify ? ["--verify"] : []))
     }
 
     /// Create a vault; returns the recovery kit.

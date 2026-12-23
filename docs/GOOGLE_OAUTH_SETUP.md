@@ -7,81 +7,93 @@ access your account. Setup takes about 10 minutes and is free.
 LockTight asks only for the `drive.file` scope. With it, LockTight can see and change **only the
 files it created itself**. It cannot read anything else in your Drive.
 
-> Google reorganises the Cloud Console from time to time. If a menu name below doesn't match,
-> look for the closest equivalent. The concepts (project, Drive API, consent screen, Desktop
-> client) have stayed the same for years.
+This page has the details. The short version, with the rest of the setup, is in
+[SETUP.md](SETUP.md), and the app shows the same steps on its first page.
 
-## 1. Create a Google Cloud project
+> Google changes its console from time to time. If a menu name below does not match, look for the
+> closest one. Last checked against Google's help pages on 2026-12-23.
 
-1. Open <https://console.cloud.google.com/> while signed in with the Google account whose Drive
+There are two kinds of project:
+
+| | Personal mode | Ordinary project in Testing |
+|---|---|---|
+| Steps | One page and one switch | About five pages |
+| Who can sign in | Only the Google account that made it | Up to 100 accounts you list |
+| Sign in again | Not every 7 days | Every 7 days |
+| Warning when signing in | No | Usually ("Google hasn't verified this app") |
+
+Use personal mode unless it does not work for your account. **You cannot change the kind later**, and
+LockTight only sees files made with the same project. To change an existing vault to another project,
+make a new vault and copy the files over.
+
+LockTight's maker has not yet run a vault on a personal mode project. The table follows
+[Google's description](https://support.google.com/cloud/answer/15544987).
+
+## 1. Personal mode
+
+1. Open <https://console.cloud.google.com/auth/overview/personal> with the Google account whose Drive
    you want to use.
-2. Use the project picker at the top, then **New project**. Any name works (e.g. `LockTight`).
-   No billing account is needed.
+2. Google makes a project by itself (`personal-mode-app`), or lets you choose one.
+3. **Application type:** choose **Desktop app**. Leave the box for AI agents empty.
+4. Agree to the terms and click **Continue**.
+5. Click **Download JSON** in the window that appears. Google does not offer it again.
+6. Open <https://console.cloud.google.com/apis/library/drive.googleapis.com>, check that the same
+   project is selected at the top, and click **Enable**.
 
-## 2. Enable the Google Drive API
+Continue with [Sign in from LockTight](#3-sign-in-from-locktight).
 
-**APIs & Services → Library**, search for **Google Drive API**, and click **Enable**.
+## 2. An ordinary project
 
-## 3. Configure the consent screen
+1. **Create the project:** <https://console.cloud.google.com/projectcreate>. Any name works. No
+   billing account is needed.
+2. **Turn on the API:** <https://console.cloud.google.com/apis/library/drive.googleapis.com>, then
+   **Enable**.
+3. **Set up the sign-in page:** open <https://console.cloud.google.com/auth/overview>, click **Get
+   Started**, and enter an app name and your email. Choose **External** (a personal Gmail account
+   cannot choose Internal).
+4. **Add yourself:** under **Audience → Test users**, add your own Google address.
+5. **Add the permission (optional):** under **Data Access → Add or Remove Scopes**, add
+   `https://www.googleapis.com/auth/drive.file`. Do not add the broader `drive` scope.
+6. **Create the client:** under **Clients → Create Client**, choose **Desktop app** and any name. Click
+   **Download JSON** right away.
 
-Go to **Google Auth Platform** (older consoles call it **APIs & Services → OAuth consent screen**):
+In Testing, Google ends the sign-in after 7 days. LockTight then says **Google signed LockTight out**.
+Click **Sign In with Google**, and what waited continues. Your vault is not affected.
 
-1. **Branding:** set an app name (e.g. `LockTight (personal)`) and your email as the support
-   and developer contact.
-2. **Audience:** choose **External** (a personal Gmail account cannot pick Internal). Add your
-   own Google address under **Test users**.
-3. **Data access → Add or remove scopes:** add
-   `https://www.googleapis.com/auth/drive.file` ("See, edit, create, and delete only the
-   specific Google Drive files you use with this app"). Do not add the broader `drive` scope.
-4. **Choose: stay in Testing, or publish.**
+**To end the weekly sign-in,** the project has to be **In production**. The **Publish app** button needs
+a public home page and a privacy policy, both on a domain under **Authorized domains** (for example a
+free GitHub Pages site). Do not upload a logo, because a logo needs Google's review. The `drive.file`
+permission alone does not. Sign in once more after publishing: **Account & Security → Sign In
+Again…**.
 
-   *Testing (simplest, fine to start with):* nothing else to do, as long as your address is in
-   **Test users**. Google issues refresh tokens that **expire after 7 days** for External apps in
-   Testing, so about once a week LockTight says **Google signed LockTight out**. Choose **Sign In
-   with Google** in the app, and what waited continues. Your vault and data are unaffected.
+## 3. Sign in from LockTight
 
-   *In production (no weekly sign-in):* the **Publish app** button stays greyed out until the
-   **Branding** page has an app name, support email, **application home page** and
-   **privacy policy link**. Both links must be public pages on a domain listed under
-   **Authorized domains**, for example a free GitHub Pages site (`yourname.github.io`) or a
-   domain you own. Do **not** upload a logo: with a logo, Google requires verification. Without
-   one, and with only the non-sensitive `drive.file` scope, publishing needs no review. You may
-   still see an "unverified app" notice when signing in. Choose *Advanced → Go to LockTight*:
-   it is your own app. Tokens issued while in Testing keep their 7-day expiry, so sign in once more
-   after publishing: **Account & Security → Sign In Again…** in the app.
+**In the app:** click **Choose File…** on the first page and pick the file. Its name looks like
+`client_secret_1234-abc.apps.googleusercontent.com.json`.
 
-## 4. Create the Desktop OAuth client
-
-**Clients → Create client** (older: **Credentials → Create credentials → OAuth client ID**):
-
-* Application type: **Desktop app**
-* Name: anything (e.g. `LockTight Mac`)
-
-Click **Download JSON**. You get a file like `client_secret_1234-abc.apps.googleusercontent.com.json`.
-Keep it private (it isn't a password, but there is no reason to share it), and **keep a copy
-with your recovery kit**: every Mac must use a client from this same project (see step 7).
-
-## 5. Sign in from LockTight
+**In Terminal:**
 
 ```bash
 locktight drive login --client-secret ~/Downloads/client_secret_*.json
 ```
 
-LockTight opens your browser at Google's sign-in page. Approve access. The browser then shows
-"LockTight is now connected to Google Drive". What gets stored where:
+LockTight opens your browser at Google's sign-in page. After you allow access, the browser says that
+LockTight is connected. What is stored where:
 
-* The client JSON is copied to `~/Library/Application Support/LockTight/drive/oauth_client.json`
+* The client file is copied to `~/Library/Application Support/LockTight/drive/oauth_client.json`
   (mode 0600).
-* The refresh token is stored in the **macOS Keychain** (service `app.locktight.LockTight.google-drive`).
+* The sign-in itself (the refresh token) is in the **macOS Keychain** (service
+  `app.locktight.LockTight.google-drive`).
 
-The sign-in uses PKCE and a one-time loopback address on `127.0.0.1`, so the authorization code
-never leaves your Mac. Check with:
+The sign-in uses PKCE and a one-time address on `127.0.0.1`, so the code from Google never leaves your
+Mac. To check it: `locktight drive status`.
 
-```bash
-locktight drive status
-```
+**Keep a copy of the file with your recovery kit.** It is not a password, but there is no reason to
+share it. Google deletes a client that was not used for six months, and sends an email 30 days before.
 
-## 6. Create your vault
+## 4. Create your vault
+
+In the app, click **Create a New Vault**. In Terminal:
 
 ```bash
 locktight init
@@ -114,18 +126,19 @@ blob to your Mac. Use *Stream files*, or exclude the `LockTight` folder from mir
 Don't edit, rename or move the files inside it. A file moved out of the folder is invisible to
 LockTight, and deleting one destroys data.
 
-## 7. Adding a second or replacement Mac
+## 5. Adding a second or replacement Mac
 
 `drive.file` access belongs to the **Google Cloud project**, not to your Google account. A Mac
-using a client from a *different* project sees an empty Drive. So on the new Mac:
+using a client from a *different* project sees an empty Drive. So on the new Mac, choose the **same**
+file in the app, and then **Recover with My Recovery Kit**. In Terminal:
 
 ```bash
 locktight drive login --client-secret /path/to/the-same-client_secret.json
 locktight recover            # asks for the 24 words, then a new passphrase for this Mac
 ```
 
-If you lost the JSON, create a new Desktop client **in the same project** (step 4). It sees the
-same files.
+If you lost the file, create a new Desktop client **in the same project** (**Clients → Create
+Client**). It sees the same files.
 
 ## Revoking access
 
@@ -137,13 +150,15 @@ being able to reach Drive until you sign in again (**Sign In with Google** in th
 
 | Symptom | Cause / fix |
 |---|---|
-| *Google signed LockTight out* after a week | The app is in **Testing** (7-day tokens). Choose **Sign In with Google** in the app or run `locktight drive login`, or publish the app (step 3.4). |
+| *Google signed LockTight out* after a week | The project is in **Testing** (7 days per sign-in). Click **Sign In with Google** in the app. Section 2 says how to end it. |
+| *One step is left*, or *Google Drive is not turned on for your Google Cloud project yet* | Enable the Google Drive API in the project your file is from, wait a minute, and click **Check Again**. |
+| Google says `client_user_mismatch` | A personal mode project only accepts the Google account that made it. Sign in with that one. |
 | *this Google account does not hold the LockTight folder this Mac uses* | You chose another Google account in the browser. Sign in again with the one you used before. |
 | *Google hasn't verified this app* on the sign-in page | Expected for your personal client. Choose **Continue** (or *Advanced → Go to LockTight*). |
-| `this is a web client` error on login | You downloaded a *Web application* client. Create a **Desktop app** client. |
+| `this is a web client` error on login | You downloaded a *Web application* client. Create a **Desktop app** client in the same project. |
 | `recover` says *no LockTight vaults found* | You're signed in with a client from a different Cloud project, or a different Google account. |
 | `lease held by install … for ~N more min` | Another Mac is writing (or crashed while writing). Wait, or pass `--force-unlock` if you are sure that Mac is gone. |
-| Sign-in page says *Access blocked: app has not completed verification* | Your account isn't in **Test users** and the app isn't published. Do step 3.2 or 3.4. |
+| Sign-in page says *Access blocked: app has not completed verification* | Your account isn't in **Test users** and the app isn't published. Do step 4 of section 2. |
 
 ## Testing without Google
 

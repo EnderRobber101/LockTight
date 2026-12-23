@@ -160,6 +160,15 @@ public struct RecoverReply: Codable, Sendable {
 public struct DriveStatus: Codable, Equatable, Sendable {
     public var configured: Bool
     public var signedIn: Bool
+    /// The Google Cloud project works, but the Drive API is not turned on in it. Known only after
+    /// asking Google (`drive status --verify`).
+    public var apiOff: Bool?
+
+    public init(configured: Bool, signedIn: Bool, apiOff: Bool? = nil) {
+        self.configured = configured
+        self.signedIn = signedIn
+        self.apiOff = apiOff
+    }
 }
 
 public struct QuickKeyReply: Codable, Sendable {

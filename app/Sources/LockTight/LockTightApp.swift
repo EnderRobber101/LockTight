@@ -24,7 +24,7 @@ struct LockTightApp: App {
         MenuBarExtra {
             MenuContent().environment(delegate.model)
         } label: {
-            Image(systemName: delegate.model.menuSymbol)
+            MenuBarIcon().environment(delegate.model)
         }
         .menuBarExtraStyle(.window)
 
@@ -44,6 +44,21 @@ struct LockTightApp: App {
     }
 }
 
+/// The icon in the menu bar. It is always there, so it also opens the main window when the app asks.
+struct MenuBarIcon: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Image(systemName: model.menuSymbol)
+            .onChange(of: model.windowRequests, initial: true) { _, n in
+                guard n > 0 else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
+            }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
@@ -54,6 +69,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dock = ProcessInfo.processInfo.environment["LOCKTIGHT_DOCK"] == "1"
         NSApp.setActivationPolicy(dock ? .regular : .accessory)
         Task { await model.start() }
+    }
+
+    /// Opened again from Finder or Launchpad while it runs.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { model.requestWindow() }
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

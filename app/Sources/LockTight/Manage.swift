@@ -575,7 +575,7 @@ struct SecurityView: View {
                 } else {
                     HStack { ProgressView().controlSize(.small); Text("Checking…").foregroundStyle(.secondary) }
                 }
-                Text("While your Google Cloud app is in Testing, Google signs LockTight out every 7 days. Sign in again here when that happens.")
+                Text("If your Google Cloud project is in Testing, Google signs LockTight out every 7 days. Sign in again here when that happens. Personal mode projects do not have this limit.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {

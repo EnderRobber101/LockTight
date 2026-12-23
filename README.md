@@ -7,33 +7,61 @@ sees a folder of same-size random-looking files: no file names, sizes, counts, f
 contents. Keys use ML-KEM-1024 + X25519 (hybrid, quantum-resistant), the catalog is signed with
 ML-DSA-87 + Ed25519, and data is encrypted with AES-256-GCM.
 
-**Status: Phases 1–5 built.** Built so far:
-- **The Rust core engine and a command-line client:** encrypted storage, defrag and GC, and
-  Reed–Solomon parity with a resumable Full Check and repair.
-- **The Finder mount (Phase 3):** the vault shows up as a folder, and changes stay on your Mac
-  until you commit them.
-- **The Mac app (Phase 4):** a menu bar app with Touch ID unlock, auto-lock, a drag-and-drop
-  uploader, offline files, the Full Check and repair, and the printable recovery kit
-  ([below](#the-mac-app)).
-- **Encrypted backups (Phase 5):** weekly or daily backups of chosen Mac folders to Google Drive
-  or a disk, with their own key file, two kept versions and a 5% spot check per run
-  ([below](#backups)).
+> **Status: beta.** No outside expert has reviewed the encryption yet, and the post-quantum libraries it
+> uses are not independently audited. Do not let LockTight hold the only copy of anything important.
 
-Testing: the core is heavily tested against a local stand-in for Drive and a fault-injecting fake
-of the Drive API, and it was tested live on Google Drive (uploads, parity repair, backups, Delete
-Vault and transfer speed). The mount is tested in-process. Its run through macOS's own NFS client
-is a script you run once ([below](#trying-the-finder-mount)). The app's logic is tested end to end
-against the real CLI; its screens are checked from rendered snapshots and were clicked through.
+## Install
+
+**[docs/SETUP.md](docs/SETUP.md) is the setup guide**, from the download to your first encrypted file.
+In short:
+1. Open the installer (`LockTight-0.1.0.dmg`) and drag LockTight onto Applications, or
+   [build it yourself](#build).
+2. Connect your Google Drive. You make your own small Google Cloud project for this, which is free.
+   The app shows the four steps.
+3. Create a vault and write down its 24-word recovery kit.
+
+LockTight needs a Mac with Apple silicon and macOS 14 or later.
+
+## What it does
+
+- **Encrypted storage** on your Google Drive, with parity that can rebuild damaged files and a Full
+  Check that finds them.
+- **A folder in Finder.** Changes stay on your Mac until they are uploaded, by you or on a schedule.
+- **A menu bar app** with Touch ID, automatic locking, offline files and a storage overview
+  ([below](#the-mac-app)).
+- **Encrypted backups** of chosen Mac folders, with their own key file ([below](#backups)).
 
 **If the connection drops:** uploads and backups started in the app wait as long as it takes, say so,
 and continue from the last byte Google confirmed. The same happens when Google asks you to sign in
 again. Restores, checks and commands in Terminal wait up to 15 minutes, then stop without publishing
 anything half done, and can simply be run again. Opening a file in Finder does not wait: it gives an error after about a minute.
 
-**Not ready to publish yet.** The post-quantum libraries are not independently audited, the app
-is signed only for this Mac, and the Google sign-in is in Testing mode.
-[docs/RELEASE.md](docs/RELEASE.md) lists what is left. How and why it was built this way is in
-[docs/DESIGN.md](docs/DESIGN.md). Don't make it the only copy of anything yet.
+## How this was made: use of AI
+
+LockTight was built with AI. **An LLM wrote the code, the tests and the
+documentation**. The owner of the project planned it, made the design decisions, and
+tested the app on a real Mac and a real Google Drive.
+
+What that means for its security:
+- The owner and a second developer reviewed the project and reported four problems. All are fixed.
+- The security audit of 2026-12-23 was done by the same AI that wrote the code. It found and fixed 12
+  problems, but it does not count as an independent review.
+- The encryption uses published algorithms from existing libraries. The way LockTight combines them,
+  the file formats and the parity code are its own, and those need an outside review the most.
+
+## For security reviewers
+
+- **Start with** the [threat model](docs/DESIGN.md#3-threat-model), the
+  [cryptography](docs/DESIGN.md#5-cryptography), the
+  [audit findings](docs/DESIGN.md#19-fixes-from-the-developer-review-and-the-security-audit) and the
+  [known limits](docs/DESIGN.md#20-known-limitations-and-open-items).
+- **The code that matters most:** `crypto.rs`, `format.rs`, `names.rs`, `vault.rs`, `backend/drive.rs`
+  and `backup/` in `crates/locktight-core/src`, the local file server in `crates/locktight-mount/src`,
+  and LockTight's changes to `vendor/nfsserve` (listed in its README and marked in the source).
+- **To run the tests:** see [Tests](#tests). None of them needs a Google account, except the
+  `scripts/live-*` ones.
+- **To match an app to its source:** hold the pointer over the version in **Settings → General**. It
+  shows the commit the app was built from.
 
 ## Build
 
@@ -42,6 +70,13 @@ Requires Rust 1.88+ (developed with 1.100) on macOS.
 ```bash
 cargo build --release
 cp target/release/locktight /usr/local/bin/    # optional
+```
+
+That is the command-line tool alone. For the app, and for an installer to give to others:
+
+```bash
+scripts/build-app.sh        # build/LockTight.app
+scripts/build-dmg.sh        # the same, and build/LockTight-VERSION.dmg
 ```
 
 ## The Mac app
@@ -160,8 +195,8 @@ locktight status
 
 ## With Google Drive
 
-Follow [docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md) (about 10 minutes, free). It
-comes down to:
+In the app, the first page shows the steps ([docs/SETUP.md](docs/SETUP.md)). In Terminal, make the
+client file as [docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md) says, then:
 
 ```bash
 locktight drive login --client-secret ~/Downloads/client_secret_*.json
@@ -325,8 +360,8 @@ crates/locktight-mount  Phase 3: the NFSv3 Finder mount, staging overlay, RAM/SS
 crates/locktight-cli    the `locktight` command
 app/                    Phase 4: the SwiftUI menu bar app (LockTightKit library + LockTight app)
 vendor/nfsserve         NFSv3 server library (BSD-3-Clause), vendored with LockTight's hardening patches
-scripts/                build-app.sh (builds build/LockTight.app), the test scripts (see Tests)
-docs/                   plan, architecture + Google OAuth setup
+scripts/                build-app.sh (the app), build-dmg.sh (the installer), the test scripts (see Tests)
+docs/                   SETUP.md for users; design, architecture, plan, testing and release notes
 ```
 
 Local data lives in `~/Library/Application Support/LockTight/` (key file, catalog, tail cache;
@@ -346,4 +381,5 @@ LockTight is under the [Apache License 2.0 with the Commons Clause](LICENSE).
 This summary is only a guide. The [LICENSE](LICENSE) file is what counts.
 
 Because of the rule against selling, LockTight is "source available" and not "open source".
-`vendor/nfsserve` keeps its own BSD 3-Clause license.
+`vendor/nfsserve` keeps its own BSD 3-Clause license. The app also contains other people's libraries:
+their licenses are inside it, under **Settings → General → Third-Party Notices**.

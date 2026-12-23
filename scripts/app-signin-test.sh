@@ -56,6 +56,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self.reply(400, {"error": "invalid_grant"})
     def do_GET(self):
         mine = self.headers.get("Authorization") == "Bearer token-mine"
+        if self.headers.get("Authorization") == "Bearer token-apioff":
+            return self.reply(403, {"error": {"code": 403, "errors": [{"reason": "accessNotConfigured"}]}})
         if self.path.startswith("/drive/v3/about"):
             self.reply(200, {"user": {"permissionId": "1" if mine else "2"}})
         elif self.path.startswith("/drive/v3/files/folder-1?") and mine:
@@ -107,6 +109,17 @@ json.dump(c, open(h + "/config.json", "w"))
 json.dump({"client_id": "test.apps.googleusercontent.com", "client_secret": "test"}, open(h + "/drive/oauth_client.json", "w"))
 json.dump({"app_root": "folder-1"}, open(h + "/drive/folder.json", "w"))
 PYEOF
+echo "expired" >"$T/token"
+
+echo "== A Google Cloud project without the Drive API"
+echo "token-apioff" >"$T/token"
+got=$("$LT" --json drive status --verify)
+if [ "$got" = '{"api_off":true,"configured":true,"signed_in":true}' ]; then
+    echo "ok: the app is told that the Drive API is off"
+else
+    echo "FAIL: drive status said $got"
+    exit 1
+fi
 echo "expired" >"$T/token"
 
 echo "== App sign-in self-test"
