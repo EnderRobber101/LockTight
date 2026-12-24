@@ -937,7 +937,17 @@ public struct RepackInfo: Codable, Equatable, Sendable {
     public var blobs: Int
     public var bytes: UInt64
     public var freed: Int
+    /// How many of `blobs` are full enough, but have no parity yet.
+    public var uncovered: Int?
     public var summary: String
+
+    /// What is repacked and why: "3 blobs (1 of them because it has no parity yet)".
+    public var what: String {
+        let bare = uncovered ?? 0
+        let all = "\(blobs) blob\(blobs == 1 ? "" : "s")"
+        guard bare > 0 else { return all }
+        return "\(all) (\(bare) of them because \(bare == 1 ? "it has" : "they have") no parity yet)"
+    }
 }
 
 /// The reply to `cleanup_plan`: what is removed for good (a Pre-Flight Diff) and the token.

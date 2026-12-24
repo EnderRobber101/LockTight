@@ -274,6 +274,63 @@ async fn parity_covers_every_sealed_blob_and_check_is_clean() {
     assert_eq!(rep.files_unverified, 0);
 }
 
+/// A defrag that takes every blob of the open group apart writes blobs that join that same group.
+/// The group used to be deleted with its old members, and the new blobs had no parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_that_a_defrag_writes_keep_their_parity_when_all_older_ones_leave() {
+    for m in [1, 2] {
+        let mut fx = fixture(40, m).await;
+        let open = fx.v.catalog().open_stripe().unwrap().unwrap().stripe_id;
+        let before = fx.v.catalog().stripe_members(open).unwrap().len();
+        assert_eq!(fx.v.catalog().stripes().unwrap().len(), 1);
+        // Every blob, however full.
+        let plan = fx.v.plan_defrag(-1.0, None).unwrap();
+        assert_eq!(plan.sources.len(), before + 1, "and the tail");
+        assert_eq!(plan.parity.download_bytes, 0);
+        let bytes = plan.bytes;
+        fx.v.execute_defrag(plan).await.unwrap();
+        let read = fx.v.progress.bytes_downloaded.load(Ordering::Relaxed);
+        // Once to move it and once to check it. Nothing more for the parity.
+        assert!(read <= 2 * bytes + BLOB, "{read} read to move {bytes}");
+        fx.assert_healthy().await;
+        assert!(fx.full_check().await.is_clean());
+        // And the parity is of use.
+        let (_, members) = fx.stripe_with(3);
+        std::fs::remove_file(fx.blob_path(&members[1])).unwrap();
+        let plan = fx.v.plan_repair().await.unwrap();
+        assert!(plan.unrepairable.is_empty(), "{:?}", plan.unrepairable);
+        fx.v.execute_repair(plan).await.unwrap();
+        fx.assert_healthy().await;
+        // The parity kept on this Mac is right too: the next upload builds on it.
+        let more = fx.root.join("more.bin");
+        std::fs::write(&more, rnd(3 * BLOB as usize, 77)).unwrap();
+        let plan = fx.v.plan_put(&[more], "/").unwrap();
+        fx.v.execute_put(plan).await.unwrap();
+        fx.assert_healthy().await;
+        assert!(fx.full_check().await.is_clean());
+    }
+}
+
+/// Blobs without parity (from before it was turned on, or from the defrag above in an older
+/// version) are written again by a defrag, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_defrag_covers_blobs_that_have_no_parity() {
+    let mut fx = fixture(4, 0).await;
+    let bare = fx.v.parity_status().unwrap().unprotected_sealed;
+    assert!(bare > 5, "{bare}");
+    // While parity is off, there is nothing to do for them.
+    let off = fx.v.plan_defrag(0.99, None).unwrap();
+    assert!(off.changes.is_empty(), "{:?}", off.changes);
+    fx.v.set_parity(4, 2).await.unwrap();
+    let plan = fx.v.plan_defrag(0.99, None).unwrap();
+    assert_eq!(plan.sources.len() as u64, bare + 1, "and the tail");
+    fx.v.execute_defrag(plan).await.unwrap();
+    fx.assert_healthy().await;
+    assert!(fx.full_check().await.is_clean());
+    let again = fx.v.plan_defrag(0.99, None).unwrap();
+    assert!(again.changes.is_empty(), "{:?}", again.changes);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_or_two_missing_blobs_per_stripe_are_rebuilt() {
     let mut fx = fixture(4, 2).await;

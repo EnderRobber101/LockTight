@@ -101,6 +101,8 @@ pub struct DefragPlan {
     pub bytes: u64,
     /// What leaving their parity groups costs the freed blobs.
     pub parity: ParityRemovalCost,
+    /// How many of the sources are only written again because no parity covers them.
+    pub uncovered: usize,
     pub changes: ChangeSet,
 }
 
@@ -608,17 +610,34 @@ impl Vault {
         let cap = self.geometry.capacity();
         let mut changes = ChangeSet::new("optimize & defrag");
         let mut sources: Vec<[u8; 16]> = Vec::new();
+        // Blobs from before parity was turned on. An older version also left some without it.
+        let bare: HashSet<[u8; 16]> = match self.catalog.parity_params()? {
+            (_, 0) => HashSet::new(),
+            _ => self
+                .catalog
+                .unprotected_sealed()?
+                .iter()
+                .map(|b| b.blob_id)
+                .collect(),
+        };
+        let mut uncovered = 0;
         for b in self.catalog.blobs_in_state(BlobState::Sealed)? {
             let referenced = self.catalog.referenced_bytes(&b.blob_id)?;
             let used = cap - b.padding_bytes;
             let garbage = used.saturating_sub(referenced) + b.padding_bytes;
             let ratio = garbage as f64 / cap as f64;
-            if ratio > threshold {
+            let wasteful = ratio > threshold;
+            if wasteful || bare.contains(&b.blob_id) {
                 sources.push(b.blob_id);
+                uncovered += !wasteful as usize;
                 changes.blobs_rewritten.push(BlobChange {
                     blob: blob_name(&b.blob_id),
                     live_bytes: referenced,
-                    detail: format!("{:.1}% reclaimable", ratio * 100.0),
+                    detail: if wasteful {
+                        format!("{:.1}% reclaimable", ratio * 100.0)
+                    } else {
+                        "has no parity; written again with it".into()
+                    },
                 });
             }
         }
@@ -653,6 +672,7 @@ impl Vault {
                 chunks: vec![],
                 bytes: 0,
                 parity: Default::default(),
+                uncovered,
                 changes,
             });
         }
@@ -776,6 +796,7 @@ impl Vault {
             chunks,
             bytes,
             parity,
+            uncovered,
             changes,
         })
     }

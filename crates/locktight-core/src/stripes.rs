@@ -412,7 +412,8 @@ impl Vault {
 
     /// Fold members that are leaving the vault out of their stripes' parity. Each one is
     /// downloaded in full and checked frame by frame first, so damaged bytes never reach parity.
-    /// A stripe that loses every member is simply dropped (no download).
+    /// A stripe that loses every member is simply dropped (no download), unless blobs of this
+    /// same transaction have joined it: then it stays, with those alone.
     pub(crate) async fn unfold_members(
         &mut self,
         txn: &mut ParityTxn,
@@ -421,8 +422,23 @@ impl Vault {
         for (stripe_id, leaving) in self.group_by_stripe(blobs)? {
             let members = self.catalog.stripe_members(stripe_id)?;
             if leaving.len() == members.len() {
-                txn.drop_stripe(stripe_id, leaving.iter().map(|(b, _)| *b).collect());
-                continue;
+                let key = StripeKey::Existing(stripe_id);
+                let Some(s) = txn.get(key).filter(|s| !s.added.is_empty()) else {
+                    txn.drop_stripe(stripe_id, leaving.iter().map(|(b, _)| *b).collect());
+                    continue;
+                };
+                // New blobs only join a stripe whose parity this Mac has. That is the parity of
+                // exactly the members that leave, so nothing is downloaded here either.
+                let st = self.catalog.stripe(stripe_id)?.ok_or_else(|| {
+                    Error::Integrity(format!("group {stripe_id} is not in the catalog"))
+                })?;
+                if let Some(old) = self.usable_cache(&st)? {
+                    s.files.fold_parity(&old)?;
+                    for (blob_id, pos) in leaving {
+                        txn.mark_removed(stripe_id, blob_id, pos);
+                    }
+                    continue;
+                }
             }
             self.load_stripe(txn, stripe_id).await?;
             for (blob_id, pos) in leaving {

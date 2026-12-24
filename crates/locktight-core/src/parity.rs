@@ -456,6 +456,36 @@ impl ParityFiles {
         Ok(())
     }
 
+    /// Fold the parity `other` into this one. Parity adds up blob by blob, so if `other` is the
+    /// parity of some of the blobs in this one, this takes them out.
+    pub fn fold_parity(&self, other: &ParityFiles) -> Result<()> {
+        for idx in self.indices() {
+            let (Some(to), Some(from)) = (self.path(idx), other.path(idx)) else {
+                return Err(Error::Integrity("parity files do not match".into()));
+            };
+            let to = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(to)?;
+            let from = std::fs::File::open(from)?;
+            let size = to.metadata()?.len();
+            if from.metadata()?.len() != size {
+                return Err(Error::Integrity("parity files do not match".into()));
+            }
+            let mut off = 0;
+            let (mut a, mut b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+            while off < size {
+                let n = (size - off).min(1 << 20) as usize;
+                to.read_exact_at(&mut a[..n], off)?;
+                from.read_exact_at(&mut b[..n], off)?;
+                mul_xor_into(&mut a[..n], &b[..n], 1);
+                to.write_all_at(&a[..n], off)?;
+                off += n as u64;
+            }
+        }
+        Ok(())
+    }
+
     /// SHA-512 of each file, in index order (P, then Q).
     pub fn sha512s(&self) -> Result<Vec<[u8; 64]>> {
         let mut out = vec![crate::crypto::sha512_file_path(&self.p)?];

@@ -2392,7 +2392,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if r.unprotected_sealed > 0 {
                 println!(
-                    "Not yet protected:  {} blob(s) (covered after the next write or `defrag`)",
+                    "Not yet protected:  {} blob(s) (`defrag` writes them again with parity)",
                     r.unprotected_sealed
                 );
             }

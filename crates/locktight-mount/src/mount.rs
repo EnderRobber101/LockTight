@@ -187,6 +187,7 @@ pub async fn preview_cleanup(
             "blobs": d.sources.len(),
             "bytes": d.bytes,
             "freed": d.freed.len(),
+            "uncovered": d.uncovered,
             "summary": d.changes.summary(),
         })
     });
@@ -203,7 +204,8 @@ pub async fn preview_cleanup(
         "strays": gc.strays.len(),
         "stray_bytes": gc.strays.iter().map(|s| s.object.size).sum::<u64>(),
         "foreign": gc.foreign,
-        "parity_download_bytes": gc.parity.download_bytes,
+        "parity_download_bytes": gc.parity.download_bytes
+            + defrag.as_ref().map_or(0, |d| d.parity.download_bytes),
         "repack": repack_json,
     }))
 }
@@ -2244,7 +2246,8 @@ async fn commit_held(
     })
 }
 
-/// Blobs with more than this share of unused space are repacked by Clean Up (as `defrag`).
+/// Blobs with more than this share of unused space, and those without parity, are repacked by
+/// Clean Up (as `defrag`).
 const DEFRAG_THRESHOLD: f64 = 0.2;
 
 /// `K+M` (M is 1 or 2), or `off`.

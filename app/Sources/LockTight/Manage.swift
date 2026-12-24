@@ -173,7 +173,7 @@ struct CleanupView: View {
                         }
                     }
                 }
-                Text("Blobs that are only partly used are shown in the preview, if you choose to repack them.")
+                Text("Blobs that are only partly used, or have no parity yet, are shown in the preview if you choose to repack them.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if model.storageLoading {
                 HStack { ProgressView().controlSize(.small); Text("Measuring…").foregroundStyle(.secondary) }
@@ -193,7 +193,7 @@ struct CleanupView: View {
                 ForEach(Self.ages, id: \.1) { Text($0.0).tag($0.1) }
             }
             .frame(maxWidth: 420)
-            Toggle("Also repack blobs that are mostly empty", isOn: $repack)
+            Toggle("Also repack blobs that are mostly empty or have no parity", isOn: $repack)
             Text("The files still in those blobs are uploaded again into new, full blobs, then the old ones are deleted. This takes longer and uses upload data.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -262,8 +262,9 @@ struct CleanupView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let r = p.repack, r.blobs > 0 {
-                    Label("Repacks \(r.blobs) mostly empty blob\(r.blobs == 1 ? "" : "s"): uploads \(Fmt.bytes(r.bytes)) again and frees \(r.freed) blob\(r.freed == 1 ? "" : "s").",
+                    Label("Repacks \(r.what): downloads what is in use (\(Fmt.bytes(r.bytes))), uploads it again, checks it and frees \(r.freed) blob\(r.freed == 1 ? "" : "s").",
                           systemImage: "shippingbox")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if p.parityDownloadBytes > 0 {
                     Text("Parity is kept up to date: this downloads about \(Fmt.bytes(p.parityDownloadBytes)) first.")
@@ -693,7 +694,7 @@ struct SecurityView: View {
             if let p = parity {
                 Text(p.m == 0
                     ? "Off. Blobs uploaded from now on have no parity."
-                    : "\(p.protectedBlobs) blob\(p.protectedBlobs == 1 ? "" : "s") protected in \(p.stripes) group\(p.stripes == 1 ? "" : "s")\(p.unprotectedSealed > 0 ? "; \(p.unprotectedSealed) not protected yet" : "").")
+                    : "\(p.protectedBlobs) blob\(p.protectedBlobs == 1 ? "" : "s") protected in \(p.stripes) group\(p.stripes == 1 ? "" : "s")\(p.unprotectedSealed > 0 ? "; \(p.unprotectedSealed) not protected yet. Clean Up with repacking protects \(p.unprotectedSealed == 1 ? "it" : "them")" : "").")
                 Picker("Protection", selection: $paritySetting) {
                     ForEach(Self.parityChoices, id: \.1) { Text($0.0).tag($0.1) }
                     if !Self.parityChoices.contains(where: { $0.1 == p.setting }) {

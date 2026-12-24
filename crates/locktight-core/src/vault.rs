@@ -288,7 +288,7 @@ pub struct VerifyReport {
     /// Parity bookkeeping problems (stripe invariants).
     pub parity_errors: Vec<String>,
     /// Sealed blobs no parity covers (normal right after parity is turned on, until the next
-    /// write or `defrag`; also when parity is off).
+    /// `defrag`; also when parity is off).
     pub unprotected_sealed: u64,
     pub files_verified: u64,
     pub files_corrupt: Vec<String>,
@@ -1107,7 +1107,7 @@ impl Vault {
                                 if parity_m == 0 {
                                     "Parity is off, so a damaged copy can't be rebuilt."
                                 } else {
-                                    "Not covered by parity yet: it joins a group with an upload."
+                                    "Not covered by parity yet: Clean Up with repacking writes it again with parity."
                                 }
                             );
                         }
