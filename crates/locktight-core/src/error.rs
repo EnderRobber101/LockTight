@@ -79,6 +79,10 @@ pub enum Error {
     /// The provider no longer knows an upload that was under way. That object is sent again.
     #[error("the storage provider dropped an unfinished upload: {0}")]
     UploadLost(String),
+    /// The provider stored something else than what was sent. That copy was removed, so the object
+    /// can be sent again.
+    #[error("an upload did not arrive as it was sent, so it does not count: {0}")]
+    UploadDamaged(String),
     #[error("operation cancelled")]
     Cancelled,
     /// Something on this Mac or in storage has a format this build does not know.

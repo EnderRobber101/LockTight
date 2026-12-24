@@ -374,7 +374,8 @@ pub(crate) async fn send_piece(
     Ok(())
 }
 
-/// How often one object is started over because the provider dropped its unfinished upload.
+/// How often one object is started over because the provider dropped its unfinished upload, or
+/// stored something else than what was sent.
 const MAX_RESTARTS: usize = 3;
 
 /// The bytes of an object to upload, readable again from the start.
@@ -433,7 +434,7 @@ pub(crate) async fn send_object(
         }
         .await;
         match r {
-            Err(Error::UploadLost(why)) if restarts < MAX_RESTARTS => {
+            Err(Error::UploadLost(why) | Error::UploadDamaged(why)) if restarts < MAX_RESTARTS => {
                 tracing::warn!("sending an object again from its start: {why}");
                 restarts += 1;
                 Progress::sub(&progress.bytes_uploaded, off);

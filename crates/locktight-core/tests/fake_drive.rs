@@ -30,6 +30,7 @@ use std::time::Duration;
 
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const ALIGN: usize = 256 * 1024;
+const STORED: &str = "id,size,sha256Checksum";
 const REFRESH: &str = "test-refresh-token";
 
 #[derive(Clone)]
@@ -68,6 +69,8 @@ struct Stats {
     sessions_started: u64,
     refused_full: u64,
     dropped: u64,
+    garbled: u64,
+    asked_checksum: u64,
 }
 
 struct Rates {
@@ -94,6 +97,12 @@ struct FakeDrive {
     /// Store the finished file, but lose the answer and forget the session.
     drop_finished: u32,
     dropped_names: std::collections::HashSet<String>,
+    /// Store this many finished files with one wrong byte. Google's checksum is of what it has.
+    garble: u32,
+    /// Spare the files that are written in place, as the lock is.
+    garble_only_new: bool,
+    /// Leave the checksum out of the answer that ends an upload, or out of every answer.
+    no_checksum: Option<&'static str>,
     /// Valid access tokens and how often each has been used.
     tokens: HashMap<String, u32>,
     next: u64,
@@ -177,6 +186,28 @@ fn parse_q(q: &str) -> Vec<(String, String)> {
 }
 
 impl FakeDrive {
+    /// The metadata of a file that the client compares with what it sent.
+    fn stored(&self, id: &str, asked: bool) -> Response {
+        let data = &self.files[id].data;
+        let mut v = serde_json::json!({"id": id, "size": data.len().to_string()});
+        if self.no_checksum.is_none_or(|w| w == "at the end" && asked) {
+            let sum = locktight_core::crypto::sha256(data);
+            let hex: String = sum.iter().map(|b| format!("{b:02X}")).collect();
+            v["sha256Checksum"] = hex.into();
+        }
+        json(StatusCode::OK, v)
+    }
+
+    /// Now and then a byte goes wrong on the way to Google's disks.
+    fn store(&mut self, data: &mut [u8]) {
+        if self.garble > 0 && !data.is_empty() {
+            self.garble -= 1;
+            self.stats.garbled += 1;
+            let at = data.len() / 2;
+            data[at] ^= 1;
+        }
+    }
+
     fn roll(&mut self, p: f64) -> bool {
         if p <= 0.0 {
             return false;
@@ -396,6 +427,10 @@ impl FakeDrive {
                     return status(404, "File not found");
                 };
                 if q.get("alt").is_none() {
+                    if q.get("fields").map(String::as_str) == Some(STORED) {
+                        self.stats.asked_checksum += 1;
+                        return self.stored(id, true);
+                    }
                     assert_eq!(q.get("fields").map(String::as_str), Some("id"));
                     return json(StatusCode::OK, serde_json::json!({"id": id}));
                 }
@@ -462,6 +497,7 @@ impl FakeDrive {
             }
             (Method::POST, ["upload", "drive", "v3", "files"]) => {
                 assert_eq!(q.get("uploadType").map(String::as_str), Some("resumable"));
+                assert_eq!(q.get("fields").map(String::as_str), Some(STORED));
                 let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 if !self.visible_folder(v["parents"][0].as_str().unwrap()) {
                     return status(404, "File not found: parent");
@@ -507,11 +543,15 @@ impl FakeDrive {
             }
             (Method::PATCH, ["upload", "drive", "v3", "files", id]) => {
                 assert_eq!(q.get("uploadType").map(String::as_str), Some("media"));
-                let Some(f) = self.files.get_mut(*id).filter(|f| f.by_app) else {
+                if !self.files.get(*id).is_some_and(|f| f.by_app) {
                     return status(404, "File not found");
-                };
-                f.data = body.to_vec();
-                json(StatusCode::OK, serde_json::json!({"id": id}))
+                }
+                let mut data = body.to_vec();
+                if !self.garble_only_new {
+                    self.store(&mut data);
+                }
+                self.files.get_mut(*id).unwrap().data = data;
+                self.stored(id, false)
             }
             (Method::PUT, ["upload", "session", sid]) => self.session_put(sid, h, body),
             (Method::DELETE, ["upload", "session", sid]) => {
@@ -535,8 +575,8 @@ impl FakeDrive {
         let Some(s) = self.sessions.get_mut(sid) else {
             return status(404, "upload session not found");
         };
-        if let Some(id) = &s.done {
-            return json(StatusCode::OK, serde_json::json!({"id": id}));
+        if let Some(id) = s.done.clone() {
+            return self.stored(&id, false);
         }
         let cr = h
             .get(header::CONTENT_RANGE)
@@ -582,9 +622,10 @@ impl FakeDrive {
         }
         s.data.extend_from_slice(&body[..keep]);
         if s.data.len() as u64 == s.total {
-            let data = std::mem::take(&mut s.data);
+            let mut data = std::mem::take(&mut s.data);
             let (name, parent) = (s.name.clone(), s.parent.clone());
             let dropped = name.clone();
+            self.store(&mut data);
             self.next += 1;
             let seq = self.next;
             let id = format!("id{seq:06}");
@@ -607,7 +648,7 @@ impl FakeDrive {
                 return status(503, "connection reset");
             }
             self.sessions.get_mut(sid).unwrap().done = Some(id.clone());
-            return json(StatusCode::OK, serde_json::json!({"id": id}));
+            return self.stored(&id, false);
         }
         Self::session_range(self.sessions.get(sid).unwrap())
     }
@@ -728,6 +769,9 @@ async fn start_fake(rates: Rates, seed: u64) -> (Shared, String) {
         drop_midway: 0,
         drop_finished: 0,
         dropped_names: Default::default(),
+        garble: 0,
+        garble_only_new: false,
+        no_checksum: None,
         tokens: HashMap::new(),
         next: 0,
         rng: seed | 1,
@@ -2374,6 +2418,78 @@ async fn an_upload_google_dropped_is_sent_again_without_a_second_copy() {
     assert!(v.read_to_memory("/big.bin").await.unwrap() == data);
     let rep = v.verify(true).await.unwrap();
     assert!(rep.is_clean() && rep.orphan_blobs.is_empty(), "{rep:?}");
+}
+
+/// What Google stored is compared with what was sent, before an upload counts. A wrong copy is
+/// removed and the object is sent again, whatever it is: blobs, parity, file lists and the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_arrived_wrong_never_counts() {
+    use locktight_core::backend::ObjectKind;
+    for (i, no_checksum) in [None, Some("at the end")].into_iter().enumerate() {
+        let (fake, base) = start_fake(CALM, 70 + i as u64).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut v, _) = vault_with_store(tmp.path(), &base).await;
+        fake.0.lock().unwrap().no_checksum = no_checksum;
+        let data = random(9_000_000, 130);
+        write(&tmp.path().join("src/big.bin"), &data);
+        let plan = v.plan_put(&[tmp.path().join("src")], "/").unwrap();
+        fake.0.lock().unwrap().garble = 3;
+        v.execute_put(plan).await.unwrap();
+        // Only the lock and the file list are written here.
+        fake.0.lock().unwrap().garble = 1;
+        v.mv("/src/big.bin", "/big.bin").await.unwrap();
+        assert!(v.read_to_memory("/big.bin").await.unwrap() == data);
+        let st = fake.0.lock().unwrap().stats.clone();
+        assert_eq!(st.garbled, 4, "{st:?}");
+        assert_eq!(st.asked_checksum > 0, no_checksum.is_some(), "{st:?}");
+        assert_no_duplicates(&fake);
+        let rep = v.verify(true).await.unwrap();
+        assert!(rep.is_clean() && rep.orphan_blobs.is_empty(), "{rep:?}");
+
+        // One that never arrives whole is an error, and nothing of it stays.
+        let b = drive_backend(&base, None);
+        let before = names_on(&fake);
+        fake.0.lock().unwrap().garble = 1000;
+        let body = Bytes::from(random(5000, 9));
+        let e = b.create_named(ObjectKind::Catalog, "x", body.clone()).await;
+        assert!(matches!(e, Err(locktight_core::Error::UploadDamaged(_))));
+        // The blobs, and not the lock, which is written first.
+        fake.0.lock().unwrap().garble_only_new = true;
+        write(&tmp.path().join("src/more.bin"), &random(3_000_000, 131));
+        let (version, plan) = (
+            v.version(),
+            v.plan_put(&[tmp.path().join("src/more.bin")], "/").unwrap(),
+        );
+        let e = v.execute_put(plan).await.unwrap_err();
+        assert!(
+            e.to_string().contains("did not arrive as it was sent"),
+            "{e}"
+        );
+        assert_eq!((names_on(&fake), v.version()), (before, version));
+
+        // A file that is written in place is written again.
+        fake.0.lock().unwrap().garble_only_new = false;
+        fake.0.lock().unwrap().garble = 0;
+        b.put_named(ObjectKind::Lock, "y", body.clone())
+            .await
+            .unwrap();
+        fake.0.lock().unwrap().garble = 2;
+        let next = Bytes::from(random(6000, 10));
+        b.put_named(ObjectKind::Lock, "y", next.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            b.get_named(ObjectKind::Lock, "y").await.unwrap(),
+            Some(next)
+        );
+    }
+
+    // Without any checksum there is still the size.
+    let (fake, base) = start_fake(CALM, 75).await;
+    fake.0.lock().unwrap().no_checksum = Some("ever");
+    let b = drive_backend(&base, None);
+    let (_, id) = upload_blob(&b, &random(700_000, 3)).await;
+    assert_eq!(fake.0.lock().unwrap().files[&id].data.len(), 700_000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

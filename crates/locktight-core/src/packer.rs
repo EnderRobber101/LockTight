@@ -889,6 +889,7 @@ fn copy_err(e: &Error) -> Error {
         Error::SignedOut => Error::SignedOut,
         Error::ApiOff => Error::ApiOff,
         Error::Cancelled => Error::Cancelled,
+        Error::UploadDamaged(m) => Error::UploadDamaged(m.clone()),
         other => Error::Backend(other.to_string()),
     }
 }

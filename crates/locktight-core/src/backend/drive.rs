@@ -18,6 +18,7 @@ use crate::format::blob_name;
 use base64::Engine as _;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
@@ -25,6 +26,8 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 
 pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+/// What Google tells about a stored file: enough to compare it with what was sent.
+const STORED: &str = "id,size,sha256Checksum";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
 #[derive(Clone, Debug)]
@@ -919,7 +922,7 @@ impl DriveBackend {
         let resp = retry(&self.retry, "start upload", || async {
             self.send(|c| {
                 c.post(&url)
-                    .query(&[("uploadType", "resumable"), ("fields", "id")])
+                    .query(&[("uploadType", "resumable"), ("fields", STORED)])
                     .header("X-Upload-Content-Type", "application/octet-stream")
                     .header("X-Upload-Content-Length", total.to_string())
                     .json(&body)
@@ -1065,14 +1068,21 @@ impl Backend for DriveBackend {
         let folder = self.app_folder().await?;
         if let Some(id) = self.find_child(&folder, name, false).await? {
             let url = self.api(&format!("/upload/drive/v3/files/{id}"));
+            let sha = Sha256::digest(&data).into();
             retry(&self.retry, "update file", || async {
-                self.send(|c| {
-                    c.patch(&url)
-                        .query(&[("uploadType", "media"), ("fields", "id")])
-                        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                        .body(data.clone())
-                })
-                .await
+                let resp = self
+                    .send(|c| {
+                        c.patch(&url)
+                            .query(&[("uploadType", "media"), ("fields", STORED)])
+                            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                            .body(data.clone())
+                    })
+                    .await?;
+                // The file keeps its id, so one that arrived wrong is simply written again.
+                Stored::read(resp, &self.http, &self.tokens)
+                    .await?
+                    .is(data.len() as u64, &sha)
+                    .map_err(Error::Transient)
             })
             .await?;
             return Ok(id);
@@ -1083,18 +1093,30 @@ impl Backend for DriveBackend {
     async fn create_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         let folder = self.app_folder().await?;
         let total = data.len() as u64;
-        let session = self.start_session(&folder, name, total).await?;
-        let mut up: Box<dyn BlobUpload> = Box::new(DriveUpload::new(self, session, total));
         let chunk = UploadChunk {
             offset: 0,
             data,
             last: true,
         };
-        if let Err(e) = upload_chunk_with_retry(&self.retry, &mut up, &chunk).await {
-            up.abort().await;
-            return Err(e);
+        let mut restarts = 0;
+        loop {
+            let session = self.start_session(&folder, name, total).await?;
+            let mut up: Box<dyn BlobUpload> = Box::new(DriveUpload::new(self, session, total));
+            let r = match upload_chunk_with_retry(&self.retry, &mut up, &chunk).await {
+                Ok(()) => finish_with_retry(&self.retry, &mut up).await,
+                Err(e) => {
+                    up.abort().await;
+                    Err(e)
+                }
+            };
+            match r {
+                Err(Error::UploadDamaged(why)) if restarts < MAX_RESTARTS => {
+                    tracing::warn!("sending {name} again: {why}");
+                    restarts += 1;
+                }
+                r => return r,
+            }
         }
-        finish_with_retry(&self.retry, &mut up).await
     }
 
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
@@ -1245,6 +1267,56 @@ impl StorageQuota {
     }
 }
 
+/// A file as Google stored it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    id: String,
+    size: Option<String>,
+    /// Of the bytes that Google has. Its documentation says "if available".
+    sha256_checksum: Option<String>,
+}
+
+impl Stored {
+    /// Google's answer to an upload. If it does not name the checksum, ask for that once.
+    async fn read(
+        resp: reqwest::Response,
+        http: &reqwest::Client,
+        tokens: &TokenProvider,
+    ) -> Result<Stored> {
+        let stored: Stored = resp.json().await.map_err(map_reqwest)?;
+        if stored.sha256_checksum.is_some() {
+            return Ok(stored);
+        }
+        let url = format!("{}/drive/v3/files/{}", tokens.endpoints.api_base, stored.id);
+        let resp = send_authed(http, tokens, |c| c.get(&url).query(&[("fields", STORED)])).await?;
+        let stored: Stored = resp.json().await.map_err(map_reqwest)?;
+        if stored.sha256_checksum.is_none() {
+            tracing::debug!("Google gave no checksum for an upload, only its size");
+        }
+        Ok(stored)
+    }
+
+    /// Whether this is what was sent, or what is wrong with it.
+    fn is(&self, len: u64, sha: &[u8; 32]) -> std::result::Result<(), String> {
+        if let Some(n) = self.size.as_deref().and_then(|n| n.parse::<u64>().ok())
+            && n != len
+        {
+            return Err(format!("Google stored {n} bytes of {len}"));
+        }
+        match &self.sha256_checksum {
+            Some(c) if !c.eq_ignore_ascii_case(&hex(sha)) => {
+                Err("Google's checksum of the stored file is a different one".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct DriveUpload {
     /// For the session's small requests.
     http: reqwest::Client,
@@ -1256,7 +1328,11 @@ struct DriveUpload {
     total: u64,
     confirmed: u64,
     needs_query: bool,
+    /// Set once Google has the whole object, and has it as it was sent.
     file_id: Option<String>,
+    /// The checksum of the first `hashed` bytes, as they were handed in.
+    sha: Sha256,
+    hashed: u64,
 }
 
 impl DriveUpload {
@@ -1271,6 +1347,8 @@ impl DriveUpload {
             confirmed: 0,
             needs_query: false,
             file_id: None,
+            sha: Sha256::new(),
+            hashed: 0,
         }
     }
 
@@ -1288,17 +1366,38 @@ impl DriveUpload {
                 Ok(())
             }
             200 | 201 => {
-                #[derive(Deserialize)]
-                struct Id {
-                    id: String,
-                }
-                let id: Id = resp.json().await.map_err(map_reqwest)?;
-                self.file_id = Some(id.id);
+                let stored = Stored::read(resp, &self.http, &self.tokens).await?;
+                self.compare(&stored).await?;
+                self.file_id = Some(stored.id);
                 self.confirmed = self.total;
                 Ok(())
             }
             s => Err(Error::Backend(format!("unexpected upload status {s}"))),
         }
+    }
+
+    /// Compare the finished file with what was sent, by Google's own checksum of it. Until now
+    /// the original is the only good copy, and later it may be gone. A copy that is wrong is
+    /// deleted: it is seconds old, and nothing refers to it.
+    async fn compare(&self, stored: &Stored) -> Result<()> {
+        if self.hashed != self.total {
+            return Err(Error::Backend(format!(
+                "an upload of {} bytes was finished after {}",
+                self.total, self.hashed
+            )));
+        }
+        let Err(why) = stored.is(self.total, &self.sha.clone().finalize().into()) else {
+            return Ok(());
+        };
+        let url = format!(
+            "{}/drive/v3/files/{}",
+            self.tokens.endpoints.api_base, stored.id
+        );
+        let gone = send_authed(&self.http, &self.tokens, |c| c.delete(&url)).await;
+        if let Err(e) = gone {
+            tracing::warn!("a damaged upload stays until the next Clean Up: {e}");
+        }
+        Err(Error::UploadDamaged(why))
     }
 
     /// Google answers "not found" for an upload it no longer knows.
@@ -1328,6 +1427,11 @@ impl DriveUpload {
 #[async_trait]
 impl BlobUpload for DriveUpload {
     async fn put_chunk(&mut self, chunk: &UploadChunk) -> Result<()> {
+        // The same piece comes again after a failed try.
+        if chunk.offset == self.hashed {
+            self.sha.update(&chunk.data);
+            self.hashed += chunk.data.len() as u64;
+        }
         if self.needs_query {
             self.query_status().await?;
         }
@@ -1507,6 +1611,8 @@ mod connection_tests {
             confirmed: 0,
             needs_query: false,
             file_id: None,
+            sha: Sha256::new(),
+            hashed: 0,
         }
     }
 
@@ -1549,7 +1655,8 @@ mod connection_tests {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 read_head(&mut s).await;
-                let head = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789";
+                let head =
+                    "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789";
                 let _ = s.write_all(head.as_bytes()).await;
             }
         });
@@ -1625,8 +1732,10 @@ mod connection_tests {
                 let due = Duration::from_secs_f64(got as f64 / PER_SECOND);
                 tokio::time::sleep_until(start + due).await;
             }
-            let ok = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n{\"id\":\"a\"}";
-            s.write_all(ok.as_bytes()).await.unwrap();
+            let sum = hex(&Sha256::digest(vec![7u8; len]));
+            let body = format!(r#"{{"id":"a","size":"{len}","sha256Checksum":"{sum}"}}"#);
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+            s.write_all((head + &body).as_bytes()).await.unwrap();
         });
         let stall = Duration::from_secs(1);
         let mut up = upload(&base, len, stall);
