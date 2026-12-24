@@ -39,10 +39,10 @@ final class ModelTests: XCTestCase {
     }
 
     func testLeftForLaterAndUnsentDecode() throws {
-        let job = #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"version":3,"being_saved":1,"waiting":[{"path":"/a","reason":"it is still being saved"},{"path":"/b","reason":"it would become empty"}]}}"#
+        let job = #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"version":3,"being_saved":1,"waiting":[{"path":"/a","reason":"it is still being saved"},{"path":"/b","reason":"it would become empty"},{"path":"/c","reason":"Pages still has it open and may not be done with it"}]}}"#
         let j = try LT.decoder.decode(JobResult.self, from: Data(job.utf8))
         XCTAssertEqual(j.leftForLater.beingSaved, 1)
-        XCTAssertEqual(j.leftForLater.waiting?.count, 2)
+        XCTAssertEqual(j.leftForLater.waiting?.count, 3)
         XCTAssertEqual(j.leftForLater.needsPerson.map(\.path), ["/b"])
         // An upload that a person started says nothing about it.
         let old = #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"version":3}}"#

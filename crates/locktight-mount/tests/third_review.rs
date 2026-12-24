@@ -139,7 +139,10 @@ impl Fx {
             zip_folders: false,
             nobrowse: true,
         };
-        build_fs(&mut self.v, &opts).await.unwrap()
+        let fs = build_fs(&mut self.v, &opts).await.unwrap();
+        // Nothing is open.
+        fs.ask_about_writers(std::sync::Arc::new(|| Ok(Default::default())));
+        fs
     }
 
     /// Publish: by hand (with the preview's token), or on schedule, a while after the last save.
@@ -244,6 +247,7 @@ async fn a_waiting_edit_of_an_older_vaults_file_never_reaches_an_unrelated_one()
             .await
             .unwrap();
         fs.settle_all().unwrap();
+        fs.all_closed().unwrap(); // as a lock does
         drop(fs);
         fx.empty_for_good().await;
         let mut taken = Vec::new();
@@ -431,6 +435,7 @@ async fn a_real_rename_of_an_older_vaults_file_still_works() {
             .unwrap();
         fs.op_remove(1, &n("deleted.txt")).await.unwrap();
         fs.settle_all().unwrap();
+        fs.all_closed().unwrap(); // as a lock does
         drop(fs);
         let fs = fx.open().await;
         let p = preview(&fs).unwrap();

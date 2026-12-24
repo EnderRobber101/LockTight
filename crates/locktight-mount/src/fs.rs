@@ -9,6 +9,7 @@
 use crate::data::{PageId, Store};
 use crate::ino::{Ino, OVERLAY_BASE, ZIP_BASE};
 use crate::stage::{Gone, HELD_CONFLICT, HELD_PLACE, HELD_UPGRADE, Kind, LOST_SHORT, Overlay, Row};
+use crate::writers::Probe;
 use crate::zip::{self, Directory, Inflater, ZipIndex};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, NodeRow, NodeType, ROOT_ID};
@@ -220,6 +221,8 @@ pub struct State {
     dir_touched: HashMap<u64, (i64, u32)>,
     epoch: (i64, u32),
     tags: RefCell<TagCache>,
+    /// Files that were open for writing when macOS was last asked, and in which app.
+    pub open_in: HashMap<u64, String>,
 }
 
 /// An item whose tags (or other extended attributes) on the mount differ from the vault's.
@@ -263,6 +266,7 @@ impl State {
             dir_touched: HashMap::new(),
             epoch: (0, 0),
             tags: RefCell::new(TagCache::default()),
+            open_in: HashMap::new(),
         }
     }
 
@@ -812,7 +816,18 @@ impl State {
         if both || self.ov.get(n.node_id as u64).is_some() {
             return Ok(None);
         }
-        let uid = self.cat.uid_of(n.node_id)?.unwrap_or(n.node_id);
+        let mut uid = self.cat.uid_of(n.node_id)?.unwrap_or(n.node_id);
+        if n.is_dir() {
+            // What the person says about a folder is about everything in it.
+            let mut all = Vec::new();
+            for (_, x) in self.cat.subtree(n.node_id, false)? {
+                all.push(self.cat.uid_of(x.node_id)?.unwrap_or(x.node_id));
+            }
+            all.sort_unstable();
+            let all: Vec<u8> = all.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let h = locktight_core::crypto::sha512(&all);
+            uid = i64::from_le_bytes(h[..8].try_into().unwrap());
+        }
         Ok(Some((n, uid)))
     }
 
@@ -857,8 +872,65 @@ impl State {
         Ok(())
     }
 
-    /// [`State::check_conflict`] for everything that is staged.
+    /// What the vault has in folder `dir`, which was deleted on the mount, that nobody deleted.
+    /// Only an empty folder can be deleted there. So everything that was in it has a row of its
+    /// own, which says that it was deleted or moved away, and what has none came later.
+    fn unseen_in(&self, dir: i64, found: &mut Vec<String>) -> Result<()> {
+        for n in self.cat.children(dir, false)? {
+            match self.ov.get(n.node_id as u64) {
+                Some(r) if r.deleted && n.is_dir() => self.unseen_in(n.node_id, found)?,
+                Some(r) if r.deleted || r.parent != dir as u64 => {}
+                _ => found.push(self.cat.path_of(n.node_id)?),
+            }
+        }
+        Ok(())
+    }
+
+    /// Folders that were deleted on the mount, and that got something new in the vault since, are
+    /// not deleted: they are back, with what is new. The rest of them stays deleted.
+    fn keep_new_items(&mut self) -> Result<()> {
+        let folders: Vec<u64> = (self.ov.rows())
+            .filter(|r| r.deleted && r.is_base() && r.kind == Kind::Dir)
+            .map(|r| r.key)
+            .collect();
+        let mut back = Vec::new();
+        for key in folders {
+            let mut new = Vec::new();
+            self.unseen_in(key as i64, &mut new)?;
+            if !new.is_empty() {
+                back.push((self.cat.path_of(key as i64)?, key, new));
+            }
+        }
+        back.sort();
+        for (i, (path, key, new)) in back.iter().enumerate() {
+            self.ov.remove(*key, false)?;
+            // The folder around it says it.
+            if back[..i]
+                .iter()
+                .any(|b| path.starts_with(&format!("{}/", b.0)))
+            {
+                continue;
+            }
+            self.ov.add_note(format!(
+                "The folder {path} was not deleted, because the vault got something new in it after \
+                 you deleted it: {}{}. Delete the folder again if you do not want that either.",
+                new[..new.len().min(3)].join(", "),
+                match new.len() {
+                    n if n > 3 => format!(" and {} more", n - 3),
+                    _ => String::new(),
+                }
+            ))?;
+        }
+        if !back.is_empty() {
+            self.bump_epoch();
+        }
+        Ok(())
+    }
+
+    /// [`State::check_conflict`] for everything that is staged, and the same for what a deleted
+    /// folder would take along.
     pub fn hold_conflicts(&mut self) -> Result<()> {
+        self.keep_new_items()?;
         let keys: Vec<u64> = self
             .ov
             .rows()
@@ -1106,6 +1178,8 @@ pub struct MountFs {
     refused_at: AtomicI64,
     /// Tests pretend this much is free (`u64::MAX`: ask the disk).
     pretend_free: AtomicU64,
+    /// Which files are open for writing, if anything can say.
+    writers: Mutex<Option<Probe>>,
 }
 
 impl MountFs {
@@ -1114,6 +1188,7 @@ impl MountFs {
         let data_dir = st.ov.dir().join("data");
         MountFs {
             data_dir,
+            writers: Mutex::new(None),
             writes: RwLock::new(()),
             st: Mutex::new(st),
             store,
@@ -2137,28 +2212,19 @@ impl MountFs {
     }
 
     /// Put a file's staged contents and its row on the disk for good (NFS `COMMIT`, and writes
-    /// that ask for it). Only after this does the mount call them stable.
+    /// that ask for it). Only after this does the mount call them stable. It does not mean that
+    /// the app is done with the file: see `writers`.
     pub async fn op_commit(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
         loop {
-            let (key, no) = {
+            let key = {
                 let st = self.st.lock().unwrap();
-                let key = st.key(id)?;
-                (key, st.ov.write_no(key))
+                st.key(id)?
             };
             self.settle(&[key]).map_err(|e| match e {
                 Error::Io(e) => disk_err("save staged file", e),
                 e => nfs_err(&e),
             })?;
-            let same = {
-                // A write that is half-way is not part of what the client is done with.
-                let _still = self.hold_writes();
-                let mut st = self.st.lock().unwrap();
-                let same = st.key(id)? == key;
-                if same {
-                    st.ov.finished(key, no).map_err(|e| nfs_err(&e))?;
-                }
-                same
-            };
+            let same = self.st.lock().unwrap().key(id)? == key;
             // When an upload ended meanwhile, what was written since is under another key.
             if same {
                 return self.op_getattr(id).await;
@@ -2231,14 +2297,59 @@ impl MountFs {
         self.settle(&idle)
     }
 
-    /// Settle the files that their apps are done with.
-    pub fn settle_finished(&self) -> Result<()> {
-        let keys: Vec<u64> = {
-            let st = self.st.lock().unwrap();
-            let marked = st.ov.unsynced().iter().copied();
-            marked.filter(|k| !st.ov.unfinished(*k)).collect()
+    /// How to find out which files are open (once the volume is mounted).
+    pub fn ask_about_writers(&self, p: Probe) {
+        *self.writers.lock().unwrap() = Some(p);
+    }
+
+    /// Settle files that nothing has open for writing any more, and note that they are finished.
+    /// When macOS cannot say, or the volume is not there, everything stays as it is.
+    pub fn note_closed(&self) -> Result<()> {
+        let written = self.st.lock().unwrap().ov.unfinished_here();
+        let probe = self.writers.lock().unwrap().clone();
+        let Some(probe) = probe.filter(|_| !written.is_empty()) else {
+            return Ok(());
         };
-        self.settle(&keys)
+        // Without any lock: macOS may ask this very server about the files.
+        let open = match probe() {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!("macOS did not say which files are open: {e}");
+                self.st.lock().unwrap().open_in.clear();
+                return Ok(());
+            }
+        };
+        let closed: Vec<(u64, u64)> = {
+            let mut st = self.st.lock().unwrap();
+            st.open_in = open
+                .into_iter()
+                .map(|(i, app)| (st.canon(i), app))
+                .collect();
+            let done = written.into_iter();
+            done.filter(|(k, _)| !st.open_in.contains_key(k)).collect()
+        };
+        self.finished(&closed)
+    }
+
+    /// Nothing on the volume is open any more.
+    pub fn all_closed(&self) -> Result<()> {
+        let written = self.st.lock().unwrap().ov.unfinished_here();
+        self.finished(&written)
+    }
+
+    /// These files are complete as of the given write. One that was written to again is not.
+    fn finished(&self, files: &[(u64, u64)]) -> Result<()> {
+        let keys: Vec<u64> = files.iter().map(|f| f.0).collect();
+        self.settle(&keys)?;
+        // A write that is half-way has not been counted yet.
+        let _still = self.hold_writes();
+        let mut st = self.st.lock().unwrap();
+        for (k, no) in files {
+            if !st.ov.unsynced().contains(k) {
+                st.ov.finished(*k, *no)?;
+            }
+        }
+        Ok(())
     }
 
     /// Settle everything (before the mount ends).

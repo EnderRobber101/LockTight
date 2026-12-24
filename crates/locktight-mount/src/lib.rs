@@ -17,4 +17,5 @@ pub mod pending;
 mod place;
 pub mod speed;
 pub mod stage;
+pub mod writers;
 pub mod zip;

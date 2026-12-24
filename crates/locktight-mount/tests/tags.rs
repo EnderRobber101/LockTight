@@ -104,7 +104,10 @@ async fn mount(v: &mut Vault, root: &Path) -> Arc<MountFs> {
         zip_folders: true,
         nobrowse: true,
     };
-    build_fs(v, &o).await.unwrap()
+    let fs = build_fs(v, &o).await.unwrap();
+    // Nothing is open.
+    fs.ask_about_writers(std::sync::Arc::new(|| Ok(Default::default())));
+    fs
 }
 
 fn n(s: &str) -> filename3 {

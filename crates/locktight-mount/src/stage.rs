@@ -100,8 +100,8 @@ pub struct Overlay {
     tag_base: HashMap<u64, Attrs>,
     /// Files whose newest contents may not be on the disk for good yet.
     unsynced: BTreeSet<u64>,
-    /// Files that the app which writes them has not said it is done with (NFS `COMMIT`). Being on
-    /// the disk for good says nothing about that.
+    /// Files that were written to and that LockTight has not seen closed since (see `writers`).
+    /// Being on the disk for good, also because the app asked for that, says nothing about it.
     unsaved: BTreeSet<u64>,
     /// When a file's contents last changed on the mount, and a number that goes up each time.
     wrote: HashMap<u64, (u64, Instant)>,
@@ -491,7 +491,8 @@ impl Overlay {
         self.wrote.insert(key, (self.writes, Instant::now()));
     }
 
-    /// The app that writes the file said that all of it is there, as of write `no`.
+    /// All of the file is there, as of write `no`: nothing had it open for writing after that, or
+    /// the person said so.
     pub fn finished(&mut self, key: u64, no: u64) -> Result<()> {
         if self.write_no(key) == no && self.unsaved.contains(&key) {
             self.db
@@ -506,9 +507,17 @@ impl Overlay {
         self.unsynced.contains(&key) || self.wrote.get(&key).is_some_and(|w| w.1.elapsed() < quiet)
     }
 
-    /// Has the app that writes the file not said that it is done?
+    /// May the app that writes the file not be done with it?
     pub fn unfinished(&self, key: u64) -> bool {
         self.unsaved.contains(&key)
+    }
+
+    /// The unfinished files that were written to since the overlay was opened, and the number of
+    /// the last write. (Nobody saw what became of the others, so only the person can tell.)
+    pub fn unfinished_here(&self) -> Vec<(u64, u64)> {
+        let keys = self.unsaved.iter();
+        keys.filter_map(|k| Some((*k, self.wrote.get(k)?.0)))
+            .collect()
     }
 
     /// For tests: nothing was written lately.

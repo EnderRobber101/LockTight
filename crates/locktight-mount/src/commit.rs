@@ -11,7 +11,8 @@
 //! whatever needs the place that it would have left. The rest goes up without it.
 //!
 //! An upload that nobody looks at (a scheduled one) leaves out more: a file that is still being
-//! saved, one that its app has not said is complete, and one that would become empty.
+//! saved, one that an app still has open for writing or that nobody saw closed, and one that would
+//! become empty.
 
 use crate::fs::{State, View};
 use crate::ino::OVERLAY_BASE;
@@ -32,7 +33,10 @@ pub const QUIET: Duration = Duration::from_secs(30);
 
 /// Why a scheduled upload leaves a file out, in words for the person.
 pub const WAITS_SAVING: &str = "it is still being saved";
-pub const WAITS_UNFINISHED: &str = "the app that writes it has not said that it is complete";
+pub const WAITS_UNFINISHED: &str = "LockTight did not see that the app which writes it was done, \
+                                    so it may not be complete";
+/// After the name of the app.
+pub const WAITS_OPEN: &str = "still has it open and may not be done with it";
 pub const WAITS_EMPTY: &str = "it would become empty, and only you can say whether that is meant";
 
 /// What the disk says about a staged file. Anything that changes it changes this.
@@ -79,7 +83,8 @@ impl Prepared {
     /// How many of `waiting` were being saved just now, so that it makes sense to try again soon.
     pub fn being_saved(&self) -> usize {
         let l = self.waiting.iter();
-        l.filter(|w| w.reason == WAITS_SAVING).count()
+        l.filter(|w| w.reason == WAITS_SAVING || w.reason.ends_with(WAITS_OPEN))
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -237,6 +242,13 @@ impl<'a> Places<'a> {
                 paths.insert(path[..i].to_string());
             }
             paths.insert(path);
+            // It stays where the vault has it, and so do the folders around it there.
+            if *k < OVERLAY_BASE {
+                let path = self.st.cat.path_of(*k as i64).unwrap_or_default();
+                for (i, _) in path.match_indices('/').skip(1) {
+                    paths.insert(path[..i].to_string());
+                }
+            }
         }
         for r in self.rows.iter().filter(|r| r.deleted && r.is_base()) {
             // What it would replace stays.
@@ -333,12 +345,15 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
             true => st.cat.node(r.key as i64)?.map_or(0, |n| n.size_bytes),
             false => places.replaced(r).map_or(0, |n| n.size_bytes),
         };
+        let open_in = (st.ov.unfinished(r.key)).then(|| st.open_in.get(&r.key));
         let why = if st.ov.being_saved(r.key, quiet.unwrap_or_default()) {
-            WAITS_SAVING
+            WAITS_SAVING.into()
+        } else if let Some(Some(app)) = open_in {
+            format!("{app} {WAITS_OPEN}")
         } else if r.size == 0 && had > 0 {
-            WAITS_EMPTY
-        } else if r.size > 0 && st.ov.unfinished(r.key) {
-            WAITS_UNFINISHED
+            WAITS_EMPTY.into()
+        } else if r.size > 0 && open_in.is_some() {
+            WAITS_UNFINISHED.into()
         } else {
             continue;
         };
@@ -346,14 +361,17 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
             if r.size == 0 && had > 0 {
                 emptied.push(format!("{} ({had} bytes in the vault now)", path_of(r)));
             } else {
-                unsure.push(path_of(r));
+                unsure.push(match open_in {
+                    Some(Some(app)) => format!("{} (open in {app})", path_of(r)),
+                    _ => path_of(r),
+                });
             }
             continue;
         }
         bind.add(format!("waits {}", r.key).as_bytes());
         waiting.push(LeftOut {
             path: path_of(r),
-            reason: why.into(),
+            reason: why,
         });
         left.insert(r.key);
     }
@@ -572,6 +590,13 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
     }
     for key in uploads {
         tags.entry(key).or_insert_with(|| st.vault_tags(key));
+    }
+    // Everything that goes with a folder, by name: the approval is for that and nothing else.
+    for f in &changes.deleted {
+        bind.add(format!("gone {} {} {:?}", f.path, f.size, f.sha512).as_bytes());
+    }
+    for d in &changes.dirs_deleted {
+        bind.add(format!("gone {d}/").as_bytes());
     }
     placed.sort_by_key(|(d, _)| *d);
     let mut ops = detach;

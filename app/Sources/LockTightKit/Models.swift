@@ -512,6 +512,11 @@ public struct LeftOut: Codable, Equatable, Sendable, Identifiable {
     public var reason: String
     public var id: String { path }
 
+    /// An app is not done with it, so it is worth another try later.
+    public var isBeingSaved: Bool {
+        reason == "it is still being saved" || reason.hasSuffix("still has it open and may not be done with it")
+    }
+
     /// Nothing of a held Finder edit is missing. LockTight only does not know where it belongs, or
     /// whether it may replace what the vault has there.
     public var isWhole: Bool {
@@ -680,7 +685,7 @@ public struct LeftForLater: Codable, Equatable, Sendable {
     }
 
     /// The ones that only the person can decide about.
-    public var needsPerson: [LeftOut] { (waiting ?? []).filter { $0.reason != "it is still being saved" } }
+    public var needsPerson: [LeftOut] { (waiting ?? []).filter { !$0.isBeingSaved } }
 }
 
 /// Finder changes that are only on this Mac, and would be lost with it: what Delete Vault answers

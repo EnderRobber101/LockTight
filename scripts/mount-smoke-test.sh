@@ -31,7 +31,7 @@ listed() { /sbin/mount | grep -q " on $MNT "; }
 
 # Whatever waits for the volume (the command that runs now) must not wait forever: after this many
 # seconds the vault's process is ended, macOS reports an error to the command, and the test fails.
-LIMIT=240
+LIMIT=300
 WATCH=""
 watch_mount() {
     (
@@ -79,16 +79,42 @@ head -c 3000000 /dev/urandom >"$SRC/photos/pic.raw"
     >"$W/init.out" 2>&1 || fail "init: $(tail -3 "$W/init.out")"
 "$LT" put "$SRC/docs" "$SRC/photos" "$SRC/bundle.zip" -y | tail -1
 
+mount_it() {
+    "$LT" mount --at "$MNT" --nobrowse >"$W/mount.log" 2>&1 &
+    MOUNT_PID=$!
+    watch_mount
+    for _ in $(seq 1 60); do
+        "$LT" status 2>/dev/null | grep -q "^Mounted at" && break
+        kill -0 "$MOUNT_PID" 2>/dev/null || fail "mount exited"
+        sleep 0.5
+    done
+    "$LT" status | head -2
+}
+
+unmount_it() {
+    "$LT" unmount
+    wait "$MOUNT_PID" || true
+    MOUNT_PID=""
+    kill "$WATCH" 2>/dev/null || true
+    WATCH=""
+    if listed; then fail "still mounted"; fi
+}
+
+# What the app's automatic upload does: nobody looks at the changes first.
+upload_automatically() {
+    python3 -I - "$LOCKTIGHT_HOME" <<'PY' || fail "the automatic upload failed"
+import glob, json, socket, sys
+info = json.load(open(glob.glob(sys.argv[1] + "/vaults/*/mount.json")[0]))
+s = socket.socket(socket.AF_UNIX)
+s.connect(info["socket"])
+s.sendall(json.dumps({"cmd": "commit", "scheduled": True, "max_replaced_or_deleted": 50}).encode() + b"\n")
+r = json.loads(s.makefile().readline())
+sys.exit(0 if r.get("ok") else r.get("error") or str(r))
+PY
+}
+
 step "Mount (nobrowse) at $MNT"
-"$LT" mount --at "$MNT" --nobrowse >"$W/mount.log" 2>&1 &
-MOUNT_PID=$!
-watch_mount
-for _ in $(seq 1 60); do
-    "$LT" status 2>/dev/null | grep -q "^Mounted at" && break
-    kill -0 "$MOUNT_PID" 2>/dev/null || fail "mount exited"
-    sleep 0.5
-done
-"$LT" status | head -2
+mount_it
 
 step "Free space, as Finder sees it"
 # LockTight offers the Mac's own free space minus the 5 GiB it always leaves.
@@ -167,13 +193,56 @@ same "$MNT/new/pic-moved.raw" "$SRC/photos/pic.raw"
 [ -e "$MNT/.DS_Store" ] || fail ".DS_Store should stay on this Mac"
 echo "ok: files still readable at the same paths after commit"
 
+step "An app that pauses in the middle of a save (takes about a minute)"
+# It empties the file, writes half of it, makes that durable, and keeps the file open.
+mkfifo "$W/go"
+python3 -I -c '
+import os, sys
+f = open(sys.argv[1], "r+b"); f.truncate(0); f.write(b"part one"); f.flush(); os.fsync(f.fileno())
+print("ready", flush=True)
+open(sys.argv[2]).read()
+f.write(b" and two"); f.close()' "$MNT/docs/readme.txt" "$W/go" >"$W/writer.out" &
+WRITER=$!
+for _ in $(seq 1 50); do grep -q ready "$W/writer.out" && break; sleep 0.2; done
+sleep 33
+"$LT" changes --automatic >"$W/auto.out"
+grep -q "readme.txt.*still has it open" "$W/auto.out" || fail "half a file is not left out: $(tail -5 "$W/auto.out")"
+upload_automatically
+"$LT" changes --automatic >"$W/auto.out"
+grep -q "readme.txt" "$W/auto.out" || fail "half a file was uploaded"
+echo go >"$W/go"
+wait "$WRITER"
+printf 'part one and two' >"$W/readme.expected"
+for _ in $(seq 1 45); do
+    "$LT" changes --automatic >"$W/auto.out"
+    grep -q "leaves these out" "$W/auto.out" || break
+    sleep 1
+done
+upload_automatically
+"$LT" changes --automatic >"$W/auto.out"
+if grep -q "readme.txt" "$W/auto.out"; then fail "the finished file was not uploaded"; fi
+echo "ok: half a file is not uploaded, and the finished one is"
+
+step "A folder that was deleted here and got a new file in the vault"
+mkdir -p "$MNT/inbox/sub"
+echo "old" >"$MNT/inbox/a.txt"
+echo "old" >"$MNT/inbox/sub/b.txt"
+"$LT" commit -y | tail -1
+rm -r "$MNT/inbox"
+unmount_it
+echo "completely new" >"$W/later.txt"
+"$LT" put "$W/later.txt" --to /inbox/sub -y >/dev/null
+mount_it
+same "$MNT/inbox/sub/later.txt" "$W/later.txt"
+upload_automatically
+same "$MNT/inbox/sub/later.txt" "$W/later.txt"
+[ ! -e "$MNT/inbox/a.txt" ] && [ ! -e "$MNT/inbox/sub/b.txt" ] || fail "a deleted file came back"
+rm -r "$MNT/inbox"
+upload_automatically
+echo "ok: only what was deleted here is deleted"
+
 step "Unmount"
-"$LT" unmount
-wait "$MOUNT_PID" || true
-MOUNT_PID=""
-kill "$WATCH" 2>/dev/null || true
-WATCH=""
-listed && fail "still mounted"
+unmount_it
 
 step "Read back from the vault and verify"
 [ "$("$LT" ls / | tr '\n' ' ')" = "bundle.zip docs/ new/ " ] || fail "vault root: $("$LT" ls / | tr '\n' ' ')"

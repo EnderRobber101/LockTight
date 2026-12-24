@@ -650,7 +650,13 @@ impl Mount {
         };
         self.fs.open_mount_window(false);
         res?;
-        *self.fsid.lock().unwrap() = self.our_volume().ok().flatten();
+        let id = self.our_volume().ok().flatten();
+        *self.fsid.lock().unwrap() = id;
+        if let Some(id) = id {
+            let at = self.mountpoint.clone();
+            let there = move || matches!(mounted_at(&at), Ok(Some(m)) if m.fsid == id);
+            self.fs.ask_about_writers(crate::writers::probe(id, there));
+        }
         self.mounted.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -742,7 +748,7 @@ impl Mount {
         if !self.mounted.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if let Err(e) = self.fs.settle_all() {
+        if let Err(e) = self.fs.settle_all().and_then(|()| self.fs.note_closed()) {
             tracing::warn!("saving staged changes: {e}");
         }
         let until = std::time::Instant::now() + UNMOUNT_LIMIT;
@@ -762,6 +768,7 @@ impl Mount {
             } else {
                 until
             };
+            let there = matches!(self.our_volume(), Ok(Some(at)) if Some(at) == id);
             let r = match id.map_or_else(|| self.our_volume(), |id| Ok(Some(id))) {
                 Ok(Some(id)) => unmount_path(&self.mountpoint, id, how, UNMOUNT_TRY, until).await,
                 Ok(None) => Ok(()),
@@ -769,6 +776,12 @@ impl Mount {
             };
             match r {
                 Ok(()) => {
+                    // macOS refuses that while a file is open.
+                    if there && matches!(how, Unmount::Normal) {
+                        self.fs.all_closed().unwrap_or_else(|e| {
+                            tracing::warn!("saving staged changes: {e}");
+                        });
+                    }
                     self.mounted.store(false, Ordering::SeqCst);
                     return Ok(());
                 }
@@ -818,23 +831,32 @@ impl Mount {
         let me = self.clone();
         let flush = tokio::spawn(async move {
             let mut last = std::collections::HashMap::new();
+            let mut asked = (Vec::new(), 0u32);
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let fs = me.fs.clone();
                 let r = tokio::task::spawn_blocking(move || {
                     let flushed = fs.st.lock().unwrap().ov.flush();
                     let settled = fs.settle_idle(&mut last);
-                    (last, flushed.and(settled))
+                    // Asking macOS about open files takes a moment, so an app that keeps one open
+                    // for long is asked about less often.
+                    let open = fs.st.lock().unwrap().ov.unfinished_here();
+                    let mut closed = Ok(());
+                    if !open.is_empty() && (open != asked.0 || asked.1.is_multiple_of(5)) {
+                        closed = fs.note_closed();
+                    }
+                    asked = (open, asked.1.wrapping_add(1));
+                    ((last, asked), flushed.and(settled).and(closed))
                 })
                 .await;
                 match r {
                     Ok((l, r)) => {
-                        last = l;
+                        (last, asked) = l;
                         if let Err(e) = r {
                             tracing::warn!("saving staged changes: {e}");
                         }
                     }
-                    Err(_) => last = Default::default(),
+                    Err(_) => (last, asked) = Default::default(),
                 }
             }
         });
@@ -1945,7 +1967,7 @@ fn unrepairable_json(u: &[locktight_core::repair::Unrepairable]) -> serde_json::
 
 /// Bring the mount's catalog copy up to date with the vault (after our own or another Mac's
 /// commit).
-async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Vec<String>> {
+pub async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Vec<String>> {
     vault.ensure_tail_cache().await?;
     let ctx = vault.read_ctx(None)?;
     let cat = vault.catalog_copy()?;
@@ -1999,9 +2021,8 @@ pub fn preview(fs: &MountFs) -> Result<Prepared> {
 
 /// The same for an upload that nobody looks at first (`scheduled`): see [`commit::prepare_for`].
 pub fn preview_for(fs: &MountFs, scheduled: bool) -> Result<Prepared> {
-    if scheduled {
-        fs.settle_finished()?;
-    }
+    // For a preview that a person looks at, too: it says which files may not be complete.
+    fs.note_closed()?;
     let _still = fs.hold_writes();
     let mut st = fs.st.lock().unwrap();
     st.ov.check_contents()?;

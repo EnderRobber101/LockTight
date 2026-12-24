@@ -10,11 +10,14 @@ use locktight_core::error::Error;
 use locktight_core::format::Geometry;
 use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
-use locktight_mount::commit::{Prepared, WAITS_SAVING, WAITS_UNFINISHED};
+use locktight_mount::commit::{Prepared, WAITS_OPEN, WAITS_SAVING, WAITS_UNFINISHED};
 use locktight_mount::fs::MountFs;
-use locktight_mount::mount::{CommitReport, MountOptions, build_fs, commit_staged, preview};
+use locktight_mount::mount::{
+    CommitReport, MountOptions, build_fs, commit_staged, preview, refresh,
+};
 use locktight_mount::stage::HELD_UPGRADE;
 use nfsserve::nfs::{filename3, nfsstat3, sattr3, set_size3};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,7 +87,9 @@ impl Fx {
             zip_folders: false,
             nobrowse: true,
         };
-        build_fs(&mut self.v, &opts).await.unwrap()
+        let fs = build_fs(&mut self.v, &opts).await.unwrap();
+        open_files(&fs, &[]);
+        fs
     }
 
     /// Publish: by hand (with the preview's token), or on schedule, a while after the last save.
@@ -96,9 +101,20 @@ impl Fx {
         commit_staged(&mut self.v, fs.clone(), work, token, limit).await
     }
 
+    async fn there(&mut self, path: &str) -> bool {
+        let cat = self.v.catalog_copy().unwrap();
+        cat.resolve(path).unwrap().is_some()
+    }
+
     async fn has(&mut self, path: &str) -> Option<Vec<u8>> {
         self.v.read_to_memory(path).await.ok()
     }
+}
+
+/// What macOS says when it is asked which files on the mount are open for writing.
+fn open_files(fs: &MountFs, ids: &[u64]) {
+    let l: HashMap<u64, String> = ids.iter().map(|i| (*i, "Pages".to_string())).collect();
+    fs.ask_about_writers(Arc::new(move || Ok(l.clone())));
 }
 
 async fn ino(fs: &MountFs, path: &str) -> Result<u64, nfsstat3> {
@@ -421,13 +437,16 @@ async fn a_scheduled_upload_never_empties_a_file() {
     let mut fx = Fx::new(&[("/a.txt", b"fourteen bytes")]).await;
     let fs = fx.open().await;
     let id = write(&fs, "/", "a.txt", b"").await;
+    open_files(&fs, &[id]);
     fx.commit(&fs, false).await.unwrap();
     assert_eq!(fx.has("/a.txt").await.unwrap(), b"fourteen bytes");
-    // Also when it stays like that for a while.
+    // Also when the app closed it like that, and it stays so for a while.
+    open_files(&fs, &[]);
     fs.settle_all().unwrap();
     fx.commit(&fs, false).await.unwrap();
     assert_eq!(fx.has("/a.txt").await.unwrap(), b"fourteen bytes");
     // The app goes on, and stops in the middle.
+    open_files(&fs, &[id]);
     fs.op_write(id, 0, b"first half").await.unwrap();
     for settled in [false, true] {
         if settled {
@@ -436,6 +455,11 @@ async fn a_scheduled_upload_never_empties_a_file() {
         fx.commit(&fs, false).await.unwrap();
         assert_eq!(fx.has("/a.txt").await.unwrap(), b"fourteen bytes");
     }
+}
+
+fn waits(r: CommitReport) -> Vec<(String, String)> {
+    let l = r.waiting.into_iter().map(|w| (w.path, w.reason));
+    l.collect()
 }
 
 /// Stopped at every step of a save: a scheduled upload takes the file only when the app has closed
@@ -456,11 +480,9 @@ async fn a_scheduled_upload_waits_for_the_end_of_a_save() {
             if through_a_temporary_file {
                 fs.op_rename(1, &n(".tmp"), 1, &n("a.txt")).await.unwrap();
             }
-            let waits = |r: CommitReport| {
-                let l = r.waiting.into_iter().map(|w| (w.path, w.reason));
-                l.collect::<Vec<_>>()
-            };
             let is = |why: &str| vec![("/a.txt".to_string(), why.to_string())];
+            let open = format!("Pages {WAITS_OPEN}");
+            open_files(&fs, &[id]);
             assert_eq!(
                 waits(fx.commit(&fs, false).await.unwrap()),
                 is(WAITS_SAVING),
@@ -475,7 +497,8 @@ async fn a_scheduled_upload_waits_for_the_end_of_a_save() {
                 id = ino(&fs, "/a.txt").await.unwrap();
             }
             let r = fx.commit(&fs, false).await.unwrap();
-            assert_eq!(waits(r), is(WAITS_UNFINISHED), "{case}");
+            let why = if restart { WAITS_UNFINISHED } else { &open };
+            assert_eq!(waits(r), is(why), "{case}");
             assert_eq!(fx.has("/a.txt").await.unwrap(), b"fourteen bytes", "{case}");
             // A person who looks at it is told.
             let p = preview(&fs).unwrap();
@@ -484,9 +507,19 @@ async fn a_scheduled_upload_waits_for_the_end_of_a_save() {
                 "{:?}",
                 p.changes.notes
             );
-            // Closed (or only flushed), but a moment ago.
-            fs.op_write(id, 5, b"two").await.unwrap();
+            // A flush says nothing about the end, however often it comes and however long ago.
+            open_files(&fs, &[id]);
+            for (at, part) in [(5, &b"t"[..]), (6, b"w")] {
+                fs.op_write(id, at, part).await.unwrap();
+                fs.op_commit(id).await.unwrap();
+                let r = fx.commit(&fs, false).await.unwrap();
+                assert_eq!(waits(r), is(&open), "{case}");
+                assert_eq!(fx.has("/a.txt").await.unwrap(), b"fourteen bytes", "{case}");
+            }
+            // Closed, but a moment ago.
+            fs.op_write(id, 7, b"o").await.unwrap();
             fs.op_commit(id).await.unwrap();
+            open_files(&fs, &[]);
             let work = fx.tmp.path().join("work");
             let r = commit_staged(&mut fx.v, fs.clone(), work, None, Some(50)).await;
             assert_eq!(waits(r.unwrap()), is(WAITS_SAVING), "{case}");
@@ -499,6 +532,263 @@ async fn a_scheduled_upload_waits_for_the_end_of_a_save() {
 }
 
 // ----------------------------------------------------------------- A10: a held move and the rest
+
+/// Only somebody who saw that a file was closed can say that it is finished: not a new start of
+/// LockTight, and not macOS when it gives no answer. The person can always say it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_nobody_saw_end_waits_for_the_person() {
+    let mut fx = Fx::new(&[("/a.txt", b"fourteen bytes")]).await;
+    let mut fs = fx.open().await;
+    let id = write(&fs, "/", "a.txt", b"part one").await;
+    fs.op_commit(id).await.unwrap();
+    fs.ask_about_writers(Arc::new(|| Err(std::io::ErrorKind::TimedOut.into())));
+    for restarted in [false, true] {
+        if restarted {
+            drop(fs);
+            fs = fx.open().await; // now macOS answers, but the app may have ended meanwhile
+        }
+        fs.note_closed().unwrap();
+        let r = fx.commit(&fs, false).await.unwrap();
+        assert_eq!(waits(r)[0].1, WAITS_UNFINISHED);
+        assert_eq!(fx.has("/a.txt").await.unwrap(), b"fourteen bytes");
+    }
+    let notes = preview(&fs).unwrap().changes.notes;
+    assert!(notes.iter().any(|n| n.contains("/a.txt")), "{notes:?}");
+    fx.commit(&fs, true).await.unwrap();
+    assert_eq!(fx.has("/a.txt").await.unwrap(), b"part one");
+
+    // Closed before LockTight stops: that is remembered.
+    let id = write(&fs, "/", "a.txt", b"part one and two").await;
+    open_files(&fs, &[id]);
+    fs.note_closed().unwrap();
+    open_files(&fs, &[]);
+    fs.note_closed().unwrap();
+    drop(fs);
+    let fs = fx.open().await;
+    fs.ask_about_writers(Arc::new(|| Err(std::io::ErrorKind::TimedOut.into())));
+    let r = fx.commit(&fs, false).await.unwrap();
+    assert!(waits(r).is_empty());
+    assert_eq!(fx.has("/a.txt").await.unwrap(), b"part one and two");
+
+    // A write after macOS was asked, and before the answer is used, counts.
+    let id = write(&fs, "/", "a.txt", b"next").await;
+    let writer = Arc::downgrade(&fs);
+    fs.ask_about_writers(Arc::new(move || {
+        let fs = writer.upgrade().unwrap();
+        futures::executor::block_on(fs.op_write(id, 4, b" one")).unwrap();
+        Ok(HashMap::new())
+    }));
+    fs.note_closed().unwrap();
+    fs.settle_all().unwrap();
+    fs.ask_about_writers(Arc::new(|| Err(std::io::ErrorKind::TimedOut.into())));
+    let r = fx.commit(&fs, false).await.unwrap();
+    assert_eq!(waits(r)[0].1, WAITS_UNFINISHED);
+    // A volume that macOS let go of has no open files.
+    fs.all_closed().unwrap();
+    let r = fx.commit(&fs, false).await.unwrap();
+    assert!(waits(r).is_empty());
+    assert_eq!(fx.has("/a.txt").await.unwrap(), b"next one");
+}
+
+// ------------------------------------------------- A2: what a deleted folder would take along
+
+/// Delete everything below `path` the way Finder does: what is in a folder before the folder.
+async fn delete_all(fs: &MountFs, path: &str) {
+    let id = ino(fs, path).await.unwrap();
+    let names: Vec<String> = {
+        let st = fs.st.lock().unwrap();
+        let l = st.children(st.canon(id));
+        l.iter().map(|v| v.name().to_string()).collect()
+    };
+    for name in names {
+        let at = format!("{path}/{name}");
+        let id = ino(fs, &at).await.unwrap();
+        let dir = fs.op_getattr(id).await.unwrap().ftype;
+        if matches!(dir, nfsserve::nfs::ftype3::NF3DIR) {
+            Box::pin(delete_all(fs, &at)).await;
+        } else {
+            let up = ino(fs, path).await.unwrap();
+            fs.op_remove(up, &n(&name)).await.unwrap();
+        }
+    }
+    let (up, name) = path.rsplit_once('/').unwrap();
+    fs.op_remove(ino(fs, up).await.unwrap(), &n(name))
+        .await
+        .unwrap();
+}
+
+/// A folder was deleted in Finder and LockTight was locked. Then the vault got something in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_folder_never_takes_along_what_came_later() {
+    const LATER: &[u8] = b"completely new file";
+    // Where the new file goes, and which folders are there after that.
+    let cases: [(Option<&str>, &[&str], &[&str]); 5] = [
+        (None, &[], &["/inbox", "/inbox/old", "/inbox/old/deep"]),
+        (
+            Some("/inbox/later.txt"),
+            &["/inbox"],
+            &["/inbox/old", "/inbox/old/deep"],
+        ),
+        (
+            Some("/inbox/old/deep/er/later.txt"),
+            &[
+                "/inbox",
+                "/inbox/old",
+                "/inbox/old/deep",
+                "/inbox/old/deep/er",
+            ],
+            &[],
+        ),
+        // Another version of a file that was deleted with the folder.
+        (Some("/inbox/a.txt"), &["/inbox"], &["/inbox/old"]),
+        (Some("/elsewhere.txt"), &[], &["/inbox"]),
+    ];
+    for by_hand in [false, true] {
+        for reopen in [false, true] {
+            for (later, stay, go) in cases {
+                let case = format!("{by_hand} {reopen} {later:?}");
+                let mut fx = Fx::new(&[
+                    ("/inbox/a.txt", b"old item"),
+                    ("/inbox/old/b.txt", b"old item"),
+                    ("/inbox/old/deep/c.txt", b"old item"),
+                    ("/keep.txt", b"kept"),
+                ])
+                .await;
+                let mut open = Some(fx.open().await);
+                delete_all(open.as_ref().unwrap(), "/inbox").await;
+                if reopen {
+                    open = None;
+                }
+                if let Some(p) = later {
+                    fx.put(p, LATER).await;
+                }
+                let fs = match open {
+                    Some(fs) => {
+                        refresh(&mut fx.v, &fs, true).await.unwrap();
+                        fs
+                    }
+                    None => fx.open().await,
+                };
+                let p = preview(&fs).unwrap();
+                let gone = |p: &Prepared, path: &str| {
+                    p.changes.deleted.iter().any(|f| f.path == path)
+                        || p.changes.dirs_deleted.iter().any(|d| d == path)
+                };
+                for path in later.iter().chain(stay) {
+                    assert!(!gone(&p, path), "{case}: {path}");
+                }
+                for path in go {
+                    assert!(gone(&p, path), "{case}: {path}");
+                }
+                let notes = fs.st.lock().unwrap().ov.notes().to_vec();
+                assert_eq!(notes.len(), !stay.is_empty() as usize, "{case}: {notes:?}");
+                if let Some(l) = later.filter(|_| !stay.is_empty()) {
+                    assert!(notes[0].contains("/inbox was not deleted"), "{notes:?}");
+                    assert!(
+                        notes[0].contains(l.split("/er/").next().unwrap()),
+                        "{notes:?}"
+                    );
+                    // Finder shows it.
+                    assert_eq!(read(&fs, l).await.unwrap(), LATER, "{case}");
+                }
+                fx.commit(&fs, by_hand).await.unwrap();
+                if let Some(p) = later {
+                    assert_eq!(fx.has(p).await.unwrap(), LATER, "{case}");
+                }
+                for path in go
+                    .iter()
+                    .chain(&["/inbox/old/b.txt", "/inbox/old/deep/c.txt"])
+                {
+                    assert!(!fx.there(path).await, "{case}: {path}");
+                }
+                for path in stay {
+                    assert!(fx.there(path).await, "{case}: {path}");
+                }
+                assert_eq!(fx.has("/keep.txt").await.unwrap(), b"kept");
+                // Now that it was seen, it can be deleted.
+                if !stay.is_empty() {
+                    delete_all(&fs, "/inbox").await;
+                    fx.commit(&fs, by_hand).await.unwrap();
+                    assert!(!fx.there("/inbox").await, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The same when the folder made way for a new one, or for a file, with its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_was_replaced_keeps_what_came_later() {
+    for with_a_file in [false, true] {
+        let mut fx = Fx::new(&[("/inbox/a.txt", b"old item")]).await;
+        let fs = fx.open().await;
+        delete_all(&fs, "/inbox").await;
+        if with_a_file {
+            save(&fs, "/", "inbox", b"a file now").await;
+        } else {
+            fs.op_mkdir(1, &n("inbox")).await.unwrap();
+            save(&fs, "/inbox", "mine.txt", b"mine").await;
+        }
+        fx.put("/inbox/later.txt", b"new").await;
+        refresh(&mut fx.v, &fs, true).await.unwrap();
+        fx.commit(&fs, false).await.unwrap();
+        assert_eq!(fx.has("/inbox/later.txt").await.unwrap(), b"new");
+        assert!(fx.has("/inbox/a.txt").await.is_none());
+        if !with_a_file {
+            assert_eq!(fx.has("/inbox/mine.txt").await.unwrap(), b"mine");
+            continue;
+        }
+        // The person decides, about what is in the folder at that time.
+        assert_eq!(held(&preview(&fs).unwrap())[0].0, "/inbox");
+        fs.keep_incomplete("/inbox").unwrap();
+        fx.put("/inbox/even later.txt", b"newer").await;
+        refresh(&mut fx.v, &fs, true).await.unwrap();
+        fx.commit(&fs, false).await.unwrap();
+        assert_eq!(fx.has("/inbox/even later.txt").await.unwrap(), b"newer");
+        fs.keep_incomplete("/inbox").unwrap();
+        fx.commit(&fs, true).await.unwrap();
+        assert_eq!(fx.has("/inbox").await.unwrap(), b"a file now");
+    }
+}
+
+/// A file was moved out of a folder that was then deleted, and the move waits. The folder must not
+/// go first: the vault still has the file in there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_folder_waits_for_what_was_moved_out_of_it() {
+    for edited in [false, true] {
+        let mut fx = Fx::new(&[
+            ("/box/in/f.txt", b"the only copy"),
+            ("/box/g.txt", b"deleted"),
+            ("/there.txt", b"in the way"),
+        ])
+        .await;
+        let fs = fx.open().await;
+        let dir = ino(&fs, "/box/in").await.unwrap();
+        let to = if edited { "f.txt" } else { "later.txt" };
+        fs.op_rename(dir, &n("f.txt"), 1, &n(to)).await.unwrap();
+        if edited {
+            let id = write(&fs, "/", "f.txt", b"half").await;
+            open_files(&fs, &[id]);
+        }
+        delete_all(&fs, "/box").await;
+        if !edited {
+            fx.put("/later.txt", b"something else").await;
+            refresh(&mut fx.v, &fs, true).await.unwrap();
+        }
+        fx.commit(&fs, false).await.unwrap();
+        assert_eq!(fx.has("/box/in/f.txt").await.unwrap(), b"the only copy");
+        assert!(fx.has("/box/g.txt").await.is_none());
+        // Then all of it.
+        open_files(&fs, &[]);
+        if !edited {
+            fs.keep_incomplete("/later.txt").unwrap();
+        }
+        fx.commit(&fs, true).await.unwrap();
+        let now: &[u8] = if edited { b"half" } else { b"the only copy" };
+        assert_eq!(fx.has(&format!("/{to}")).await.unwrap(), now);
+        assert!(!fx.there("/box").await);
+    }
+}
 
 /// A file was edited and moved over another one, and LockTight stopped in the middle. What has
 /// nothing to do with it goes up, and both originals stay until the person decides.

@@ -92,7 +92,10 @@ impl Fx {
             zip_folders: false,
             nobrowse: true,
         };
-        build_fs(&mut self.v, &opts).await.unwrap()
+        let fs = build_fs(&mut self.v, &opts).await.unwrap();
+        // Nothing is open.
+        fs.ask_about_writers(std::sync::Arc::new(|| Ok(Default::default())));
+        fs
     }
 
     /// An upload without a preview, started by hand.

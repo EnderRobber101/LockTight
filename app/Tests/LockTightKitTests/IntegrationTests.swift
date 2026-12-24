@@ -200,6 +200,82 @@ final class IntegrationTests: XCTestCase {
         }
     }
 
+    /// The release review of 2026-12-24 on a real mount: an app flushes half a file and pauses for
+    /// longer than any waiting time, and a folder that was deleted got something new since.
+    func testAPausedSaveAndADeletedFolder() async throws {
+        let pass = ["PASSPHRASE": "Local-Review-Temp7!"]
+        let storage = root.appendingPathComponent("drive")
+        let vault = try await cli.json(InitReply.self, ["init", "--backend", "local:\(storage.path)",
+            "--blob-size", "1MiB", "--kdf-memory-mib", "8", "--save-kit", root.appendingPathComponent("kit.txt").path],
+            secrets: ["NEW_PASSPHRASE": "Local-Review-Temp7!"]).vaultId
+        let fm = FileManager.default
+        let inbox = root.appendingPathComponent("inbox")
+        try fm.createDirectory(at: inbox.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        for f in ["inbox/a.txt", "inbox/sub/b.txt", "memo.txt", "later.txt"] {
+            try Data("complete \(f)".utf8).write(to: root.appendingPathComponent(f))
+        }
+        let memo = root.appendingPathComponent("memo.txt"), later = root.appendingPathComponent("later.txt")
+        try await cli.check(["put", inbox.path, memo.path, "-y"], vault: vault, secrets: pass)
+        let mnt = root.appendingPathComponent("mnt")
+        let (first, events) = try startDaemon(secrets: pass, vault: vault)
+        guard case .mounted = try await events.next() else { return XCTFail("first mount") }
+        do {
+            _ = try fm.contentsOfDirectory(atPath: mnt.path)
+        } catch CocoaError.fileReadNoPermission {
+            throw XCTSkip("macOS does not let this program use files on network volumes: run it in Terminal")
+        }
+        try fm.removeItem(at: mnt.appendingPathComponent("inbox"))
+        first.closeStdin()
+        guard case .unmounted = try await events.next(), case .exited(0, _) = try await events.next()
+        else { return XCTFail("first lock") }
+        try await cli.check(["put", later.path, "--to", "/inbox/sub", "-y"], vault: vault, secrets: pass)
+
+        func stored(_ path: String) async throws -> String? {
+            let out = root.appendingPathComponent("out-\(UUID().uuidString)")
+            let r = try await cli.run(["get", path, out.path], vault: vault, secrets: pass)
+            return r.status == 0 ? try String(contentsOf: out, encoding: .utf8) : nil
+        }
+        let (second, log) = try startDaemon(secrets: pass, vault: vault)
+        guard case .mounted(_, let socket, _) = try await log.next() else { return XCTFail("second mount") }
+        let ctl = ControlClient(socketPath: socket)
+        func upload() async throws -> PlanReply {
+            let plan = try await ctl.send(.scheduledChanges, as: PlanReply.self, timeout: 60)
+            if !plan.empty {
+                try await ctl.send(.scheduledCommit(maxReplacedOrDeleted: 50))
+                let job = try await waitForJob(ctl, kind: "commit")
+                XCTAssertTrue(job.ok, job.message)
+            }
+            return plan
+        }
+        // The new file is there in Finder, and the person is told.
+        XCTAssertEqual(try String(contentsOf: mnt.appendingPathComponent("inbox/sub/later.txt"), encoding: .utf8), "complete later.txt")
+        let notes = try await ctl.send(.status, as: MountStatus.self).notes ?? []
+        XCTAssertTrue(notes.contains { $0.contains("/inbox was not deleted") }, "\(notes)")
+
+        let output = try FileHandle(forWritingTo: mnt.appendingPathComponent("memo.txt"))
+        try output.truncate(atOffset: 0)
+        try output.write(contentsOf: Data("part one".utf8))
+        try output.synchronize()
+        try await Task.sleep(nanoseconds: 32_000_000_000)
+        let paused = try await upload()
+        XCTAssertEqual(paused.waiting?.map(\.path), ["/memo.txt"])
+        XCTAssertTrue(paused.waiting?.first?.isBeingSaved == true, paused.waiting?.first?.reason ?? "")
+        XCTAssertEqual(paused.changes.overwritten.count, 0)
+        XCTAssertEqual(Set(paused.changes.deleted.map(\.path)), ["/inbox/a.txt", "/inbox/sub/b.txt"])
+
+        try output.write(contentsOf: Data(" and two".utf8))
+        try output.close()
+        try await Task.sleep(nanoseconds: 32_000_000_000)
+        let done = try await upload()
+        XCTAssertEqual(done.waiting?.count, 0)
+        XCTAssertEqual(done.changes.overwritten.map(\.path), ["/memo.txt"])
+        second.closeStdin()
+        guard case .unmounted = try await log.next(), case .exited(0, _) = try await log.next()
+        else { return XCTFail("second lock") }
+        let last = [try await stored("/memo.txt"), try await stored("/inbox/sub/later.txt"), try await stored("/inbox/a.txt")]
+        XCTAssertEqual(last, ["part one and two", "complete later.txt", nil])
+    }
+
     func testAppFlowEndToEnd() async throws {
         // 1. Create a vault the way the setup screen does.
         let initArgs = ["init", "--name=-Family photos", "--backend", "local:\(root.appendingPathComponent("drive").path)",
