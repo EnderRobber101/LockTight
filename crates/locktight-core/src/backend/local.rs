@@ -59,6 +59,13 @@ impl LocalBackend {
         }
     }
 
+    /// Where a file called `name` is written before it gets that name. Two at once each have
+    /// their own.
+    fn tmp_for(&self, name: &str) -> PathBuf {
+        let mark = hex::encode(crate::crypto::random_array::<4>());
+        self.root.join(format!(".{name}.{mark}.tmp"))
+    }
+
     /// Object ids are plain file names inside the LockTight folder.
     fn abs(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty() || id.contains('/') || id.contains("..") || id.starts_with('.') {
@@ -99,14 +106,22 @@ impl LocalBackend {
         for e in std::fs::read_dir(&self.root)? {
             let e = e?;
             let id = e.file_name().to_string_lossy().to_string();
-            if id.starts_with('.') || !e.file_type()?.is_file() {
+            if id.starts_with('.') {
                 continue;
             }
-            out.push(ObjectInfo {
-                name: name_of(&id).to_string(),
-                id,
-                size: e.metadata()?.len(),
-            });
+            let m = match e.metadata() {
+                Ok(m) => m,
+                // It was removed since the folder was read.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if m.is_file() {
+                out.push(ObjectInfo {
+                    name: name_of(&id).to_string(),
+                    id,
+                    size: m.len(),
+                });
+            }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
@@ -170,9 +185,13 @@ impl Backend for LocalBackend {
     async fn put_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         let id = self.existing(name)?.unwrap_or_else(|| name.to_string());
         self.open_root()?;
-        let tmp = self.root.join(format!(".{name}.tmp"));
-        write_whole(&tmp, &data)?;
-        std::fs::rename(&tmp, self.root.join(&id))?;
+        let tmp = self.tmp_for(name);
+        let done =
+            write_whole(&tmp, &data).and_then(|()| std::fs::rename(&tmp, self.root.join(&id)));
+        if let Err(e) = done {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         keep_names(&self.root);
         Ok(id)
     }
@@ -180,8 +199,7 @@ impl Backend for LocalBackend {
     async fn create_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         self.abs(name)?;
         self.open_root()?;
-        let mark = hex::encode(crate::crypto::random_array::<4>());
-        let tmp = self.root.join(format!(".{name}.{mark}.tmp"));
+        let tmp = self.tmp_for(name);
         let id = write_whole(&tmp, &data)
             .map_err(Error::from)
             .and_then(|()| self.publish_new(&tmp, name));
@@ -349,5 +367,48 @@ impl BlobUpload for LocalUpload {
         if self.done.is_none() {
             let _ = std::fs::remove_file(&self.partial);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The write lock is renewed by a timer and by whoever needs it now, and another Mac may read
+    /// it at any moment. Nobody sees a half-written file, and no write gets in another one's way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn many_writes_of_one_file_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = std::sync::Arc::new(LocalBackend::new(tmp.path()));
+        let mut all = Vec::new();
+        for who in 0..4u8 {
+            let b = b.clone();
+            all.push(tokio::spawn(async move {
+                for _ in 0..60 {
+                    let data = Bytes::from(vec![who; 5000]);
+                    b.put_named(ObjectKind::Lock, "lock", data).await.unwrap();
+                    let one = format!("other-{who}");
+                    let new = Bytes::from_static(b"x");
+                    b.put_named(ObjectKind::Lock, &one, new).await.unwrap();
+                    b.delete(&one).await.unwrap();
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let b = b.clone();
+            all.push(tokio::spawn(async move {
+                for _ in 0..300 {
+                    if let Some(d) = b.get_named(ObjectKind::Lock, "lock").await.unwrap() {
+                        assert!(d.len() == 5000 && d.iter().all(|x| *x == d[0]));
+                    }
+                    assert!(b.list().await.unwrap().len() <= 5);
+                }
+            }));
+        }
+        for t in all {
+            t.await.unwrap();
+        }
+        let left = std::fs::read_dir(tmp.path().join(APP_NAME)).unwrap();
+        assert_eq!(left.count(), 1);
     }
 }
