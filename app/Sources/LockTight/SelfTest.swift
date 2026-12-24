@@ -17,15 +17,20 @@ enum SelfTest {
         let passphrase = readLine() ?? ""
         setvbuf(stdout, nil, _IOLBF, 0) // show each step at once, also in a log
         _ = NSApplication.shared
-        NSApp.setActivationPolicy(.prohibited)
+        let gui = ProcessInfo.processInfo.environment["LOCKTIGHT_SELFTEST"] == "gui"
+        NSApp.setActivationPolicy(gui ? .accessory : .prohibited)
         Task { @MainActor in
             let ok = switch ProcessInfo.processInfo.environment["LOCKTIGHT_SELFTEST"] {
             case "upload": await uploadSteps(passphrase: passphrase)
             case "signin": await signInSteps(passphrase: passphrase)
+            #if DEBUG
+            case "gui": await guiSteps(passphrase: passphrase)
+            #endif
             default: await steps(passphrase: passphrase)
             }
             exit(ok ? 0 : 1)
         }
+        if gui { NSApp.run() }
         // Keep the main thread running the main queue, as the app does.
         while true {
             RunLoop.main.run(until: .distantFuture)

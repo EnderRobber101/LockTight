@@ -366,6 +366,13 @@ struct InspectView: View {
         }
     }
 
+    /// "1 file list", "2 file lists".
+    static func counted(_ n: Int, _ kind: String) -> String {
+        let one = look(kind).title.lowercased()
+        let many = ["blob", "catalog", "lease", "recovery"].contains(kind) ? one + "s" : kind == "stray" ? "stray copies" : one
+        return "\(n) \(n == 1 ? one : many)"
+    }
+
     static let kindOrder = ["blob", "tail", "parity", "catalog", "recovery", "lease", "config", "queued",
                             "orphan", "stray", "other"]
 
@@ -416,7 +423,7 @@ struct InspectView: View {
                 Pill(text: "0 readable names", tint: .mint)
                 ForEach(Self.kindOrder.filter { counts[$0] != nil }, id: \.self) { k in
                     let look = Self.look(k)
-                    Pill(text: "\(counts[k]!) \(look.title.lowercased())", tint: look.tint)
+                    Pill(text: Self.counted(counts[k]!, k), tint: look.tint)
                         .help(Self.kindHelp(k))
                 }
             }

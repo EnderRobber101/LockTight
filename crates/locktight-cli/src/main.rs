@@ -1591,7 +1591,8 @@ async fn run(cli: Cli) -> Result<()> {
         if n > 0 {
             eprintln!(
                 "note: {n} change(s) made in Finder still wait on this Mac. If this command changes \
-                 the same files, those changes are held back until you decide which version stays."
+                 the same files, those changes are held back until you decide which version stays. A \
+                 folder that you deleted in Finder stays if this command puts something into it."
             );
         }
     }

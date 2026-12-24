@@ -609,10 +609,13 @@ final class AppModel {
             }
         case .exited(let status, let message):
             let wasUnlocking = phase == .unlocking
+            let wasOpen = phase == .unlocked
+            let cutOff = job?.title
             let at = mountpoint ?? volumeLeft
             daemon = nil
             clearUnlocked()
-            defer { noteVolumeLeft(at) }
+            let before = banner?.id
+            defer { noteVolumeLeft(at, after: banner?.id == before ? nil : banner) }
             if status == CLIResult.signedOutStatus {
                 noteSignedOut()
             } else if status == MountDaemon.endedToLockStatus {
@@ -621,6 +624,16 @@ final class AppModel {
                 }
             } else if status == CLIResult.fileListLostStatus {
                 fileListLost = message ?? ""
+            } else if status != 0, wasOpen {
+                // Nobody asked for it: the process crashed, or was ended from outside.
+                let what = [
+                    "The vault's process ended unexpectedly, so the vault is locked.",
+                    cutOff.map { "This did not finish: \($0). Unlock the vault and start it again." },
+                    "What was saved in the vault before is still there, and Finder changes that were not uploaded stay on this Mac.",
+                    message,
+                ].compactMap { $0 }.joined(separator: " ")
+                show(what, error: true)
+                Notifier.post("LockTight locked unexpectedly", what, force: true)
             } else if status != 0, let message, wasUnlocking || banner == nil {
                 show(message, error: true)
             }
@@ -630,10 +643,12 @@ final class AppModel {
 
     /// Locked means that the process has ended. Whether macOS still lists the volume is another
     /// question, and the answer is shown.
-    private func noteVolumeLeft(_ at: String?) {
+    /// `after`: what was just said about the end of the process, which stays.
+    private func noteVolumeLeft(_ at: String?, after: Banner? = nil) {
         defer { volumeLeft = nil }
         guard let at, daemon == nil, phase != .unlocked, VaultVolume.isListed(at: at) != false else { return }
-        show("The vault is locked, and its keys are out of memory. macOS still lists its volume at \((at as NSString).abbreviatingWithTildeInPath), without a vault behind it. LockTight removes it the next time you unlock. If a window for it hangs, close the window.", error: true)
+        show((after.map { $0.text + " " } ?? "The vault is locked, and its keys are out of memory. ")
+            + "macOS still lists its volume at \((at as NSString).abbreviatingWithTildeInPath), without a vault behind it. LockTight removes it the next time you unlock. If a window for it hangs, close the window.", error: true)
     }
 
     private func clearUnlocked() {

@@ -366,7 +366,7 @@ struct OfflineView: View {
         Page(.offline, scrolls: false,
              subtitle: "Files and folders kept on this Mac, encrypted, so they open without Internet. They do not count toward the SSD cache limit.") {
             if let st = model.status {
-                Text("\(Fmt.bytes(st.ssd.pinnedBytes)) kept offline" + (st.ssd.diskFree.map { " · \(Fmt.bytes($0)) free on this Mac (LockTight always leaves 5 GB free)" } ?? "") + " · cache \(Fmt.bytes(st.ssd.bytes)) of \(Fmt.bytes(st.ssd.cap))")
+                Text("\(Fmt.bytes(st.ssd.pinnedBytes)) kept offline" + (st.ssd.diskFree.map { " · \(Fmt.bytes($0)) free on this Mac (keeping files offline always leaves 5 GB free)" } ?? "") + " · cache \(Fmt.bytes(st.ssd.bytes)) of \(Fmt.bytes(st.ssd.cap))")
                     .foregroundStyle(.secondary)
             }
             List {

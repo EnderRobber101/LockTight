@@ -779,21 +779,26 @@ struct RestoreSheet: View {
                                 .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         }
                         ForEach(v.versions) { info in
-                            HStack {
-                                Image(systemName: chosen == info.version ? "largecircle.fill.circle" : "circle")
-                                    .foregroundStyle(info.problem == nil ? Color.accentColor : .secondary)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("Version \(info.version)" + (info.createdAt.map { ", \(Fmt.date($0))" } ?? ""))
-                                    if let p = info.problem {
-                                        Text("Can't be used: \(p)").font(.caption).foregroundStyle(.orange)
-                                    } else {
-                                        Text("\(info.files) files, \(Fmt.bytes(info.bytes)) · \(info.roots.joined(separator: ", "))")
-                                            .font(.caption).foregroundStyle(.secondary)
+                            Button { chosen = info.version } label: {
+                                HStack {
+                                    Image(systemName: chosen == info.version ? "largecircle.fill.circle" : "circle")
+                                        .foregroundStyle(info.problem == nil ? Color.accentColor : .secondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("Version \(info.version)" + (info.createdAt.map { ", \(Fmt.date($0))" } ?? ""))
+                                        if let p = info.problem {
+                                            Text("Can't be used: \(p)").font(.caption).foregroundStyle(.orange)
+                                        } else {
+                                            Text("\(info.files) files, \(Fmt.bytes(info.bytes)) · \(info.roots.joined(separator: ", "))")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
+                                .contentShape(Rectangle())
                             }
-                            .contentShape(Rectangle())
-                            .onTapGesture { if info.problem == nil { chosen = info.version } }
+                            .buttonStyle(.plain)
+                            .allowsHitTesting(info.problem == nil)
+                            .accessibilityLabel("Version \(info.version)" + (info.problem.map { ", can't be used: \($0)" } ?? ", \(info.files) files"))
+                            .accessibilityAddTraits(chosen == info.version ? .isSelected : [])
                         }
                     }
                     .padding(4).frame(maxWidth: .infinity, alignment: .leading)

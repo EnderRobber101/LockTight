@@ -151,7 +151,10 @@ final class IntegrationTests: XCTestCase {
             XCTAssertTrue(d.lockAtOnce(socketPath: socket, within: 15))
             XCTAssertLessThan(-start.timeIntervalSinceNow, 15)
             XCTAssertNil(VaultProcess(pid: pid))
-            // The volume is a separate question.
+            // The volume is a separate question. A busy Mac needs a moment to let go of it.
+            for _ in 0..<50 where VaultVolume.isListed(at: mnt.path) != false {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
             XCTAssertEqual(VaultVolume.isListed(at: mnt.path), false)
             XCTAssertFalse(Self.mounted(mnt))
         }

@@ -560,7 +560,7 @@ impl Store {
                 use locktight_core::preflight::fmt_bytes;
                 Err(Error::Invalid(format!(
                     "keeping {what} offline needs about {} more on this Mac, but only {} is free \
-                     (LockTight always leaves {} free)",
+                     (keeping files offline always leaves {} free)",
                     fmt_bytes(need),
                     fmt_bytes(free),
                     fmt_bytes(PIN_RESERVE)
