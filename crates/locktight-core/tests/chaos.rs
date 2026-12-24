@@ -4,7 +4,8 @@
 //! fault-injecting mock Drive. A model of the expected vault contents is checked bit-for-bit
 //! after every step. Simulated crashes (every backend call failing from a random point on) must
 //! leave the vault in exactly the before- or the after-state, never anything in between, and the
-//! next operation must recover cleanly. At the end, GC must leave no orphaned blobs and a fresh
+//! next operation must recover cleanly. Now and then stored objects are lost or damaged, as many
+//! as the parity can rebuild, and a repair (cut off too, at times) must bring them back. At the end, GC must leave no orphaned blobs and a fresh
 //! Mac must recover everything from the 24 words alone.
 //!
 //! Reproduce a failure with:
@@ -95,6 +96,7 @@ struct World {
     may_have_orphans: bool,
     log: Vec<String>,
     crashes: u32,
+    repairs: u32,
     crash_before: u32,
     crash_after: u32,
     // Bookkeeping applied only once we know whether the op took effect.
@@ -161,6 +163,7 @@ impl World {
             may_have_orphans: false,
             log: vec![],
             crashes: 0,
+            repairs: 0,
             crash_before: 0,
             crash_after: 0,
             pending_undo: None,
@@ -530,6 +533,95 @@ impl World {
         }
     }
 
+    /// Lose or damage as many objects of one parity group as it can rebuild, then repair.
+    async fn damage_and_repair(&mut self) {
+        let c = self.vault.as_ref().unwrap().catalog();
+        let stripes = c.stripes().unwrap();
+        if stripes.is_empty() {
+            return;
+        }
+        let st = &stripes[self.rng.random_range(0..stripes.len())];
+        let mut objects: Vec<String> = c
+            .stripe_members(st.stripe_id)
+            .unwrap()
+            .iter()
+            .map(|(_, b)| c.blob(b).unwrap().unwrap().drive_file_id)
+            .collect();
+        objects.extend(
+            c.parity_of(st.stripe_id)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.drive_file_id),
+        );
+        let mut said = Vec::new();
+        for _ in 0..self.rng.random_range(1..=st.m) {
+            let o = objects.swap_remove(self.rng.random_range(0..objects.len()));
+            let p = self.drive.join("LockTight").join(o);
+            let mut d = std::fs::read(&p).unwrap();
+            let i = self.rng.random_range(0..d.len());
+            said.push(match self.rng.random_range(0..3) {
+                0 => {
+                    std::fs::remove_file(&p).unwrap();
+                    "lost"
+                }
+                1 => {
+                    d[i] ^= 1 << self.rng.random_range(0..8);
+                    std::fs::write(&p, d).unwrap();
+                    "changed"
+                }
+                _ => {
+                    d.truncate(i);
+                    std::fs::write(&p, d).unwrap();
+                    "cut short"
+                }
+            });
+        }
+        let crash = self.rng.random_bool(0.4);
+        if crash {
+            let n = self.rng.random_range(0..200);
+            self.faulty.set_crash_after(Some(n));
+        }
+        self.log.push(format!(
+            "   DAMAGE to group {}: {}{}",
+            st.stripe_id,
+            said.join(", "),
+            if crash { " [crash armed]" } else { "" }
+        ));
+        let mut r = self.repair().await;
+        self.faulty.set_crash_after(None);
+        if crash && let Err(e) = &r {
+            self.log.push(format!("   repair crashed: {e}"));
+            self.may_have_orphans = true;
+            self.crashes += 1;
+            self.reopen().await;
+            r = self.repair().await;
+        }
+        if let Err(e) = r {
+            panic!("{}", self.describe_failure(&format!("not repaired: {e}")));
+        }
+        self.repairs += 1;
+    }
+
+    async fn repair(&mut self) -> locktight_core::Result<()> {
+        use locktight_core::check::CheckOptions;
+        let v = self.vault.as_mut().unwrap();
+        let options = CheckOptions {
+            restart: true,
+            ..Default::default()
+        };
+        v.check(&options, Default::default()).await?;
+        let plan = v.plan_repair().await?;
+        let lost = format!("{:?}", plan.unrepairable);
+        let rep = v.execute_repair(plan).await?;
+        if lost != "[]" || !rep.failed.is_empty() {
+            return Err(locktight_core::Error::Integrity(format!(
+                "{lost} {:?}",
+                rep.failed
+            )));
+        }
+        Ok(())
+    }
+
     fn describe_failure(&self, msg: &str) -> String {
         let tail: Vec<&String> = self
             .log
@@ -693,6 +785,16 @@ async fn run_chaos(seed: u64, ops: usize) {
         // CHAOS_FULL=1 checks parity after every step, which names the step at fault.
         let full = step % 10 == 9 || std::env::var_os("CHAOS_FULL").is_some();
         w.check_invariants(full).await;
+        if w.rng.random_bool(0.06) {
+            w.damage_and_repair().await;
+            w.check_invariants(true).await;
+            let now = w.vault_contents().await;
+            assert!(
+                now == w.model,
+                "{}",
+                w.describe_failure("the repair changed what the vault holds")
+            );
+        }
     }
 
     // Final: GC everything, then there must be no orphans and nothing pending.
@@ -787,13 +889,14 @@ async fn run_chaos(seed: u64, ops: usize) {
         w.seen.assert_one_content_per_key()
     );
     eprintln!(
-        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {} transient faults absorbed",
+        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {} transient faults absorbed, {} repairs",
         w.model.len(),
         w.model.values().map(|v| v.len()).sum::<usize>(),
         w.crashes,
         w.crash_before,
         w.crash_after,
-        w.faulty.injected()
+        w.faulty.injected(),
+        w.repairs
     );
 }
 
