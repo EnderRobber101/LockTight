@@ -66,6 +66,8 @@ if [ "$TARGET" = drive ]; then
     LOCKTIGHT_DRIVE_FOLDER="LockTight Test $(date +%Y-%m-%d) $(openssl rand -hex 4)"
     export LOCKTIGHT_DRIVE_FOLDER
     echo "Using a separate Google test account (not this Mac's main sign-in), in its folder \"$LOCKTIGHT_DRIVE_FOLDER\"."
+else
+    export LOCKTIGHT_TOKEN_FILE=$W/no-sign-in # a dry run never asks for this Mac's Google sign-in
 fi
 RC=0
 PASS=0
@@ -335,7 +337,7 @@ backup_test() {
     lt --json backup run
     expect "second run" rc_ok
     expect "only changed files uploaded ($(jget files_uploaded))" [ "$(jget files_uploaded)" -le 3 ]
-    lt --json backup versions --key-file "$KEY"
+    lt --json backup versions --key-file "$KEY" --target "$TARGET"
     expect "versions lists two" [ "$(jget versions.#)" = 2 ]
 
     section "Restore"
@@ -402,7 +404,7 @@ backup_test() {
     expect "none of this run's files are left in the folder" [ -z "$LISTED" ]
     lt backup list
     expect "this Mac no longer lists the backup" bash -c "! grep -q Documents '$OUT'"
-    lt backup versions --key-file "$KEY"
+    lt backup versions --key-file "$KEY" --target "$TARGET"
     expect "the key file finds no backup any more" has "no backup made with this key"
 }
 

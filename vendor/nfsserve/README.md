@@ -16,7 +16,7 @@ This is nfsserve 0.11.0 (BSD 3-Clause, see LICENSE) with these LockTight changes
   (`NFSFileSystem::commit()`). Upstream called every write stable and refused `COMMIT`.
 * `NFSFileSystem::space()`: `FSSTAT` reports real free space (upstream always said 1 TiB).
 
-Everything else is unchanged upstream code.
+`Cargo.toml` asks tokio for its `time` feature, which the last two need. Everything else is unchanged upstream code.
 
 ---
 
