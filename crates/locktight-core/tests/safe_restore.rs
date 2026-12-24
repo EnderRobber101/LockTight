@@ -235,7 +235,7 @@ async fn a_backup_restore_stays_inside_the_folder_and_keeps_existing_files() {
     std::fs::create_dir_all(&dest).unwrap();
     std::os::unix::fs::symlink(&outside, dest.join("Documents")).unwrap();
     let rep = source
-        .restore(VersionSel::Latest, &dest, &[], true)
+        .restore(VersionSel::Number(1), &dest, &[], true)
         .await
         .unwrap();
     assert!(!rep.problems.is_empty());
@@ -286,7 +286,7 @@ async fn a_backup_restore_stays_inside_the_folder_and_keeps_existing_files() {
     std::fs::create_dir_all(dest.join("Documents/photos")).unwrap();
     std::os::unix::fs::symlink(&victim, dest.join("Documents/photos/cat.jpg")).unwrap();
     let rep = source
-        .restore(VersionSel::Latest, &dest, &[], true)
+        .restore(VersionSel::Number(1), &dest, &[], true)
         .await
         .unwrap();
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);

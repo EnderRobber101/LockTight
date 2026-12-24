@@ -216,7 +216,7 @@ enum Snapshot {
         let waiting = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: false), sets: ["main"]))
         waiting.backups.newKeyFile = "/Users/you/Downloads/LockTight Backup Key.txt"
         render(BackupsWindow().environment(waiting).frame(width: 760, height: 1000), "backups-key-check", dir)
-        for problem in ["relative", "missing", "empty", "delete"] {
+        for problem in ["relative", "missing", "empty", "delete", "unread"] {
             let lost = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: true, problem: problem), sets: ["main"]))
             render(BackupsWindow().environment(lost).frame(width: 760, height: 700), "backups-\(problem)", dir)
         }
@@ -282,14 +282,15 @@ enum Snapshot {
             ? #"[{"version":12,"created_at":\#(now - 86_400),"files":3104,"bytes":4294967296,"pinned":false},{"version":11,"created_at":\#(now - 8 * 86_400),"files":3090,"bytes":4280000000,"pinned":false},{"version":7,"created_at":\#(now - 40 * 86_400),"files":2950,"bytes":4100000000,"pinned":true}]"#
             : "[]"
         return decode("""
-        {"set":"main","backup_id":"2JMM-GRSZ","target":"\(problem == nil || problem == "delete" ? "drive" : "local:/Volumes/Backup Disk/Mac")","folders":["/Users/you/Documents","/Users/you/Pictures/Scans"],
+        {"set":"main","backup_id":"2JMM-GRSZ","target":"\(problem == nil || problem == "delete" || problem == "unread" ? "drive" : "local:/Volumes/Backup Disk/Mac")","folders":["/Users/you/Documents","/Users/you/Pictures/Scans"],
          "excludes":[".DS_Store","._*","node_modules","Caches",".cache","*.tmp"],"schedule":"weekly","versions":\(versions),
          "blobs":\(verified ? 19 : 0),"stored_bytes":\(verified ? 5100273664 : 0),
          "last_run":\(verified ? #"{"started_at":\#(now - 86_400),"finished_at":\#(now - 85_000),"ok":true,"message":"version 12: 3104 files, 41 uploaded","version":12}"# : "null"),
          "last_success_at":\(verified ? String(now - 86_400) : "null"),
          "key_saved_path":"/Users/you/Downloads/LockTight Backup Key.txt","key_verified_at":\(verified ? String(now - 30 * 86_400) : "null"),
          "needs_key_check":\(!verified),"key_check_due":false,
-         "target_problem":\(problem.map { $0 == "delete" ? "null" : "\"\($0)\"" } ?? "null"),"delete_pending":\(problem == "delete"),
+         "target_problem":\(problem.map { ["delete", "unread"].contains($0) ? "null" : "\"\($0)\"" } ?? "null"),"delete_pending":\(problem == "delete"),
+         \(problem != "unread" ? "" : #""unread":[{"path":"Scans","place":"/Volumes/Photos/Scans","why":"it is not there","copy_from":\#(now - 8 * 86_400)}],"old_backups":[{"backup_id":"8QWE-ZXCV","versions":[[11,\#(now - 8 * 86_400)]],"only_there":212,"examples":["/Volumes/Photos/Scans/1998/a.tiff"],"why":"the new one could not read /Volumes/Photos/Scans, and 212 files are only in the old one"}],"#)
          "key_copy_in_downloads":\(verified ? #""/Users/you/Downloads/LockTight Backup Key.txt""# : "null")}
         """)
     }

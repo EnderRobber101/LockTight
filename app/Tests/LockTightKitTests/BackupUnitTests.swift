@@ -30,11 +30,52 @@ final class BackupUnitTests: XCTestCase {
         XCTAssertEqual(half.cannotRunReason, "deleting this backup is not finished")
     }
 
+    func testWhatCouldNotBeReadAndWhatIsStillKept() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("unread-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        func s(_ why: String) throws -> BackupStatus {
+            try status("drive", #","unread":[{"path":"P","place":"\#(dir.path)","why":"\#(why)","copy_from":86400}],"# + #"""
+                "old_backups":[{"backup_id":"OLD","versions":[[2,86400],[1,0]],"only_there":7,
+                "examples":["/a","/b","/c","/d","/e"],"why":"the new one has not read everything"}]
+                """#)
+        }
+        let gone = "it is not there", empty = "it is empty, and it had files at the last backup"
+        XCTAssertFalse(try s(gone).readableAgain())
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        XCTAssertTrue(try s(gone).readableAgain())
+        try Data().write(to: dir.appendingPathComponent(".DS_Store"))
+        XCTAssertFalse(try s(empty).readableAgain())
+        try Data().write(to: dir.appendingPathComponent("photo"))
+        XCTAssertTrue(try s(empty).readableAgain())
+        XCTAssertFalse(try s("Permission denied").readableAgain(), "macOS decides that, and not we")
+        XCTAssertFalse(try status("drive").readableAgain(), "an older locktight does not say")
+        let st = try s(gone)
+        XCTAssertTrue(st.unread![0].text.contains("is kept"))
+        XCTAssertEqual(st.oldBackups![0].versions, [[2, 86400], [1, 0]])
+        XCTAssertEqual(st.oldBackups![0].loss, "7 files are only in it: /a, /b, /c, /d, /e, and 2 more.")
+    }
+
+    func testNothingIsReplacedBeforeThePersonSawWhichVersion() {
+        func list(missing: UInt64? = nil, last: UInt64? = nil) -> BackupVersionsReply {
+            var v = versions([(3, true), (2, true)])
+            v = BackupVersionsReply(backupId: "X", versions: v.versions, missingNewest: missing, lastMade: last, looseData: nil)
+            return v
+        }
+        XCTAssertTrue(list(last: 3).beforeReplacing(with: 3).contains("It is the last backup of this Mac"))
+        XCTAssertTrue(list().beforeReplacing(with: 3).contains("Nothing on this Mac proves"))
+        XCTAssertTrue(list(last: 3).beforeReplacing(with: 2).contains("newer work in these files is lost"))
+        let lost = list(missing: 4, last: 4)
+        XCTAssertNil(lost.preselected)
+        XCTAssertTrue(lost.warning(for: nil)!.hasPrefix("Version 4, the last backup that this Mac made there, is not in the list."))
+        XCTAssertTrue(lost.beforeReplacing(with: 3).contains("newer work in these files is lost"))
+    }
+
     func versions(_ all: [(UInt64, Bool)]) -> BackupVersionsReply {
         BackupVersionsReply(backupId: "X", versions: all.map {
             BackupVersionInfo(version: $0.0, createdAt: $0.1 ? 1 : nil, files: 1, bytes: 1, roots: [],
                               problem: $0.1 ? nil : "damaged")
-        })
+        }, missingNewest: nil, lastMade: nil, looseData: nil)
     }
 
     func testARestoreNeverStartsWithAnOlderVersionByItself() {

@@ -15,7 +15,7 @@ use crate::names::{Names, ObjectName};
 use crate::progress::Progress;
 use serde::Serialize;
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +75,15 @@ impl VersionSel {
     }
 }
 
+/// The version that a restore will use, so that a person can see it before anything is replaced.
+#[derive(Clone, Debug, Serialize)]
+pub struct Chosen {
+    pub version: u64,
+    pub created_at: i64,
+    /// It was asked for by its number, or this Mac's own record says that it is the one meant.
+    pub certain: bool,
+}
+
 /// A backup opened with its key.
 pub struct Source {
     backend: DynBackend,
@@ -87,6 +96,9 @@ pub struct Source {
     pub retry: RetryPolicy,
     pub slice_size: usize,
     pub progress: Arc<Progress>,
+    /// The last version that this Mac made in this place, if it has a record of that (see
+    /// [`super::last_made`]). A list from storage alone cannot tell that a newer one is missing.
+    pub last_made: Option<u64>,
 }
 
 impl Source {
@@ -141,6 +153,7 @@ impl Source {
             retry: policy,
             slice_size: crate::consts::DEFAULT_SLICE_SIZE,
             progress: Arc::new(Progress::default()),
+            last_made: None,
         })
     }
 
@@ -191,6 +204,72 @@ impl Source {
             }
         }
         out
+    }
+
+    /// Data files that belong to no version in the list. `None` if a version cannot be opened: then
+    /// they may be its. Some are normal while a backup runs, and after one that was cut off. They
+    /// can also mean that a newer version's list of files is missing.
+    pub async fn loose_data(&self) -> Result<Option<u64>> {
+        let mut used: HashSet<String> = HashSet::new();
+        for n in self.versions.keys() {
+            match self.open_version(*n).await {
+                Ok(idx) => used
+                    .extend((idx.pieces.into_iter()).flat_map(|p| p.segs.into_iter().map(|s| s.0))),
+                Err(Error::Integrity(_) | Error::Rollback(_) | Error::NotFound(_)) => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(
+            self.blobs.keys().filter(|b| !used.contains(*b)).count() as u64,
+        ))
+    }
+
+    /// Whether the newest version this Mac made in this place is not there any more.
+    pub fn newest_is_missing(&self) -> Option<u64> {
+        let newest = self.versions.keys().next_back().copied().unwrap_or(0);
+        self.last_made.filter(|m| *m > newest)
+    }
+
+    /// The version `sel` means, without restoring anything. "latest" is the newest version in the
+    /// list. If this Mac's record has a newer one, no older one is taken for it.
+    pub async fn choose(&self, sel: VersionSel) -> Result<Chosen> {
+        if !matches!(sel, VersionSel::Number(_))
+            && let Some(m) = self.newest_is_missing()
+        {
+            let there: Vec<String> = self.versions.keys().rev().map(u64::to_string).collect();
+            return Err(Error::NotFound(format!(
+                "version {m}, the last backup that this Mac made there, is not in the list. \
+                 Nothing was restored. {}",
+                if there.is_empty() {
+                    "No other version is there".into()
+                } else {
+                    format!(
+                        "Older versions that can be asked for by number: {}",
+                        there.join(", ")
+                    )
+                }
+            )));
+        }
+        let idx = self.pick(sel).await?;
+        let newest = self.versions.keys().next_back().copied();
+        Ok(Chosen {
+            version: idx.version,
+            created_at: idx.created_at,
+            certain: matches!(sel, VersionSel::Number(_)) || self.last_made == newest,
+        })
+    }
+
+    /// What speaks against the newest version in the list being the last backup, if anything does.
+    pub async fn doubt(&self) -> Option<String> {
+        let n = self.loose_data().await.ok()??;
+        (n > 0).then(|| {
+            format!(
+                "{n} data file(s) there belong to none of the versions in the list, so the list \
+                 of a newer backup may be missing"
+            )
+        })
     }
 
     /// The version `sel` means, by its place among all that are there. If that one cannot be
@@ -327,7 +406,22 @@ impl Source {
         let _awake = crate::power::stay_awake();
         let p = self.progress.clone();
         p.set_phase("opening the backup");
-        let idx = self.pick(sel).await?;
+        let chosen = self.choose(sel).await?;
+        if overwrite && !chosen.certain {
+            return Err(Error::Invalid(format!(
+                "the newest version in the list is {}, made {}, but nothing here proves that it is \
+                 the last backup{}. Nothing was replaced. To replace files with it, ask for it by \
+                 its number: --version {}",
+                chosen.version,
+                local_date(chosen.created_at),
+                self.doubt()
+                    .await
+                    .map(|d| format!(". {d}"))
+                    .unwrap_or_default(),
+                chosen.version
+            )));
+        }
+        let idx = self.open_version(chosen.version).await?;
         let mut rep = RestoreReport {
             version: idx.version,
             created_at: idx.created_at,

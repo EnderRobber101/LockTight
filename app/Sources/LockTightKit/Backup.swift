@@ -45,6 +45,23 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     public let keyCopyInDownloads: String?
     public let targetProblem: String?
     public let deletePending: Bool?
+    /// What the newest version could not read.
+    public let unread: [BackupUnread]?
+    /// Backups made with earlier keys that are still kept.
+    public let oldBackups: [OldBackup]?
+
+    /// Something that the last backup could not read is there again, so the next one need not wait
+    /// for its time.
+    public func readableAgain(_ fm: FileManager = .default) -> Bool {
+        (unread ?? []).contains { u in
+            switch u.why {
+            case "it is not there": fm.fileExists(atPath: u.place)
+            case let w where w.hasPrefix("it is empty"):
+                (try? fm.contentsOfDirectory(atPath: u.place).contains { !$0.hasPrefix(".") }) ?? false
+            default: false
+            }
+        }
+    }
 
     /// What keeps the backup from running where it is.
     public enum PlaceProblem: Equatable, Sendable {
@@ -98,6 +115,44 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     }
 }
 
+/// A folder or file that a backup could not read.
+public struct BackupUnread: Codable, Equatable, Sendable, Identifiable {
+    public let place: String
+    public let why: String
+    /// When the copy that the backup keeps of it was made. None: it is not in the backup.
+    public let copyFrom: Int64?
+    public var id: String { place }
+
+    public var text: String {
+        let kept = copyFrom.map { "Its copy from \(Fmt.date($0)) is kept." }
+            ?? "It is not in the newest backup."
+        return "\(place): \(why). \(kept)"
+    }
+}
+
+/// The backup made with an earlier key, which is kept until the new one has everything.
+public struct OldBackup: Codable, Equatable, Sendable, Identifiable {
+    public let backupId: String?
+    /// Number and date of each version.
+    public let versions: [[Int64]]
+    /// How many files are only in it, if this Mac knows.
+    public let onlyThere: UInt64?
+    public let examples: [String]
+    public let why: String
+    public var id: String { backupId ?? why }
+
+    /// What is lost when it is given up.
+    public var loss: String {
+        switch onlyThere {
+        case nil: "This Mac has no list of its files, so nobody can say what only it has."
+        case 0: "The new backup has every file of it."
+        case let n?:
+            "\(n) file\(n == 1 ? " is" : "s are") only in it: \(examples.prefix(5).joined(separator: ", "))"
+                + (n > 5 && examples.count >= 5 ? ", and \(n - 5) more." : ".")
+        }
+    }
+}
+
 public struct BackupRunReport: Codable, Equatable, Sendable {
     public let version: UInt64
     public let filesTotal: UInt64
@@ -118,6 +173,10 @@ public struct BackupRunReport: Codable, Equatable, Sendable {
     public let warnings: [String]
     public let filesCompared: UInt64?
     public let filesNotCompared: UInt64?
+    /// Files that could not be read now, whose last copy was kept.
+    public let filesCarried: UInt64?
+    public let oldBackups: [OldBackup]?
+    public let oldFilesTrashed: UInt64?
 
     public var summary: String {
         var s = "Version \(version): \(filesTotal) files, \(filesUploaded) changed or new"
@@ -127,6 +186,9 @@ public struct BackupRunReport: Codable, Equatable, Sendable {
         if let n = filesCompared, n > 0 { s += ". \(n) file\(n == 1 ? "" : "s") read and compared" }
         if let n = filesNotCompared, n > 0 {
             s += ". \(n) file\(n == 1 ? " is" : "s are") only in iCloud and kept by size and date"
+        }
+        if let n = filesCarried, n > 0 {
+            s += ". \(n) file\(n == 1 ? "" : "s") could not be read, so the last copy was kept"
         }
         s += ". Spot check: \(blobsChecked) blob\(blobsChecked == 1 ? "" : "s") compared"
         s += damagedBlobs.isEmpty
@@ -166,11 +228,29 @@ public struct BackupVersionsReply: Codable, Equatable, Sendable {
     public let backupId: String
     /// Newest first.
     public let versions: [BackupVersionInfo]
+    /// The last version that this Mac made there, if it is not in the list.
+    public let missingNewest: UInt64?
+    /// The last version that this Mac made there, by its own record.
+    public let lastMade: UInt64?
+    /// Data files that belong to none of the versions.
+    public let looseData: UInt64?
 
     /// The version a restore starts with: the newest, if it can be opened. An older one is never
     /// put in its place; that is for the person to choose.
     public var preselected: UInt64? {
-        versions.first.flatMap { $0.problem == nil ? $0.version : nil }
+        guard missingNewest == nil else { return nil }
+        return versions.first.flatMap { $0.problem == nil ? $0.version : nil }
+    }
+
+    /// What a person must know before `version` replaces files on this Mac.
+    public func beforeReplacing(with version: UInt64) -> String {
+        let made = versions.first { $0.version == version }?.createdAt.map { ", made \(Fmt.date($0))," } ?? ""
+        let what = "Version \(version)\(made) replaces files that have the same names."
+        if let l = lastMade, l == version { return "\(what) It is the last backup of this Mac." }
+        if versions.first?.version != version || missingNewest != nil {
+            return "\(what) It is not the newest one, so newer work in these files is lost."
+        }
+        return "\(what) It is the newest one in the list. Nothing on this Mac proves that it is the last backup, so check the date."
     }
 
     /// The versions that cannot be opened and are newer than `version`, or than every one that
@@ -182,6 +262,10 @@ public struct BackupVersionsReply: Codable, Equatable, Sendable {
 
     /// What to know before a restore, if newer versions than `version` cannot be opened.
     public func warning(for version: UInt64?) -> String? {
+        if let m = missingNewest {
+            return "Version \(m), the last backup that this Mac made there, is not in the list. "
+                + (versions.isEmpty ? "No other version is there." : "To restore older files instead, choose a version below.")
+        }
         let bad = unreadable(newerThan: version).map { String($0.version) }
         guard !bad.isEmpty else { return nil }
         let which = bad.count == 1
@@ -549,6 +633,11 @@ public struct BackupClient: Sendable {
         if allowSynced { a.append("--allow-synced") }
         if keyPassphrase?.isEmpty == false { a.append("--with-passphrase") }
         return try await cli.json(BackupInitReply.self, a, secrets: Self.keySecrets(keyPassphrase))
+    }
+
+    /// Move the backup made with an earlier key to the trash, with whatever only it has.
+    public func deleteOld(set: String?) async throws {
+        try await cli.check(base(set) + ["delete-old", "--yes"])
     }
 
     public func forget(set: String?) async throws {

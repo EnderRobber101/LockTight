@@ -194,6 +194,7 @@ struct BackupStatusView: View {
     @State private var confirmForget = false
     @State private var confirmDelete = false
     @State private var confirmNewKey = false
+    @State private var confirmDeleteOld = false
     @State private var compareContents = false
     /// The place chosen for a new backup, until that is confirmed.
     @State private var newPlace: String?
@@ -210,6 +211,8 @@ struct BackupStatusView: View {
                         keyReminders(s)
                     }
                     placeCard(s)
+                    unreadCard(s)
+                    oldBackupCard(s)
                     runBox(s)
                     versionsBox(s)
                     settingsBox(s)
@@ -250,7 +253,56 @@ struct BackupStatusView: View {
                 Task { await backups.newKey(keyFolder: Pick.downloads, passphrase: nil, allowSynced: false) }
             }
         } message: {
-            Text("Use this if the key file is lost and this Mac still works. The next backup uploads everything again under the new key, then removes the backups made with the old one.")
+            Text("Use this if the key file is lost and this Mac still works. The next backup uploads everything again under the new key. The backup made with the old key goes to the trash once the new one has every file of it that is still on this Mac, so connect all disks that are backed up.")
+        }
+        .confirmationDialog("Give up the old backup?", isPresented: $confirmDeleteOld) {
+            Button("Move Old Backup to Trash", role: .destructive) { Task { await backups.deleteOldBackup() } }
+        } message: {
+            Text((backups.status?.oldBackups ?? []).map(\.loss).joined(separator: "\n")
+                + "\nGoogle Drive empties its trash after 30 days. After that nobody can get these files back from it.")
+        }
+    }
+
+    /// Folders and files that the newest backup could not read.
+    @ViewBuilder
+    func unreadCard(_ s: BackupStatus) -> some View {
+        if let l = s.unread, !l.isEmpty {
+            Card(tint: .peach) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("The last backup could not read everything", systemImage: "folder.badge.questionmark").font(.headline)
+                    ForEach(l.prefix(6)) { u in
+                        Text(u.text).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                    if l.count > 6 { Text("… and \(l.count - 6) more").font(.callout) }
+                    Text("Connect the disk that they are on. If a folder is gone for good, remove it from the list below.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(4).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    /// The backup made with an earlier key, for as long as it is kept.
+    @ViewBuilder
+    func oldBackupCard(_ s: BackupStatus) -> some View {
+        if let l = s.oldBackups, !l.isEmpty {
+            Card(tint: .lavender) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("The backup made with your earlier key is still kept", systemImage: "key.horizontal").font(.headline)
+                    ForEach(l) { o in
+                        Text("\(o.backupId.map { "Backup ID \($0): " } ?? "")\(o.why).")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                    Text("Keep its key file: it still restores this backup. The backup goes to the trash by itself once the new one has everything.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("Give Up the Old Backup…") { confirmDeleteOld = true }
+                            .disabled(backups.busy || backups.running)
+                    }
+                }
+                .padding(4).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -632,6 +684,7 @@ struct RestoreSheet: View {
     @State private var chosen: UInt64?
     @State private var dest = Pick.downloads.appendingPathComponent("LockTight Restore")
     @State private var overwrite = false
+    @State private var confirmReplace = false
     @State private var loading = false
     @State private var error: String?
 
@@ -780,9 +833,16 @@ struct RestoreSheet: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(key == nil || loading || (where_ == "disk" && disk == nil))
                 } else {
-                    Button("Restore") { restore() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(chosen == nil)
+                    Button("Restore") {
+                        if overwrite { confirmReplace = true } else { restore() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(chosen == nil)
+                    .confirmationDialog("Replace files in \(dest.lastPathComponent)?", isPresented: $confirmReplace) {
+                        Button("Replace with Version \(chosen ?? 0)", role: .destructive) { restore() }
+                    } message: {
+                        Text(chosen.flatMap { versions?.beforeReplacing(with: $0) } ?? "")
+                    }
                 }
             }
         }

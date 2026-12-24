@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{BackendSpec, DynBackend};
+use locktight_core::backup::coverage::OldBackup;
 use locktight_core::backup::key::{BackupKey, local_date};
 use locktight_core::backup::restore::{RestoreOptions, Source, VersionSel};
 use locktight_core::backup::{
@@ -125,7 +126,8 @@ enum BackupCmd {
     Restore {
         #[command(flatten)]
         key: KeyArgs,
-        /// latest, previous, or a version number
+        /// latest (the newest version in the list), previous, or a version number. To replace files
+        /// (--overwrite), a number is needed if this Mac cannot tell that it is the last backup
         #[arg(long, default_value = "latest")]
         version: String,
         /// Folder to restore into
@@ -148,6 +150,11 @@ enum BackupCmd {
         with_passphrase: bool,
         #[arg(long)]
         allow_synced: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Move the backup made with an earlier key to the trash, with whatever only it has
+    DeleteOld {
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -287,14 +294,18 @@ fn parse_place(s: &str) -> Result<BackendSpec> {
     }
 }
 
-fn target_backend(
-    cli: &Cli,
-    home: &Home,
-    set: &Option<String>,
-    t: &Option<String>,
-) -> Result<DynBackend> {
-    let spec = match t {
-        Some(t) => BackendSpec::parse(t)?,
+/// A backup opened with its key, and with what this Mac's own record says about it.
+async fn source(cli: &Cli, home: &Home, set: &Option<String>, key: &KeyArgs) -> Result<Source> {
+    let k = read_key(&key.key_file)?;
+    let spec = restore_place(home, set, &key.target)?;
+    let mut src = Source::open(storage(cli, home, &spec)?, &k).await?;
+    src.last_made = backup::last_made(home, src.backup_id(), &spec);
+    Ok(src)
+}
+
+fn restore_place(home: &Home, set: &Option<String>, t: &Option<String>) -> Result<BackendSpec> {
+    Ok(match t {
+        Some(t) => target::resolve_existing(&BackendSpec::parse(t)?)?,
         None => {
             // This Mac's backup target if there is one, else Google Drive.
             let set = set.clone().or_else(|| backup::default_set(home).ok());
@@ -311,8 +322,7 @@ fn target_backend(
             }
             saved
         }
-    };
-    storage(cli, home, &spec)
+    })
 }
 
 /// Progress as JSON lines on stdout (for the Mac app), or the usual ticker on stderr.
@@ -460,8 +470,48 @@ fn print_run(r: &RunReport) {
             String::new()
         }
     );
+    if r.files_carried > 0 {
+        println!(
+            "{} file(s) could not be read now, and their last copy was kept.",
+            r.files_carried
+        );
+    }
     for w in &r.warnings {
         eprintln!("note: {w}");
+    }
+    if r.old_files_trashed > 0 && r.old_backups.is_empty() {
+        println!(
+            "The new backup has everything, so the backup made with the earlier key was moved to \
+             the trash ({} file(s)).",
+            r.old_files_trashed
+        );
+    }
+    print_old(&r.old_backups);
+}
+
+fn print_old(old: &[OldBackup]) {
+    for o in old {
+        println!(
+            "STILL KEPT: the backup made with an earlier key{}: {}.",
+            (o.backup_id.as_ref())
+                .map(|id| format!(" (Backup ID {id})"))
+                .unwrap_or_default(),
+            o.why
+        );
+        for e in &o.examples {
+            println!("  {e}");
+        }
+        if let Some(n) = o.only_there.filter(|n| *n > o.examples.len() as u64)
+            && !o.examples.is_empty()
+        {
+            println!("  and {} more", n - o.examples.len() as u64);
+        }
+    }
+    if !old.is_empty() {
+        println!(
+            "Its key file still restores it, so keep that. It goes to the trash by itself once the \
+             new backup has everything. To give it up now: `locktight backup delete-old`."
+        );
     }
 }
 
@@ -531,6 +581,21 @@ fn print_status(s: &StatusReport) {
         }
         println!("Stored: {} blob(s), {}", s.blobs, fmt_bytes(s.stored_bytes));
     }
+    if !s.unread.is_empty() {
+        println!("Could not be read at the last backup:");
+        for u in &s.unread {
+            println!(
+                "  {} ({}): {}",
+                u.place,
+                u.why,
+                match u.copy_from {
+                    Some(t) => format!("its copy from {} is kept", local_date(t)),
+                    None => "NOT in the newest backup".into(),
+                }
+            );
+        }
+    }
+    print_old(&s.old_backups);
     if s.needs_key_check {
         println!(
             "Key file: NOT CHECKED YET. Move it to a USB drive, then run `locktight backup verify-key <file>`. Backups wait until then."
@@ -840,14 +905,19 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             }
         }
         BackupCmd::Versions { key } => {
-            let k = read_key(&key.key_file)?;
-            let backend = target_backend(cli, home, &args.set, &key.target)?;
-            let src = Source::open(backend, &k).await?;
+            let src = source(cli, home, &args.set, key).await?;
             let vs = src.versions().await;
+            let loose = src.loose_data().await.unwrap_or(None);
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({ "backup_id": src.backup_id(), "versions": vs })
+                    serde_json::json!({
+                        "backup_id": src.backup_id(),
+                        "versions": vs,
+                        "missing_newest": src.newest_is_missing(),
+                        "last_made": src.last_made,
+                        "loose_data": loose,
+                    })
                 );
             } else {
                 println!("Backup ID {}", src.backup_id());
@@ -864,6 +934,17 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                         Some(p) => println!("  {:>4}  can't be used: {p}", v.version),
                     }
                 }
+                if let Some(m) = src.newest_is_missing() {
+                    println!(
+                        "NOT IN THE LIST: version {m}, the last backup that this Mac made there."
+                    );
+                } else if let Some(n) = loose.filter(|n| *n > 0) {
+                    println!(
+                        "note: {n} data file(s) belong to none of these versions. That is normal \
+                         while a backup runs or after one that was cut off. If you expect a newer \
+                         version, its list of files may be missing."
+                    );
+                }
             }
         }
         BackupCmd::Restore {
@@ -878,9 +959,31 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             if !json {
                 crate::note_link(to);
             }
-            let k = read_key(&key.key_file)?;
-            let backend = target_backend(cli, home, &args.set, &key.target)?;
-            let src = Source::open(backend, &k).await?;
+            let src = source(cli, home, &args.set, key).await?;
+            let mut sel = sel;
+            if *overwrite && !json {
+                // What replaces the files is shown first, and "latest" is only a name for it.
+                let c = src.choose(sel).await?;
+                println!(
+                    "Version {}, made {}, replaces files in {}.",
+                    c.version,
+                    local_date(c.created_at),
+                    to.display()
+                );
+                if !c.certain && interactive() {
+                    println!(
+                        "It is the newest version in the list, but nothing on this Mac proves that \
+                         it is the last backup."
+                    );
+                    if let Some(d) = src.doubt().await {
+                        println!("Note: {d}.");
+                    }
+                    if !confirm("Replace files with this version?")? {
+                        return Ok(());
+                    }
+                    sel = VersionSel::Number(c.version);
+                }
+            }
             let p = src.progress.clone();
             let opts = RestoreOptions {
                 paths: paths.clone(),
@@ -929,7 +1032,9 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                     bail!("making a new key retires the old one: pass --yes");
                 }
                 if !confirm(
-                    "Make a new backup key? The next run uploads everything again, then removes the backups made with the old key.",
+                    "Make a new backup key? The next run uploads everything again. The backup made with the old key \
+                     goes to the trash once the new one has every file of it that is still on this \
+                     Mac, so connect all disks that are backed up.",
                 )? {
                     return Ok(());
                 }
@@ -951,7 +1056,59 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                     rep.backup_id
                 );
                 println!(
-                    "Move it to a USB drive and check it with `locktight backup verify-key`. The next run then uploads everything under the new key and removes the old backups."
+                    "Move it to a USB drive and check it with `locktight backup verify-key`. The next run then uploads everything under the new key. Keep the old key file until `locktight backup status` no longer lists the old backup."
+                );
+            }
+        }
+        BackupCmd::DeleteOld { yes } => {
+            let mut b = open(cli, home, &args.set)?;
+            let old = b.old_backups_now()?;
+            if old.is_empty() {
+                bail!("no backup made with an earlier key is kept");
+            }
+            if !json {
+                for o in &old {
+                    let dates: Vec<String> = (o.versions.iter())
+                        .map(|(v, t)| format!("{v} ({})", local_date(*t)))
+                        .collect();
+                    println!(
+                        "Backup ID {}, version {}",
+                        o.backup_id.as_deref().unwrap_or("not known"),
+                        if dates.is_empty() {
+                            "not known".into()
+                        } else {
+                            dates.join(", ")
+                        }
+                    );
+                    match o.only_there {
+                        Some(0) => println!("  The new backup has every file of it."),
+                        Some(n) => println!("  Files that are ONLY in this backup: {n}"),
+                        None => println!("  This Mac has no list of its files."),
+                    }
+                    for e in &o.examples {
+                        println!("    {e}");
+                    }
+                }
+            }
+            if !*yes {
+                if !interactive() {
+                    bail!("pass --yes to move the old backup to the trash");
+                }
+                if !confirm(
+                    "Move it to the trash? Google Drive empties its trash after 30 days; after that \
+                     nobody can get these files back from it.",
+                )? {
+                    return Ok(());
+                }
+            }
+            let p = b.progress.clone();
+            let r = with_events(json, p, b.delete_old_backups()).await?;
+            if json {
+                println!("{}", serde_json::json!({ "files": r.old_files_trashed }));
+            } else {
+                println!(
+                    "Moved {} file(s) of the old backup to the trash.",
+                    r.old_files_trashed
                 );
             }
         }

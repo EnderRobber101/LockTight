@@ -222,7 +222,7 @@ final class BackupModel {
                                             keyPassphrase: passphrase)
             newKeyFile = r.keyFile
             await refresh()
-            show("New key saved. Move it to a USB drive and check it; the next backup then uploads everything under the new key and removes the old backups.")
+            show("New key saved. Move it to a USB drive and check it; the next backup then uploads everything under the new key. Keep the old key file until this page no longer shows the old backup.")
         } catch {
             show(error)
         }
@@ -326,7 +326,10 @@ final class BackupModel {
             waitingReason = nil
             return
         }
-        guard BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date()) else {
+        let recently = lastAttempt.map { Date().timeIntervalSince($0) < 3600 } ?? false
+        guard BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date())
+            || (s.readableAgain() && !recently)
+        else {
             waitingReason = nil
             return
         }
@@ -393,6 +396,19 @@ final class BackupModel {
         do {
             try await client.pin(set: currentSet, version: version)
             await refresh()
+        } catch {
+            show(error)
+        }
+    }
+
+    func deleteOldBackup() async {
+        guard let client else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await client.deleteOld(set: currentSet)
+            await refresh()
+            show("The old backup is in the trash. Google Drive keeps it for 30 days.")
         } catch {
             show(error)
         }

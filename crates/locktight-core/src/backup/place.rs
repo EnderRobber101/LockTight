@@ -6,12 +6,12 @@ use super::target::{self, DirId};
 use super::*;
 
 /// The part of a backup that was made with one key. The files of an earlier key stay until a
-/// backup under the new one exists.
-struct Generation {
+/// backup under the new one has everything.
+pub(super) struct Generation {
     backup_id: Option<String>,
-    current: bool,
+    pub current: bool,
     names: Names,
-    settings_name: String,
+    pub settings_name: String,
     settings_sums: Vec<String>,
     /// The versions this Mac knows of.
     versions: Vec<u64>,
@@ -20,7 +20,7 @@ struct Generation {
 /// What an object is to a backup, in the order in which a delete takes them: the settings last,
 /// so a half-finished delete still looks like this backup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Own {
+pub(super) enum Own {
     Version(u64),
     Data,
     Settings,
@@ -153,14 +153,14 @@ impl Backup {
         }
     }
 
-    async fn list(&self) -> Result<Vec<ObjectInfo>> {
+    pub(super) async fn list(&self) -> Result<Vec<ObjectInfo>> {
         retry(&self.params.retry, "list the backup folder", || {
             self.backend.list()
         })
         .await
     }
 
-    async fn read_small(&self, id: &str, size: u64) -> Result<bytes::Bytes> {
+    pub(super) async fn read_small(&self, id: &str, size: u64) -> Result<bytes::Bytes> {
         retry(&self.params.retry, "read a small backup file", || {
             self.backend.read_range(id, 0, size)
         })
@@ -170,7 +170,7 @@ impl Backup {
     // ----------------------------------------------------------------------------- own objects
 
     /// The current key's part first, then those of earlier keys.
-    fn generations(&self) -> Result<Vec<Generation>> {
+    pub(super) fn generations(&self) -> Result<Vec<Generation>> {
         let names = |k: &[u8]| -> Result<Names> {
             let k: [u8; 32] = k
                 .try_into()
@@ -213,7 +213,7 @@ impl Backup {
     }
 
     /// Settings of the other backups on this Mac that are kept in the same place.
-    fn settings_of_others(&self) -> HashSet<String> {
+    pub(super) fn settings_of_others(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         let Some(all) = self.dir.parent() else {
             return out;
@@ -239,7 +239,7 @@ impl Backup {
     }
 
     /// Which key's part of this backup `o` belongs to, and as what. `None` without proof.
-    async fn own(
+    pub(super) async fn own(
         &self,
         gens: &[Generation],
         others: &HashSet<String>,
@@ -488,6 +488,7 @@ impl Backup {
         // Version numbers go on, so that no two backups with this key have the same one.
         let last = self.db.versions()?.last().map_or(0, |v| v.version);
         state.version_floor = state.version_floor.max(last);
+        state.record = new_record();
         state.target = target;
         state.target_lost = false;
         state.retired.clear();
@@ -499,7 +500,7 @@ impl Backup {
             return Err(e);
         }
         self.state = state;
-        self.db.reset()?;
+        self.db.begin(&self.state.record)?;
         Ok(TargetReport {
             set: self.state.set.clone(),
             target: self.state.target.display(),
@@ -709,44 +710,6 @@ impl Backup {
                  record of the backup, use {FORGET}"
             ),
         })
-    }
-
-    /// After a new key: remove the old key's files once a backup under the new key exists.
-    pub(super) async fn clean_retired_keys(
-        &mut self,
-        listing: &[ObjectInfo],
-        rep: &mut RunReport,
-    ) -> Result<()> {
-        if self.state.retired.is_empty() {
-            return Ok(());
-        }
-        let gens = self.generations()?;
-        let others = self.settings_of_others();
-        let mut unfinished = HashSet::new();
-        for o in listing {
-            match self.own(&gens, &others, o).await {
-                Ok(Some((g, _))) if !gens[g].current => {
-                    if !self.delete_quietly(&o.id, false, rep).await {
-                        unfinished.insert(gens[g].settings_name.clone());
-                    }
-                }
-                Ok(_) => {}
-                // The new backup is complete all the same.
-                Err(e) => {
-                    rep.warnings.push(format!(
-                        "couldn't check an old backup file ({e}); will retry next run"
-                    ));
-                    unfinished.extend(gens.iter().map(|g| g.settings_name.clone()));
-                }
-            }
-        }
-        self.state
-            .retired
-            .retain(|r| unfinished.contains(&r.settings_name));
-        for r in &mut self.state.retired {
-            r.versions.clear(); // some of them are gone now
-        }
-        Ok(())
     }
 }
 

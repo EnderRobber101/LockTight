@@ -6,7 +6,7 @@ use crate::attrs::Attrs;
 use crate::error::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// One entry of a version: a file, a symlink or a folder.
@@ -115,9 +115,20 @@ CREATE TABLE IF NOT EXISTS versions (version INTEGER PRIMARY KEY, created_at INT
     files INTEGER NOT NULL, bytes INTEGER NOT NULL, object_name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS files (version INTEGER NOT NULL, path TEXT NOT NULL, rec TEXT NOT NULL,
     PRIMARY KEY (version, path));
+CREATE TABLE IF NOT EXISTS about (version INTEGER PRIMARY KEY, roots TEXT NOT NULL, unread TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, version INTEGER NOT NULL, dev INTEGER NOT NULL,
     ino INTEGER NOT NULL, ctime_ns INTEGER NOT NULL);
 ";
+
+/// Where a version's files came from, and what could not be read for it. A version made by an older
+/// LockTight has no such record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    /// Top-level name in the backup → the folder on this Mac.
+    pub roots: BTreeMap<String, String>,
+    pub unread: Vec<super::coverage::Unread>,
+}
 
 /// Everything one successful run adds, committed in one transaction.
 pub struct RunCommit {
@@ -130,14 +141,88 @@ pub struct RunCommit {
     /// By path; only for files whose recorded contents were read from exactly that state.
     pub seen: Vec<(String, Seen)>,
     pub damaged: Vec<String>,
+    pub about: About,
 }
 
 impl IndexDb {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        // A new version is on the disk for certain before anything older is deleted from the
+        // backup, also if the power fails in between.
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=1; PRAGMA checkpoint_fullfsync=1;",
+        )?;
         conn.execute_batch(SCHEMA)?;
         Ok(IndexDb { conn })
+    }
+
+    /// Make sure that this record is about the backup `id`. It is not if the power failed right
+    /// after a new key was saved: then the record is still the earlier key's.
+    pub fn belongs_to(&mut self, id: &str) -> Result<()> {
+        let of: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'backup_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match of {
+            Some(of) if of == id => Ok(()),
+            Some(_) => self.begin(id),
+            None => self.name_it(id), // new, or made by an older LockTight
+        }
+    }
+
+    /// Start over for the backup `id` (a new backup key, or an empty place): nothing recorded is
+    /// there.
+    pub fn begin(&mut self, id: &str) -> Result<()> {
+        self.conn.execute_batch(
+            "BEGIN; DELETE FROM files; DELETE FROM versions; DELETE FROM pieces; DELETE FROM blobs; DELETE FROM runs; DELETE FROM seen; DELETE FROM about; COMMIT;",
+        )?;
+        self.name_it(id)
+    }
+
+    fn name_it(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('backup_id', ?1)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// A copy of the whole record in a new file.
+    pub fn copy_to(&self, path: &Path) -> Result<()> {
+        IndexDb::remove(path);
+        self.conn
+            .execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
+        std::fs::File::open(path)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Delete a record's file and what SQLite keeps next to it.
+    pub fn remove(path: &Path) {
+        for end in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(end);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    pub fn about(&self, version: u64) -> Result<Option<About>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT roots, unread FROM about WHERE version = ?1",
+                [version as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(roots, unread)| {
+            Ok(About {
+                roots: serde_json::from_str(&roots)?,
+                unread: serde_json::from_str(&unread)?,
+            })
+        })
+        .transpose()
     }
 
     pub fn versions(&self) -> Result<Vec<VersionRow>> {
@@ -289,6 +374,14 @@ impl IndexDb {
             "INSERT INTO versions (version, created_at, files, bytes, object_name) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![v.version as i64, v.created_at, v.files as i64, v.bytes as i64, v.object_name],
         )?;
+        tx.execute(
+            "INSERT INTO about (version, roots, unread) VALUES (?1, ?2, ?3)",
+            params![
+                v.version as i64,
+                serde_json::to_string(&c.about.roots)?,
+                serde_json::to_string(&c.about.unread)?
+            ],
+        )?;
         {
             let mut st =
                 tx.prepare("INSERT INTO files (version, path, rec) VALUES (?1, ?2, ?3)")?;
@@ -318,6 +411,7 @@ impl IndexDb {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM files WHERE version = ?1", [version as i64])?;
         tx.execute("DELETE FROM versions WHERE version = ?1", [version as i64])?;
+        tx.execute("DELETE FROM about WHERE version = ?1", [version as i64])?;
         tx.commit()?;
         Ok(())
     }
@@ -362,14 +456,6 @@ impl IndexDb {
             )?;
         }
         tx.commit()?;
-        Ok(())
-    }
-
-    /// Start over (a new backup key, or an empty place): nothing recorded is there.
-    pub fn reset(&mut self) -> Result<()> {
-        self.conn.execute_batch(
-            "DELETE FROM files; DELETE FROM versions; DELETE FROM pieces; DELETE FROM blobs; DELETE FROM runs; DELETE FROM seen;",
-        )?;
         Ok(())
     }
 }
