@@ -33,6 +33,7 @@ struct MainWindow: View {
             if model.phase != .unlocked || model.resumedSetup != nil { banner }
         }
         .frame(minWidth: 780, minHeight: 540)
+        .sheet(item: Bindable(model).deleteQuestion) { UnsentChangesSheet(question: $0) }
         .tint(Color.ltAccent)
     }
 

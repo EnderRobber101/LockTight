@@ -186,6 +186,7 @@ LOCKTIGHT_RECOVERY_WORDS="${WORDS% *} zebra" lt kit confirm
 expect "words that are not all right confirm nothing" rc_fail
 LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt kit confirm
 expect "the 24 words do" rc_ok
+expect "a first kit has no earlier words to speak of" lacks "arlier recovery words"
 LOCKTIGHT_HOME="$W/kit" lt init --backend "local:$W/kit-drive" --blob-size 1MiB --kdf-memory-mib 8 \
     --save-kit "$W/no such folder/kit.txt"
 expect "a kit file that cannot be saved stops the setup before anything is made" rc_fail
@@ -219,6 +220,7 @@ lt kit new --save-kit "$W/kit.txt"
 expect "words that may exist are not replaced unasked" rc_fail
 lt kit new --replace --save-kit "$W/kit.txt"
 expect "they are when someone asks for it" rc_ok
+expect "and the earlier words no longer open the vault" has "Earlier recovery words no longer open this vault"
 lt put "$SRC/docs/readme.txt" -y
 expect "then the vault takes files" rc_ok
 LOCKTIGHT_HOME="$W/kit2" lt recover --backend "local:$W/kit-drive" --kdf-memory-mib 8 --kit-file "$W/kit.txt"
@@ -250,8 +252,14 @@ expect "the new version reads back" all_match
 
 scenario "mkdir, mv, rm, undelete"
 lt mkdir /archive
+expect "mkdir changes nothing without an answer" rc_fail
+lt ls /
+expect "the folder is not there" lacks "archive"
+lt mkdir /archive --dry-run
+expect "mkdir --dry-run shows the folder" has "/archive/"
+lt mkdir /archive -y
 expect "mkdir" rc_ok
-lt mv /docs/notes.md /archive/notes.md
+lt mv /docs/notes.md /archive/notes.md -y
 expect "mv" rc_ok
 sed -i '' 's#^/docs/notes.md|#/archive/notes.md|#' "$W/manifest"
 expect "moved file reads back at its new path" all_match
@@ -260,8 +268,13 @@ lt ls /photos
 expect "rm hides the file" lacks "pic2.raw"
 lt ls /photos --deleted
 expect "ls --deleted still lists it" has "pic2.raw"
-lt undelete /photos/pic2.raw
+lt undelete /photos/pic2.raw -y
 expect "undelete brings it back bit-exact" all_match
+lt mkdir /empty/inner -y
+lt rm -r /empty -y
+expect "rm lists empty folders" has "2 folders deleted"
+lt ls /
+expect "and deletes them" lacks "empty"
 
 scenario "vault name"
 lt name
@@ -635,7 +648,7 @@ expect "then a new Mac recovers and reads every file" second_mac_reads_all
 scenario "lease (lock file) damaged"
 restore_clean
 flip "$D/$(obj "lease")" 3000
-lt mkdir /after-lease-damage
+lt mkdir /after-lease-damage -y
 info "a write after the damage: $(tail -1 "$OUT")"
 expect "a write either works or fails cleanly (no crash)" bash -c "[ $RC -eq 0 ] || grep -qi 'error' '$OUT'"
 lt verify --full

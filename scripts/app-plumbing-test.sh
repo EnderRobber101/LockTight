@@ -104,8 +104,9 @@ NEW=$(lt_s "PASSPHRASE=$PW" --json kit new 2>/dev/null | jget words)
 check "after a restart there are new words" [ -n "$NEW" -a "$NEW" != "$WORDS" ]
 LOST=$WORDS WORDS=$NEW
 check "the new words are not written to any file either" bash -c "! grep -rqF '$WORDS' '$W/home'"
-check "kit confirm takes the 24 words" \
-    [ "$(lt_s "PASSPHRASE=$PW\nRECOVERY_WORDS=$WORDS" --json kit confirm 2>/dev/null | jget confirmed)" = True ]
+K=$(lt_s "PASSPHRASE=$PW\nRECOVERY_WORDS=$WORDS" --json kit confirm 2>/dev/null)
+check "kit confirm takes the 24 words" [ "$(echo "$K" | jget confirmed)" = True ]
+check "and says that the lost ones stopped working" [ "$(echo "$K" | jget earlier_words)" = stopped ]
 check "and the vault is marked as ready" [ "$("$LT" --json vaults | jget vaults.0.kit)" = confirmed ]
 LOCKTIGHT_HOME="$W/home-lost" lt_s "NEW_PASSPHRASE=$PW\nRECOVERY_WORDS=$LOST" recover --backend "local:$W/drive" >/dev/null 2>&1
 check "the lost words open nothing any more" [ $? -ne 0 ]
@@ -263,8 +264,13 @@ section "Recently Deleted, Clean Up, What Google Sees, parity and passphrase thr
 D=$(ctl '{"cmd":"deleted"}')
 check "deleted lists the two deleted files, newest first" \
     [ "$(echo "$D" | jget data.items | python3 -I -c 'import json,sys; print(sorted(i["path"] for i in json.load(sys.stdin)))')" = "['/docs/a.txt', '/docs/b.bin']" ]
-R=$(ctl '{"cmd":"restore","path":"/docs/a.txt"}')
+# As the app does it: the row's own identity.
+ROW=$(echo "$D" | python3 -I -c 'import json,sys
+i = next(i for i in json.load(sys.stdin)["data"]["items"] if i["path"] == "/docs/a.txt")
+print(json.dumps({"cmd": "restore", "path": i["path"], "uid": i["uid"], "deleted_at": i["deleted_at"]}))')
+R=$(ctl "$ROW")
 check "restore brings one back" [ "$(echo "$R" | jget data.restored)" = /docs/a.txt ]
+check "but not a second time" [ "$(ctl "$ROW" | jget ok)" = False ]
 check "and it leaves the list" [ "$(ctl '{"cmd":"deleted"}' | jget data.items.0.path)" = /docs/b.bin ]
 P=$(ctl '{"cmd":"cleanup_plan","repack":true}')
 check "cleanup_plan previews removing the deleted file for good" \

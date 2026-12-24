@@ -21,6 +21,7 @@ use locktight_core::consts::{APP_NAME, PRODUCTION_BLOB_SIZE};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
 use locktight_core::home::{Home, write_atomic};
+use locktight_core::kit::EarlierWords;
 use locktight_core::preflight::{ChangeSet, fmt_bytes};
 use locktight_core::progress::Progress;
 use locktight_core::vault::{Settings, SyncOutcome, Vault, new_vault_id};
@@ -174,10 +175,19 @@ enum Cmd {
     Inspect,
     /// Move all of this vault's files to the trash (Google Drive keeps them 30 days) and remove
     /// the vault from this Mac. Other vaults and your own files are not touched.
+    ///
+    /// Changes made in Finder that were never uploaded do not go to the trash. If there are any,
+    /// they are listed, nothing is deleted, and the exit status is 7.
     Destroy {
-        /// Skip the confirmation prompt
+        /// Skip the confirmation prompt (never the question about changes that were not uploaded)
         #[arg(short = 'y', long)]
         yes: bool,
+        /// First copy the changes that were never uploaded to this new or empty folder
+        #[arg(long, value_name = "FOLDER")]
+        save_unsent_to: Option<PathBuf>,
+        /// Delete the changes that were never uploaded, too
+        #[arg(long)]
+        discard_unsent: bool,
     },
     /// Test tool (only in builds with `--features test-tools`): damage one object that this test
     /// run created, for live repair tests (see test_tools.rs). Actions: list (name, size, id),
@@ -205,6 +215,9 @@ enum Cmd {
         name: String,
         #[arg(long, default_value = "64KiB")]
         size: String,
+        /// As if the app that writes the file never closed it
+        #[arg(long)]
+        unclosed: bool,
     },
     /// List a folder
     Ls {
@@ -244,11 +257,24 @@ enum Cmd {
         confirm: ConfirmArgs,
     },
     /// Restore the most recently deleted item at PATH
-    Undelete { path: String },
+    Undelete {
+        path: String,
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+    },
     /// Create a folder
-    Mkdir { path: String },
+    Mkdir {
+        path: String,
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+    },
     /// Move or rename within the vault (catalog only, no data rewritten)
-    Mv { src: String, dst: String },
+    Mv {
+        src: String,
+        dst: String,
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+    },
     /// Purge soft-deleted files and delete empty or orphaned blobs from Drive
     Gc {
         /// Only purge items deleted longer ago than this (e.g. 30d, 12h); default: all
@@ -378,6 +404,10 @@ enum Cmd {
     },
     /// Show changes made in Finder that are not uploaded yet (the Pre-Flight Diff)
     Changes {
+        /// Show what an automatic upload would do now. It leaves out files that are still being
+        /// saved, or that would become empty
+        #[arg(long)]
+        automatic: bool,
         #[arg(long, default_value_t = 40)]
         diff_lines: usize,
     },
@@ -489,11 +519,12 @@ enum KitCmd {
         #[arg(long, value_name = "FILE")]
         kit_file: Option<PathBuf>,
     },
-    /// New words, when the setup was cut off before the kit was confirmed. The earlier words open
-    /// nothing any more once the new ones are confirmed
+    /// New words, when the setup was cut off before the kit was confirmed. The earlier words go on
+    /// working until the new ones are confirmed. Then LockTight removes the settings files that the
+    /// earlier words open, and says if it cannot tell whether that was all of them
     New {
-        /// Also when this Mac has no record that the vault was never finished: its earlier words
-        /// may exist, and stop working
+        /// Also when this Mac has no record that the vault was never finished: somebody may have
+        /// its earlier words, and these are to stop working
         #[arg(long)]
         replace: bool,
         /// Also save the recovery kit as a text file (never replaces a file)
@@ -534,12 +565,21 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    if let Err(e) = rt.block_on(run(cli)) {
+    let r = rt.block_on(run(cli));
+    // Whatever a background thread still waits for must not keep this process, and the keys in
+    // it, alive.
+    rt.shutdown_timeout(Duration::from_secs(2));
+    if let Err(e) = r {
         eprintln!("error: {e:#}");
-        if matches!(
-            e.downcast_ref::<locktight_core::error::Error>(),
-            Some(locktight_core::error::Error::Sql(_))
-        ) {
+        let known = e.downcast_ref::<locktight_core::error::Error>();
+        if known.is_some_and(|e| e.is_catalog_conflict()) {
+            eprintln!(
+                "Two items would have got the same place in the vault. Nothing was recorded, and \
+                 the catalog is not damaged. Look at the vault with `locktight ls` and try again \
+                 with other names."
+            );
+        }
+        if known.is_some_and(|e| e.is_catalog_damage()) {
             eprintln!(
                 "This Mac's copy of the catalog looks damaged. Your files on Drive are not \
                  affected: rebuild this Mac's copy with `locktight recover` and your 24 words \
@@ -567,6 +607,9 @@ fn main() {
         ) {
             std::process::exit(KIT_PENDING_EXIT);
         }
+        if e.is::<UnsentChanges>() {
+            std::process::exit(UNSENT_EXIT);
+        }
         std::process::exit(1);
     }
 }
@@ -578,6 +621,8 @@ const SIGNED_OUT_EXIT: i32 = 3;
 const FILE_LIST_LOST_EXIT: i32 = 4;
 /// The exit code when the vault takes no files yet because its recovery kit was never confirmed.
 const KIT_PENDING_EXIT: i32 = 5;
+/// Delete Vault found changes from Finder that were never uploaded.
+const UNSENT_EXIT: i32 = 7;
 
 fn settings(p: &PerfArgs) -> Settings {
     Settings {
@@ -791,6 +836,69 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(s.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
+/// Delete Vault stopped, because changes are only on this Mac.
+#[derive(Debug)]
+struct UnsentChanges;
+
+impl std::fmt::Display for UnsentChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was deleted, because some changes are only on this Mac")
+    }
+}
+
+impl std::error::Error for UnsentChanges {}
+
+fn report_unsent(
+    unsent: &locktight_mount::pending::Pending,
+    unfinished: bool,
+    saved: bool,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let items: Vec<serde_json::Value> = unsent
+            .items
+            .iter()
+            .map(|i| {
+                let mut v = serde_json::to_value(i)?;
+                v["text"] = i.describe().into();
+                Ok(v)
+            })
+            .collect::<Result<_>>()?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "items": items, "bytes": unsent.bytes, "unfinished_upload": unfinished, "saved": saved,
+            })
+        );
+        return Ok(());
+    }
+    if !unsent.is_empty() && !saved {
+        println!(
+            "{} change(s) made in Finder were never uploaded ({}). They are only on this Mac. \
+             Deleting the vault deletes them for good; they do not go to the trash:",
+            unsent.items.len(),
+            fmt_bytes(unsent.bytes)
+        );
+        for i in unsent.items.iter().take(100) {
+            println!("  {}", i.describe());
+        }
+        if unsent.items.len() > 100 {
+            println!("  and {} more", unsent.items.len() - 100);
+        }
+    }
+    if unfinished {
+        println!(
+            "An upload stopped before it was finished. `locktight resume` finishes it. Without \
+             that, what it added cannot be recovered from the trash."
+        );
+    }
+    println!(
+        "To upload the changes, run `locktight mount` and `locktight commit`. To copy the files \
+         first, add `--save-unsent-to FOLDER`. To delete all of this too, add `--discard-unsent`."
+    );
+    Ok(())
+}
+
 /// Print the diff; return whether to proceed.
 fn review(changes: &ChangeSet, c: &ConfirmArgs) -> Result<bool> {
     println!("{}", changes.render(c.diff_lines));
@@ -1002,15 +1110,20 @@ async fn run_for_app(m: Arc<locktight_mount::mount::Mount>) -> Result<()> {
     let mut forced = false;
     loop {
         match m.stop(forced).await {
-            Ok(()) => break,
-            Err(e) if !forced => {
+            Ok(None) => break,
+            // The process ends all the same: the keys go with it.
+            Ok(Some(why)) => {
+                event(serde_json::json!({
+                    "event": "volume_left",
+                    "mountpoint": m.mountpoint,
+                    "error": why,
+                }));
+                return Ok(());
+            }
+            Err(e) => {
                 event(serde_json::json!({ "event": "unmount_retry", "error": e.to_string() }));
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 forced = true;
-            }
-            Err(e) => {
-                event(serde_json::json!({ "event": "error", "error": e.to_string() }));
-                return Err(e.into());
             }
         }
     }
@@ -1158,6 +1271,18 @@ fn recovery_words(kit_file: Option<&Path>) -> Result<Zeroizing<String>> {
     }
 }
 
+/// What a confirmation says about recovery words from before.
+fn about_earlier_words(e: EarlierWords) -> Option<&'static str> {
+    match e {
+        EarlierWords::None => None,
+        EarlierWords::Stopped => Some("Earlier recovery words no longer open this vault."),
+        EarlierWords::Unconfirmed => Some(
+            "If this vault had other recovery words before, LockTight cannot confirm that they \
+             stopped working. Keep any copy of them as safe as the new ones.",
+        ),
+    }
+}
+
 /// Give the person the recovery kit of a new vault, and make sure that they have it. The vault
 /// takes files only once that is shown: by the saved file, read back, or by typing three words.
 /// The Mac app and scripts do it with `kit confirm`.
@@ -1173,6 +1298,7 @@ async fn hand_over_kit(
         &locktight_core_hex(&id),
         locktight_core::catalog::now_unix(),
     );
+    let mut earlier = None;
     if let Some(p) = save_kit {
         if let Err(e) = locktight_core::kit::write_private_file(p, &kit) {
             // Nobody has seen the words, and they are not kept anywhere.
@@ -1181,11 +1307,15 @@ async fn hand_over_kit(
                  one. Make a new one with `locktight kit new --save-kit FILE`"
             );
         }
-        v.confirm_recovery_kit(&recovery_words(Some(p))?).await?;
+        let e = v.confirm_recovery_kit(&recovery_words(Some(p))?).await?;
+        earlier = Some(e);
         eprintln!(
             "Recovery kit saved to {}. Move it to a USB drive, or print it and delete it.",
             p.display()
         );
+        if let Some(t) = about_earlier_words(e) {
+            eprintln!("{t}");
+        }
     }
     if cli.json {
         // For the Mac app, which shows, prints and saves the kit; the words are written only to
@@ -1198,6 +1328,7 @@ async fn hand_over_kit(
                 "kit_text": kit.to_string(),
                 "version": v.version(),
                 "kit": v.kit_state(),
+                "earlier_words": earlier,
             })
         );
         return Ok(());
@@ -1228,7 +1359,9 @@ async fn hand_over_kit(
             );
         }
     }
-    v.confirm_recovery_kit(words).await?;
+    if let Some(t) = about_earlier_words(v.confirm_recovery_kit(words).await?) {
+        println!("{t}");
+    }
     Ok(())
 }
 
@@ -1449,6 +1582,19 @@ async fn run(cli: Cli) -> Result<()> {
             info.mountpoint.display()
         );
     }
+    let same_files = matches!(
+        &cli.cmd,
+        Cmd::Put { .. } | Cmd::Rm { .. } | Cmd::Undelete { .. } | Cmd::Mv { .. }
+    );
+    if same_files && let Ok((id, _)) = home.select_vault(cli.vault.as_deref()) {
+        let n = locktight_mount::pending::count(&home.vault_dir(&id));
+        if n > 0 {
+            eprintln!(
+                "note: {n} change(s) made in Finder still wait on this Mac. If this command changes \
+                 the same files, those changes are held back until you decide which version stays."
+            );
+        }
+    }
     match &cli.cmd {
         Cmd::Init {
             backend,
@@ -1516,19 +1662,28 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Kit { cmd } => match cmd {
             KitCmd::Confirm { kit_file } => {
                 let words = recovery_words(kit_file.as_deref())?;
-                if mounted(&cli, &home).is_some() {
+                let earlier = if mounted(&cli, &home).is_some() {
                     // The open vault has to know it, so it does it.
                     let words = words.to_string();
                     let req = locktight_mount::control::Request::ConfirmKit { words };
-                    mount_request(&cli, &home, req).await?;
+                    let r = mount_request(&cli, &home, req).await?;
+                    // A mount of an older version does not say it.
+                    serde_json::from_value(r["earlier_words"].clone())
+                        .unwrap_or(EarlierWords::Unconfirmed)
                 } else {
                     let mut v = open_vault(&cli, &home).await?;
-                    v.confirm_recovery_kit(&words).await?;
-                }
+                    v.confirm_recovery_kit(&words).await?
+                };
                 if cli.json {
-                    println!("{}", serde_json::json!({ "confirmed": true }));
+                    println!(
+                        "{}",
+                        serde_json::json!({ "confirmed": true, "earlier_words": earlier })
+                    );
                 } else {
                     println!("The recovery kit opens this vault. The vault is ready for files.");
+                    if let Some(t) = about_earlier_words(earlier) {
+                        println!("{t}");
+                    }
                 }
             }
             KitCmd::New {
@@ -1839,7 +1994,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         #[cfg(feature = "test-tools")]
-        Cmd::TestStage { name, size } => {
+        Cmd::TestStage {
+            name,
+            size,
+            unclosed,
+        } => {
             let mut v = open_vault(&cli, &home).await?;
             let mut data = vec![0u8; parse_size(size)? as usize];
             locktight_core::crypto::fill_random(&mut data);
@@ -1851,12 +2010,38 @@ async fn run(cli: Cli) -> Result<()> {
                 zip_folders: false,
                 nobrowse: true,
             };
-            locktight_mount::mount::stage_file_for_test(&mut v, &opts, name, &data).await?;
+            locktight_mount::mount::stage_file_for_test(&mut v, &opts, name, &data, !unclosed)
+                .await?;
             println!("staged /{name} ({} bytes)", data.len());
         }
-        Cmd::Destroy { yes } => {
-            let (_, entry) = home.select_vault(cli.vault.as_deref())?;
+        Cmd::Destroy {
+            yes,
+            save_unsent_to,
+            discard_unsent,
+        } => {
+            use locktight_mount::pending;
+            let (id, entry) = home.select_vault(cli.vault.as_deref())?;
+            // From here on nothing can be changed in Finder.
+            let _held = pending::hold(&home.vault_dir(&id))?;
             let v = open_vault(&cli, &home).await?;
+            // Before anything is touched: what would be gone for good, and not in the trash?
+            let unsent = pending::inventory(v.dir(), v.catalog())?;
+            let unfinished = v.pending_work()?.publish_version.is_some();
+            let mut saved = false;
+            if let Some(dir) = save_unsent_to.as_ref().filter(|_| !unsent.is_empty()) {
+                let n = unsent.save_to(dir, v.dir())?;
+                saved = true;
+                if !cli.json {
+                    println!(
+                        "Copied {n} file(s) that were never uploaded to {} and checked each copy.",
+                        dir.display()
+                    );
+                }
+            }
+            if !*discard_unsent && (unfinished || !unsent.is_empty() && !saved) {
+                report_unsent(&unsent, unfinished, saved, cli.json)?;
+                return Err(UnsentChanges.into());
+            }
             let ours = v.destroy_plan().await?;
             let bytes: u64 = ours.iter().map(|o| o.size).sum();
             let drive = matches!(entry.backend, BackendSpec::Drive);
@@ -2063,7 +2248,9 @@ async fn run(cli: Cli) -> Result<()> {
             confirm: c,
         } => {
             let mut v = open_vault(&cli, &home).await?;
-            let plan = v.plan_put(sources, to)?;
+            let mut plan = v.plan_put(sources, to)?;
+            let bytes = plan.upload_bytes();
+            v.note_unknown_room(&mut plan.changes, bytes).await;
             if review(&plan.changes, c)? {
                 let p = v.progress.clone();
                 let t = Instant::now();
@@ -2115,20 +2302,30 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Deleted (recoverable with `undelete` until `gc`). Catalog v{ver}.");
             }
         }
-        Cmd::Undelete { path } => {
+        Cmd::Undelete { path, confirm: c } => {
             let mut v = open_vault(&cli, &home).await?;
-            let p = v.undelete(path).await?;
-            println!("Restored {p}");
+            let plan = v.plan_undelete(path)?;
+            if review(&plan.changes, c)? {
+                println!("Restored {}", v.execute_edit(plan).await?);
+            }
         }
-        Cmd::Mkdir { path } => {
+        Cmd::Mkdir { path, confirm: c } => {
             let mut v = open_vault(&cli, &home).await?;
-            v.mkdir(path).await?;
-            println!("Created {path}/");
+            let plan = v.plan_mkdir(path)?;
+            if review(&plan.changes, c)? {
+                println!("Created {}/", v.execute_edit(plan).await?);
+            }
         }
-        Cmd::Mv { src, dst } => {
+        Cmd::Mv {
+            src,
+            dst,
+            confirm: c,
+        } => {
             let mut v = open_vault(&cli, &home).await?;
-            let p = v.mv(src, dst).await?;
-            println!("Moved {src} -> {p}");
+            let plan = v.plan_mv(src, dst)?;
+            if review(&plan.changes, c)? {
+                println!("Moved {src} -> {}", v.execute_edit(plan).await?);
+            }
         }
         Cmd::Gc {
             older_than,
@@ -2648,7 +2845,16 @@ async fn run(cli: Cli) -> Result<()> {
                     _ = m.shutdown.notified() => {}
                 }
                 match m.stop(forced).await {
-                    Ok(()) => break,
+                    Ok(None) => break,
+                    Ok(Some(why)) => {
+                        eprintln!("{why}");
+                        eprintln!(
+                            "The vault is closed, but macOS still lists its empty volume. The next \
+                             `locktight mount` removes it, or run `diskutil unmount force {}`.",
+                            m.mountpoint.display()
+                        );
+                        break;
+                    }
                     Err(e) => {
                         eprintln!("{e:#}");
                         eprintln!("Press Ctrl-C again to force the unmount.");
@@ -2675,10 +2881,28 @@ async fn run(cli: Cli) -> Result<()> {
             .await?;
             println!("Unmounted {}.", info.mountpoint.display());
         }
-        Cmd::Changes { diff_lines } => {
-            let r = mount_request(&cli, &home, locktight_mount::control::Request::Changes).await?;
+        Cmd::Changes {
+            diff_lines,
+            automatic,
+        } => {
+            let r = mount_request(
+                &cli,
+                &home,
+                locktight_mount::control::Request::Changes {
+                    scheduled: *automatic,
+                },
+            )
+            .await?;
             let changes: ChangeSet = serde_json::from_value(r["changes"].clone())?;
             println!("{}", changes.render(*diff_lines));
+            let waiting: Vec<locktight_core::preflight::LeftOut> =
+                serde_json::from_value(r["waiting"].clone())?;
+            if !waiting.is_empty() {
+                println!("\nAn automatic upload leaves these out for now:");
+                for w in &waiting {
+                    println!("  {} ({})", w.path, w.reason);
+                }
+            }
             let s = mount_request(&cli, &home, locktight_mount::control::Request::Status).await?;
             let notes: Vec<String> = serde_json::from_value(s["notes"].clone())?;
             if !notes.is_empty() {
@@ -2691,7 +2915,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Commit { confirm: c } => {
             use locktight_mount::control::Request;
-            let r = mount_request(&cli, &home, Request::Changes).await?;
+            let r = mount_request(&cli, &home, Request::Changes { scheduled: false }).await?;
             let changes: ChangeSet = serde_json::from_value(r["changes"].clone())?;
             if r["empty"].as_bool() == Some(true) {
                 println!("{}", changes.render(c.diff_lines));
@@ -2708,6 +2932,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Request::Commit {
                     token,
                     background: false,
+                    scheduled: false,
                     max_replaced_or_deleted: None,
                 },
             )

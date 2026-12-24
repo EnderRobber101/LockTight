@@ -6,11 +6,13 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{BackendSpec, DynBackend};
 use locktight_core::backup::key::{BackupKey, local_date};
-use locktight_core::backup::restore::{Source, VersionSel};
+use locktight_core::backup::restore::{RestoreOptions, Source, VersionSel};
 use locktight_core::backup::{
-    self, Backup, BackupParams, DEFAULT_EXCLUDES, InitOptions, RunReport, StatusReport,
+    self, Backup, BackupParams, DEFAULT_EXCLUDES, InitOptions, RunOptions, RunReport, StatusReport,
+    target,
 };
 use locktight_core::crypto::KdfParams;
 use locktight_core::error::Error;
@@ -75,7 +77,12 @@ enum BackupCmd {
         trash_downloads_copy: bool,
     },
     /// Back up now: upload what changed, spot-check 5% of the backup, keep two versions
-    Run,
+    Run {
+        /// Read every file and compare its contents with the last backup. Slower. Without it, a
+        /// file whose size, dates and identity on the disk are the same is taken as unchanged
+        #[arg(long)]
+        compare_contents: bool,
+    },
     /// List the backups set up on this Mac
     List,
     /// Show the backup's versions, schedule and key status
@@ -93,6 +100,17 @@ enum BackupCmd {
         /// weekly (Sunday 03:00) or daily (03:00)
         #[arg(long)]
         schedule: Option<String>,
+    },
+    /// Say where this backup's files are now (its folder was moved, or its place is not certain)
+    SetTarget {
+        /// The folder that has the backup's LockTight folder in it, or drive
+        target: String,
+        /// Begin a new backup there instead, with the same key and folders. The place must not
+        /// have files of this backup. What is in the old place stays there
+        #[arg(long)]
+        start_again: bool,
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Keep a version beyond the usual two (it is not replaced until you unpin it)
     Pin { version: u64 },
@@ -116,6 +134,9 @@ enum BackupCmd {
         /// Replace files that already exist there
         #[arg(long)]
         overwrite: bool,
+        /// Restore the rest if some of the paths are not in that version, and say which are missing
+        #[arg(long)]
+        partial: bool,
         /// Only these paths (as `locktight backup restore` lists them, e.g. Documents/Taxes)
         paths: Vec<String>,
     },
@@ -225,14 +246,45 @@ fn params(cli: &Cli) -> BackupParams {
     }
 }
 
-fn open(cli: &Cli, home: &Home, set: &Option<String>) -> Result<Backup> {
+/// The storage of a backup. A folder on this Mac is made only when a backup is set up in it.
+fn storage(cli: &Cli, home: &Home, spec: &BackendSpec) -> Result<DynBackend> {
+    match spec {
+        BackendSpec::Local { path } => {
+            let b: DynBackend = Arc::new(LocalBackend::for_backup(path));
+            #[cfg(feature = "test-tools")]
+            let b = crate::test_tools::recorded(b);
+            Ok(b)
+        }
+        BackendSpec::Drive => make_backend(home, spec, &settings(&cli.perf)),
+    }
+}
+
+/// Open a backup of this Mac, where it is on record or in the place `at`.
+fn open_at(
+    cli: &Cli,
+    home: &Home,
+    set: &Option<String>,
+    at: Option<&BackendSpec>,
+) -> Result<Backup> {
     let set = match set {
         Some(s) => s.clone(),
         None => backup::default_set(home)?,
     };
     let state = backup::load_state(home, &set)?;
-    let backend = make_backend(home, &state.target, &settings(&cli.perf))?;
+    let backend = storage(cli, home, at.unwrap_or(&state.target))?;
     Ok(Backup::open(home, &set, backend, params(cli))?)
+}
+
+fn open(cli: &Cli, home: &Home, set: &Option<String>) -> Result<Backup> {
+    open_at(cli, home, set, None)
+}
+
+/// A place for `set-target`: `drive`, `local:<folder>` or just the folder.
+fn parse_place(s: &str) -> Result<BackendSpec> {
+    match BackendSpec::parse(s) {
+        Err(_) if !s.is_empty() => Ok(BackendSpec::Local { path: s.into() }),
+        r => Ok(r?),
+    }
 }
 
 fn target_backend(
@@ -246,12 +298,21 @@ fn target_backend(
         None => {
             // This Mac's backup target if there is one, else Google Drive.
             let set = set.clone().or_else(|| backup::default_set(home).ok());
-            set.and_then(|s| backup::load_state(home, &s).ok())
+            let saved = set
+                .and_then(|s| backup::load_state(home, &s).ok())
                 .map(|s| s.target)
-                .unwrap_or(BackendSpec::Drive)
+                .unwrap_or(BackendSpec::Drive);
+            if target::is_relative(&saved) {
+                bail!(
+                    "this Mac's backup is on record at '{}', which means another folder each time \
+                     LockTight is started from elsewhere. Name the folder with --target",
+                    saved.display()
+                );
+            }
+            saved
         }
     };
-    make_backend(home, &spec, &settings(&cli.perf))
+    storage(cli, home, &spec)
 }
 
 /// Progress as JSON lines on stdout (for the Mac app), or the usual ticker on stderr.
@@ -355,6 +416,19 @@ fn print_run(r: &RunReport) {
         fmt_bytes(r.bytes_stored),
         r.blobs_written
     );
+    if r.files_compared > 0 {
+        println!(
+            "Compared the contents of {} file(s) ({}) with the last backup.",
+            r.files_compared,
+            fmt_bytes(r.bytes_compared)
+        );
+    }
+    if r.files_not_compared > 0 {
+        println!(
+            "{} file(s) are only in iCloud: kept by their size and date, not downloaded to compare them.",
+            r.files_not_compared
+        );
+    }
     if r.damaged_blobs.is_empty() {
         println!(
             "Spot check: {} blob(s) downloaded and compared, no damage.",
@@ -391,11 +465,34 @@ fn print_run(r: &RunReport) {
     }
 }
 
+fn print_warnings(w: &[String]) {
+    for w in w {
+        println!("Warning: {w}.");
+    }
+}
+
 fn print_status(s: &StatusReport) {
     println!(
         "Backup '{}' (Backup ID {}) → {}",
         s.set, s.backup_id, s.target
     );
+    if s.delete_pending {
+        println!(
+            "DELETE NOT FINISHED: run `locktight backup delete` again. The backup does not run until then."
+        );
+    }
+    match s.target_problem {
+        Some("relative") => println!(
+            "PLACE NOT CERTAIN: it is on record as a relative path. Say which folder it is with `locktight backup set-target <folder>`."
+        ),
+        Some("missing") => println!(
+            "NOT THERE: connect the disk or server that has the backup, or say where it is now with `locktight backup set-target <folder>`."
+        ),
+        Some(_) => println!(
+            "NOT THERE: that place holds none of this backup's files. Say where they are with `locktight backup set-target <folder>`."
+        ),
+        None => {}
+    }
     println!("Folders:");
     for f in &s.folders {
         println!("  {f}");
@@ -469,8 +566,8 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             zstd_level,
         } => {
             let set = args.set.clone().unwrap_or_else(|| "main".into());
-            let spec = BackendSpec::parse(target)?;
-            let backend = make_backend(home, &spec, &settings(&cli.perf))?;
+            let spec = target::resolve(&BackendSpec::parse(target)?)?;
+            let backend = storage(cli, home, &spec)?;
             let mut ex: Vec<String> = if *no_default_excludes {
                 vec![]
             } else {
@@ -513,7 +610,11 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&rep)?);
             } else {
-                println!("Backup set up (Backup ID {}).", rep.backup_id);
+                println!(
+                    "Backup set up (Backup ID {}) → {}",
+                    rep.backup_id, rep.target
+                );
+                print_warnings(&rep.warnings);
                 match &rep.key_file {
                     Some(k) => {
                         println!("Your backup key was saved to:\n  {k}\n");
@@ -555,6 +656,7 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                         "verified_at": rep.verified_at,
                         "key_copy_in_downloads": if trashed.is_some() { None } else { rep.key_copy_in_downloads.clone() },
                         "trashed": trashed,
+                        "warnings": rep.warnings,
                     })
                 );
             } else {
@@ -562,6 +664,7 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                     "Key file checked: it matches this Mac's backup ({}). Backups can run.",
                     rep.backup_id
                 );
+                print_warnings(&rep.warnings);
                 if let Some(t) = trashed {
                     println!(
                         "Moved the copy in Downloads to the Trash ({}).",
@@ -587,14 +690,17 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                 }
             }
         }
-        BackupCmd::Run => {
+        BackupCmd::Run { compare_contents } => {
             let mut b = open(cli, home, &args.set)?;
             let p = b.progress.clone();
             p.control.open();
             if json {
                 listen_for_commands(p.clone());
             }
-            let r = with_events(json, p.clone(), b.run()).await;
+            let opts = RunOptions {
+                compare_contents: *compare_contents,
+            };
+            let r = with_events(json, p.clone(), b.run_with(opts)).await;
             p.control.end();
             if json && matches!(r, Err(Error::Cancelled)) {
                 println!("{}", serde_json::json!({ "event": "stopped" }));
@@ -664,6 +770,57 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                 print_status(&s);
             }
         }
+        BackupCmd::SetTarget {
+            target: place,
+            start_again,
+            yes,
+        } => {
+            let spec = parse_place(place)?;
+            let spec = if *start_again {
+                target::resolve(&spec)?
+            } else {
+                target::resolve_existing(&spec)?
+            };
+            let mut b = open_at(cli, home, &args.set, Some(&spec))?;
+            if *start_again && !*yes {
+                if !interactive() {
+                    bail!("pass --yes to begin a new backup in an empty place");
+                }
+                if !confirm(&format!(
+                    "Begin a new backup in {}? The next run uploads everything again. What is in \
+                     the old place stays there, but this Mac does not use it any more.",
+                    spec.display()
+                ))? {
+                    return Ok(());
+                }
+            }
+            let rep = if *start_again {
+                b.start_again(&spec).await?
+            } else {
+                b.set_target(&spec).await?
+            };
+            let list = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            if json {
+                println!("{}", serde_json::to_string(&rep)?);
+            } else if rep.started_again {
+                println!(
+                    "Backup '{}' begins again in {}, with the same key. The next run uploads \
+                     everything.",
+                    rep.set, rep.target
+                );
+            } else {
+                println!("Backup '{}' is now kept in {}.", rep.set, rep.target);
+                if !rep.versions.is_empty() {
+                    println!("Versions there: {}.", list(&rep.versions));
+                }
+                if !rep.versions_missing.is_empty() {
+                    println!(
+                        "Not there: version {}. The next run uploads again what is missing.",
+                        list(&rep.versions_missing)
+                    );
+                }
+            }
+        }
         BackupCmd::Pin { version } => {
             let mut b = open(cli, home, &args.set)?;
             b.pin(Some(*version))?;
@@ -714,6 +871,7 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             version,
             to,
             overwrite,
+            partial,
             paths,
         } => {
             let sel = VersionSel::parse(version)?;
@@ -724,7 +882,12 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             let backend = target_backend(cli, home, &args.set, &key.target)?;
             let src = Source::open(backend, &k).await?;
             let p = src.progress.clone();
-            let rep = with_events(json, p, src.restore(sel, to, paths, *overwrite)).await?;
+            let opts = RestoreOptions {
+                paths: paths.clone(),
+                overwrite: *overwrite,
+                partial: *partial,
+            };
+            let rep = with_events(json, p, src.restore_with(sel, to, &opts)).await?;
             if json {
                 println!("{}", serde_json::to_string(&rep)?);
             } else {
@@ -741,6 +904,9 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                         "Kept {} file(s) that already existed there (--overwrite replaces them).",
                         rep.skipped_existing.len()
                     );
+                }
+                for m in &rep.missing {
+                    println!("  not in this version: {m}");
                 }
                 crate::print_renamed(&rep.renamed);
                 for pr in &rep.problems {
@@ -778,6 +944,7 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&rep)?);
             } else {
+                print_warnings(&rep.warnings);
                 println!(
                     "New key saved to {} (Backup ID {}).",
                     rep.key_file.unwrap_or_default(),
@@ -816,6 +983,18 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                     r.files,
                     locktight_core::preflight::fmt_bytes(r.bytes)
                 );
+                for g in r.generations.iter().filter(|g| !g.current && g.files > 0) {
+                    println!(
+                        "  {} of them were made with an earlier key{}.",
+                        g.files,
+                        (g.backup_id.as_ref())
+                            .map(|id| format!(" (Backup ID {id})"))
+                            .unwrap_or_default()
+                    );
+                }
+                for n in &r.notes {
+                    println!("  note: {n}");
+                }
             }
         }
         BackupCmd::Forget { yes } => {

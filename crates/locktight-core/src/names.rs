@@ -49,7 +49,7 @@ pub fn object_name(bytes: &[u8; 16]) -> String {
     uuid::Uuid::from_bytes(*bytes).hyphenated().to_string()
 }
 
-fn parse_object_name(name: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_object_name(name: &str) -> Option<[u8; 16]> {
     if name.len() != 36 {
         return None;
     }

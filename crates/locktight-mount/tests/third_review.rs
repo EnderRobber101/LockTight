@@ -9,10 +9,10 @@ use locktight_core::error::Error;
 use locktight_core::format::Geometry;
 use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
-use locktight_mount::commit::Prepared;
+use locktight_mount::commit::{Prepared, WAITS_EMPTY};
 use locktight_mount::fs::MountFs;
 use locktight_mount::mount::{CommitReport, MountOptions, build_fs, commit_staged, preview};
-use locktight_mount::stage::HELD_UPGRADE;
+use locktight_mount::stage::{HELD_CONFLICT, HELD_UPGRADE};
 use nfsserve::nfs::{filename3, nfsstat3, sattr3, set_size3};
 use std::path::Path;
 use std::sync::Arc;
@@ -142,11 +142,13 @@ impl Fx {
         build_fs(&mut self.v, &opts).await.unwrap()
     }
 
-    /// Publish: by hand (with the preview's token), or on schedule.
+    /// Publish: by hand (with the preview's token), or on schedule, a while after the last save.
     async fn commit(&mut self, fs: &Arc<MountFs>, by_hand: bool) -> Result<CommitReport, Error> {
         let work = self.tmp.path().join("work");
         let token = by_hand.then(|| preview(fs).unwrap().token);
-        commit_staged(&mut self.v, fs.clone(), work, token, Some(50)).await
+        fs.st.lock().unwrap().ov.pretend_quiet();
+        let limit = (!by_hand).then_some(50);
+        commit_staged(&mut self.v, fs.clone(), work, token, limit).await
     }
 
     async fn has(&mut self, path: &str) -> Option<Vec<u8>> {
@@ -176,8 +178,15 @@ async fn ino(fs: &MountFs, path: &str) -> Result<u64, nfsstat3> {
     Ok(i)
 }
 
-/// Save a file the way most programs do: empty it (or create it), then write all of it.
+/// Save a file the way most programs do: empty it (or create it), write all of it, and close it.
 async fn save(fs: &MountFs, dir: &str, name: &str, data: &[u8]) -> u64 {
+    let id = write(fs, dir, name, data).await;
+    fs.op_commit(id).await.unwrap();
+    id
+}
+
+/// The same, but it is not closed yet.
+async fn write(fs: &MountFs, dir: &str, name: &str, data: &[u8]) -> u64 {
     let d = ino(fs, dir).await.unwrap();
     let empty = sattr3 {
         size: set_size3::size(0),
@@ -340,8 +349,10 @@ async fn changes_staged_by_the_older_version_wait_for_the_person() {
         );
         fs.keep_incomplete("/folder/added.txt").unwrap();
         fs.discard(Some("/folder/inside.txt")).unwrap();
-        // Saving it again is a decision too.
+        // Saving it again says what is in it, but not that it may replace the vault's.
         save(&fs, "/", "safe.txt", b"saved again").await;
+        assert_eq!(held(&preview(&fs).unwrap()), [("/safe.txt", HELD_CONFLICT)]);
+        fs.keep_incomplete("/safe.txt").unwrap();
         assert!(held(&preview(&fs).unwrap()).is_empty());
         fx.commit(&fs, by_hand).await.unwrap();
         assert_eq!(fx.has("/example.txt").await.unwrap(), EDIT);
@@ -501,7 +512,7 @@ async fn an_edit_that_was_cut_off_is_never_published() {
                 let case = format!("settled {settled}, restarted {restarted}, {loss:?}");
                 let mut fx = Fx::new(&[("/a.txt", b"seven b"), ("/b.txt", b"other")]).await;
                 let fs = fx.open().await;
-                let id = save(&fs, "/", "a.txt", EDIT).await;
+                let id = write(&fs, "/", "a.txt", EDIT).await;
                 if settled {
                     fs.op_commit(id).await.unwrap();
                 }
@@ -540,28 +551,36 @@ async fn an_edit_that_was_cut_off_is_never_published() {
     }
 }
 
-/// An empty file that someone meant to save goes up, by hand and on schedule, also after a stop.
+/// An empty file that someone meant to save goes up, also after a stop. Whether someone did is
+/// not for a scheduled upload to say.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_file_that_was_saved_on_purpose_is_published() {
     for by_hand in [true, false] {
         for stop in [true, false] {
             let mut fx = Fx::new(&[("/a.txt", b"seven b"), ("/c.txt", b"seven c")]).await;
             let mut fs = fx.open().await;
-            let id = save(&fs, "/", "a.txt", b"").await;
-            fs.op_commit(id).await.unwrap();
+            save(&fs, "/", "a.txt", b"").await;
             // Written, and then emptied again.
-            let id = save(&fs, "/", "c.txt", EDIT).await;
-            fs.op_commit(id).await.unwrap();
-            let id = save(&fs, "/", "c.txt", b"").await;
-            fs.op_commit(id).await.unwrap();
+            save(&fs, "/", "c.txt", EDIT).await;
+            save(&fs, "/", "c.txt", b"").await;
+            // One that is new replaces nothing.
+            save(&fs, "/", "new.txt", b"").await;
             if stop {
                 drop(fs);
                 fs = fx.open().await;
             }
             assert!(held(&preview(&fs).unwrap()).is_empty());
-            fx.commit(&fs, by_hand).await.unwrap();
-            assert_eq!(fx.has("/a.txt").await.unwrap(), b"");
-            assert_eq!(fx.has("/c.txt").await.unwrap(), b"");
+            let r = fx.commit(&fs, by_hand).await.unwrap();
+            assert_eq!(fx.has("/new.txt").await.unwrap(), b"");
+            if by_hand {
+                assert_eq!(fx.has("/a.txt").await.unwrap(), b"");
+                assert_eq!(fx.has("/c.txt").await.unwrap(), b"");
+            } else {
+                assert_eq!(fx.has("/a.txt").await.unwrap(), b"seven b");
+                assert_eq!(fx.has("/c.txt").await.unwrap(), b"seven c");
+                let why: Vec<&str> = r.waiting.iter().map(|w| w.reason.as_str()).collect();
+                assert_eq!(why, [WAITS_EMPTY; 2]);
+            }
         }
     }
 }

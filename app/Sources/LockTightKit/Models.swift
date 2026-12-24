@@ -330,6 +330,20 @@ public struct JobResult: Codable, Equatable, Sendable {
     public var data: JSONValue
     /// The person stopped it: `ok` is false, but nothing went wrong.
     public var stopped: Bool?
+
+    /// What a scheduled upload left for later.
+    public var leftForLater: LeftForLater {
+        // `data` keeps the names that LockTight sent.
+        var out = LeftForLater()
+        if case .number(let n)? = data["being_saved"] ?? data["beingSaved"] { out.beingSaved = Int(n) }
+        if case .array(let l)? = data["waiting"] {
+            out.waiting = l.compactMap { w in
+                guard case .string(let path)? = w["path"], case .string(let reason)? = w["reason"] else { return nil }
+                return LeftOut(path: path, reason: reason)
+            }
+        }
+        return out
+    }
 }
 
 public struct MountStatus: Codable, Equatable, Sendable {
@@ -498,8 +512,14 @@ public struct LeftOut: Codable, Equatable, Sendable, Identifiable {
     public var reason: String
     public var id: String { path }
 
-    /// Nothing of a held Finder edit is missing. LockTight only does not know where it belongs.
-    public var isWhole: Bool { reason.contains("older version of LockTight") }
+    /// Nothing of a held Finder edit is missing. LockTight only does not know where it belongs, or
+    /// whether it may replace what the vault has there.
+    public var isWhole: Bool {
+        ["older version of LockTight", "different version of", "something other than LockTight"].contains { reason.contains($0) }
+    }
+
+    /// The vault has something else in its place, so keeping this one replaces that one.
+    public var replacesAnother: Bool { reason.contains("different version of") }
 
     /// "report.pdf (permission denied) and 2 more"
     public static func summary(_ list: [LeftOut]) -> String? {
@@ -507,6 +527,43 @@ public struct LeftOut: Codable, Equatable, Sendable, Identifiable {
         let name = (first.path as NSString).lastPathComponent
         let rest = list.count > 1 ? " and \(list.count - 1) more" : ""
         return "\(name) (\(first.reason))\(rest)"
+    }
+}
+
+/// Something that an upload passes over because of its name or kind.
+public struct SkippedItem: Codable, Equatable, Sendable, Identifiable {
+    public var path: String
+    /// A folder, with everything in it.
+    public var folder: Bool
+    public var reason: String
+    public var id: String { path }
+    public var detail: String { folder ? "whole folder: \(reason)" : reason }
+}
+
+/// Permissions or a date that change while the contents stay the same.
+public struct MetaChange: Codable, Equatable, Sendable, Identifiable {
+    public var path: String
+    public var folder: Bool
+    public var oldMode: UInt32
+    public var newMode: UInt32
+    public var oldMtime: Int64
+    public var newMtime: Int64
+    public var id: String { path }
+
+    /// "permissions 644 → 755, date Sep 13, 2020 → Jan 7, 2021"
+    public var detail: String {
+        var parts: [String] = []
+        if oldMode != newMode {
+            parts.append("permissions \(String(oldMode, radix: 8)) → \(String(newMode, radix: 8))")
+        }
+        if oldMtime != newMtime {
+            let day = { (t: Int64) in
+                Date(timeIntervalSince1970: TimeInterval(t)).formatted(date: .abbreviated, time: .omitted)
+            }
+            let (old, new) = (day(oldMtime), day(newMtime))
+            parts.append(old == new ? "another time on the same day" : "date \(old) → \(new)")
+        }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -529,12 +586,25 @@ public struct ChangeSet: Codable, Equatable, Sendable {
     /// Finder edits that were cut off, so part of the file is missing on this Mac. They are not
     /// uploaded, and the vault keeps the version it has.
     public var incomplete: [LeftOut]
+    /// Folders that are deleted (restorable) and folders that are removed for good. Their files
+    /// are in `deleted` and `purged`.
+    public var dirsDeleted: [String]
+    public var dirsPurged: [String]
+    /// Files and folders that come back.
+    public var restored: [FileChange]
+    public var dirsRestored: [String]
+    public var metaChanged: [MetaChange]
+    /// What an upload passes over because of its name or kind. Nothing changes for these.
+    public var skipped: [SkippedItem]
 
     public init(operation: String = "", renamed: [Rename] = [], added: [FileChange] = [],
                 overwritten: [Overwrite] = [], deleted: [FileChange] = [], purged: [FileChange] = [],
                 unchanged: [String] = [], dirsCreated: [String] = [], blobsDeleted: [BlobChange] = [],
                 blobsRewritten: [BlobChange] = [], notes: [String] = [],
-                attrsChanged: [String] = [], leftOut: [LeftOut] = [], incomplete: [LeftOut] = []) {
+                attrsChanged: [String] = [], leftOut: [LeftOut] = [], incomplete: [LeftOut] = [],
+                dirsDeleted: [String] = [], dirsPurged: [String] = [], restored: [FileChange] = [],
+                dirsRestored: [String] = [], metaChanged: [MetaChange] = [],
+                skipped: [SkippedItem] = []) {
         self.operation = operation
         self.renamed = renamed
         self.added = added
@@ -549,6 +619,12 @@ public struct ChangeSet: Codable, Equatable, Sendable {
         self.attrsChanged = attrsChanged
         self.leftOut = leftOut
         self.incomplete = incomplete
+        self.dirsDeleted = dirsDeleted
+        self.dirsPurged = dirsPurged
+        self.restored = restored
+        self.dirsRestored = dirsRestored
+        self.metaChanged = metaChanged
+        self.skipped = skipped
     }
 
     public init(from decoder: Decoder) throws {
@@ -567,16 +643,24 @@ public struct ChangeSet: Codable, Equatable, Sendable {
         attrsChanged = try c.list(.attrsChanged)
         leftOut = try c.list(.leftOut)
         incomplete = try c.list(.incomplete)
+        dirsDeleted = try c.list(.dirsDeleted)
+        dirsPurged = try c.list(.dirsPurged)
+        restored = try c.list(.restored)
+        dirsRestored = try c.list(.dirsRestored)
+        metaChanged = try c.list(.metaChanged)
+        skipped = try c.list(.skipped)
     }
 
     /// Nothing would change.
     public var isEmpty: Bool {
         renamed.isEmpty && added.isEmpty && overwritten.isEmpty && deleted.isEmpty
             && purged.isEmpty && dirsCreated.isEmpty && blobsDeleted.isEmpty
-            && blobsRewritten.isEmpty && attrsChanged.isEmpty
+            && blobsRewritten.isEmpty && attrsChanged.isEmpty && dirsDeleted.isEmpty
+            && dirsPurged.isEmpty && restored.isEmpty && dirsRestored.isEmpty && metaChanged.isEmpty
     }
 
-    /// Changes that lose data on Drive (overwrites, deletions, permanent removals).
+    /// Files whose data on Drive is lost (overwrites, deletions, permanent removals). Folders are
+    /// not counted, as in the limit for scheduled uploads.
     public var destructiveCount: Int { overwritten.count + deleted.count + purged.count }
 
     public var bytesAdded: UInt64 { added.reduce(0) { $0 + $1.size } }
@@ -584,7 +668,40 @@ public struct ChangeSet: Codable, Equatable, Sendable {
 
 /// The reply to `changes` and `upload_plan`: a Pre-Flight Diff and the token that commits
 /// exactly what was previewed.
+/// What a scheduled upload left for later, from its result.
+public struct LeftForLater: Codable, Equatable, Sendable {
+    /// How many of them were being saved just then: worth another try soon.
+    public var beingSaved: Int?
+    public var waiting: [LeftOut]?
+
+    public init(beingSaved: Int? = nil, waiting: [LeftOut]? = nil) {
+        self.beingSaved = beingSaved
+        self.waiting = waiting
+    }
+
+    /// The ones that only the person can decide about.
+    public var needsPerson: [LeftOut] { (waiting ?? []).filter { $0.reason != "it is still being saved" } }
+}
+
+/// Finder changes that are only on this Mac, and would be lost with it: what Delete Vault answers
+/// instead of deleting (exit status 7).
+public struct UnsentReply: Codable, Equatable, Sendable {
+    public struct Item: Codable, Equatable, Sendable {
+        public var path: String
+        public var what: String
+        public var size: UInt64
+        public var text: String
+    }
+
+    public var items: [Item]
+    public var bytes: UInt64
+    /// An upload stopped after it changed this Mac's list of files and before Drive got that list.
+    public var unfinishedUpload: Bool
+}
+
 public struct PlanReply: Codable, Equatable, Sendable {
+    public var beingSaved: Int?
+    public var waiting: [LeftOut]?
     public var token: UInt64
     public var empty: Bool
     public var summary: String
@@ -847,6 +964,8 @@ public struct CleanupJobData: Codable, Equatable, Sendable {
     public var filesVerified: Int
     /// Stray files moved to the Drive trash. Nil from an older mount.
     public var straysTrashed: Int?
+    /// The repacking was not done, because it would have been other work than the preview showed.
+    public var repackLeftOut: Bool?
 }
 
 /// A deleted file or folder that can still be restored.
@@ -856,13 +975,34 @@ public struct DeletedItem: Codable, Equatable, Sendable, Identifiable {
     public var files: UInt64
     public var bytes: UInt64
     public var deletedAt: Int64
-    public var id: String { "\(path)@\(deletedAt)" }
+    /// Names this one item together with `deletedAt`: several can have been deleted at one path.
+    /// Nil from an older mount.
+    public var uid: Int64?
+    /// The item was in a folder that is deleted too, and this is that folder.
+    public var restoreFirst: RestoreFirst?
+    public var id: String { "\(uid.map(String.init) ?? path)@\(deletedAt)" }
     public var date: Date { Date(timeIntervalSince1970: TimeInterval(deletedAt)) }
     public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
     public var folderPath: String {
         let parts = path.split(separator: "/").dropLast()
         return "/" + parts.joined(separator: "/")
     }
+
+    /// What to say when it is back.
+    public func said(restoredAt at: String, toTop: Bool) -> String {
+        if at == (toTop ? "/" + name : path) {
+            return toTop ? "Restored \(name) into the top folder." : "Restored \(name)."
+        }
+        return "Restored as \(at): something else now has the old name."
+    }
+}
+
+/// The deleted folder that has to come back before the item in it can.
+public struct RestoreFirst: Codable, Equatable, Sendable {
+    public var path: String
+    public var uid: Int64
+    public var deletedAt: Int64
+    public var date: Date { Date(timeIntervalSince1970: TimeInterval(deletedAt)) }
 }
 
 public struct DeletedReply: Codable, Equatable, Sendable {
@@ -871,6 +1011,25 @@ public struct DeletedReply: Codable, Equatable, Sendable {
 
 public struct RestoreReply: Codable, Equatable, Sendable {
     public var restored: String
+}
+
+/// The answer to confirmed recovery words.
+public struct KitConfirmation: Codable, Equatable, Sendable {
+    public var confirmed: Bool
+    /// What became of earlier words: none, stopped or unconfirmed. Nil from an older mount.
+    public var earlierWords: String?
+
+    /// It is known that no other words open the vault.
+    public var onlyTheseWords: Bool { earlierWords == "none" || earlierWords == "stopped" }
+
+    /// What to say about earlier words, if there is something to say.
+    public var aboutEarlierWords: String? {
+        switch earlierWords {
+        case "none": nil
+        case "stopped": "Earlier recovery words no longer open this vault."
+        default: "If this vault had other recovery words before, LockTight cannot confirm that they stopped working. Keep any copy of them as safe as the new ones."
+        }
+    }
 }
 
 /// One file in the LockTight folder as Google sees it, and what it is (decoded on this Mac).

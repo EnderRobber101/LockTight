@@ -30,6 +30,7 @@ use locktight_core::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -99,6 +100,18 @@ pub struct Overlay {
     tag_base: HashMap<u64, Attrs>,
     /// Files whose newest contents may not be on the disk for good yet.
     unsynced: BTreeSet<u64>,
+    /// Files that the app which writes them has not said it is done with (NFS `COMMIT`). Being on
+    /// the disk for good says nothing about that.
+    unsaved: BTreeSet<u64>,
+    /// When a file's contents last changed on the mount, and a number that goes up each time.
+    wrote: HashMap<u64, (u64, Instant)>,
+    writes: u64,
+    /// What the file in `data` looked like when its contents were settled. Nothing else than the
+    /// mount may change it.
+    seals: HashMap<u64, Seal>,
+    /// The vault's item that is where a row wants to be and that the row was not made to replace,
+    /// by its lasting identity, and whether the person said to replace it.
+    conflicts: HashMap<u64, (i64, bool)>,
     /// Items that are held back, and why. Never uploaded.
     incomplete: BTreeMap<u64, String>,
     /// What happened to staged changes that the person did not do, until they have seen it.
@@ -110,6 +123,34 @@ pub struct Overlay {
     generation: u64,
 }
 
+/// Length and modification time (seconds, nanoseconds) of a settled file.
+pub type Seal = (u64, i64, i64);
+
+/// Tables that say something about one row.
+const PER_KEY: [&str; 7] = [
+    "rows",
+    "tag_base",
+    "incomplete",
+    "unsynced",
+    "unsaved",
+    "seals",
+    "conflicts",
+];
+
+fn seal_of(m: &std::fs::Metadata) -> Seal {
+    use std::os::unix::fs::MetadataExt;
+    (m.len(), m.mtime(), m.mtime_nsec())
+}
+
+/// Something that gives way in [`Overlay::replace`].
+pub struct Gone {
+    pub key: u64,
+    /// For an item in the vault: its row, marked as deleted.
+    pub deleted: Option<Row>,
+    /// With a companion file goes what it said: this item has no tags any more.
+    pub untagged: Option<u64>,
+}
+
 /// Why a file is incomplete, in words for the person.
 pub const LOST_MISSING: &str = "its contents are no longer on this Mac";
 pub const LOST_SHORT: &str = "part of its contents is no longer on this Mac";
@@ -118,6 +159,13 @@ pub const LOST_STOPPED: &str = "LockTight stopped before the newest changes were
 /// Not incomplete: only what it belongs to is in doubt. The app knows it by "older version".
 pub const HELD_UPGRADE: &str = "it was edited with an older version of LockTight, which did not \
                                 record exactly which item in the vault it belongs to";
+/// Nor are these. The app knows them by "different version" and "something other than".
+pub const HELD_CONFLICT: &str = "the vault has a different version of it than the one this was \
+                                 made from, and uploading yours would replace that one";
+pub const HELD_PLACE: &str = "the vault has a different version of what is in its new place, which \
+                              it would replace";
+pub const HELD_CHANGED: &str = "its contents were changed on this Mac by something other than \
+                                LockTight";
 
 /// Changes with every start of the Mac, but not when only LockTight restarts.
 fn boot_id() -> String {
@@ -167,6 +215,11 @@ impl Overlay {
              CREATE TABLE IF NOT EXISTS tag_base (key INTEGER PRIMARY KEY, attrs TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS unsynced (key INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS unsaved (key INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS seals (key INTEGER PRIMARY KEY, size INTEGER NOT NULL,
+                 mtime_s INTEGER NOT NULL, mtime_ns INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS conflicts (key INTEGER PRIMARY KEY, uid INTEGER NOT NULL,
+                 accepted INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS incomplete (key INTEGER PRIMARY KEY, why TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS base_uid (key INTEGER PRIMARY KEY, uid INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS notes (n INTEGER PRIMARY KEY, text TEXT NOT NULL);
@@ -184,6 +237,11 @@ impl Overlay {
             cleared: BTreeSet::new(),
             tag_base: HashMap::new(),
             unsynced: BTreeSet::new(),
+            unsaved: BTreeSet::new(),
+            wrote: HashMap::new(),
+            writes: 0,
+            seals: HashMap::new(),
+            conflicts: HashMap::new(),
             incomplete: BTreeMap::new(),
             notes: Vec::new(),
             base_uid: HashMap::new(),
@@ -193,6 +251,28 @@ impl Overlay {
             let mut st = ov.db.prepare("SELECT key FROM unsynced")?;
             ov.unsynced = st
                 .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov.db.prepare("SELECT key FROM unsaved")?;
+            ov.unsaved = st
+                .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov
+                .db
+                .prepare("SELECT key, size, mtime_s, mtime_ns FROM seals")?;
+            ov.seals = st
+                .query_map([], |r| {
+                    let seal = (r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?);
+                    Ok((r.get::<_, i64>(0)? as u64, seal))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov.db.prepare("SELECT key, uid, accepted FROM conflicts")?;
+            ov.conflicts = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        (r.get(1)?, r.get::<_, i64>(2)? != 0),
+                    ))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             let mut st = ov.db.prepare("SELECT key, why FROM incomplete")?;
             ov.incomplete = st
@@ -278,6 +358,11 @@ impl Overlay {
                     Ok(m) if unsynced || m.len() > r.size => {
                         lost.push((r.key, LOST_STOPPED.into()));
                     }
+                    Ok(m)
+                        if !ov.incomplete.contains_key(&r.key) && ov.changed_outside(r.key, &m) =>
+                    {
+                        lost.push((r.key, HELD_CHANGED.into()));
+                    }
                     Ok(_) => {}
                 }
             }
@@ -326,8 +411,113 @@ impl Overlay {
 
     /// Why the contents of `key` cannot be used, if so. (Not every held file is broken.)
     pub fn unreadable(&self, key: u64) -> Option<&str> {
-        let why = self.incomplete.get(&key)?;
-        (why != HELD_UPGRADE).then_some(why.as_str())
+        let why = self.incomplete.get(&key)?.as_str();
+        let whole = [HELD_UPGRADE, HELD_CONFLICT, HELD_PLACE, HELD_CHANGED];
+        (!whole.contains(&why)).then_some(why)
+    }
+
+    /// Is the settled file `key` not as it was left? (Files that were settled by a version that
+    /// kept no seals cannot be told.) Not while it has the `unsynced` mark.
+    fn changed_outside(&self, key: u64, m: &std::fs::Metadata) -> bool {
+        self.seals.get(&key).is_some_and(|s| *s != seal_of(m))
+    }
+
+    fn set_seal(&mut self, key: u64, seal: Option<Seal>) -> Result<()> {
+        if self.seals.get(&key) == seal.as_ref() {
+            return Ok(());
+        }
+        match seal {
+            Some(s) => {
+                self.db.execute(
+                    "INSERT OR REPLACE INTO seals (key, size, mtime_s, mtime_ns)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![key as i64, s.0 as i64, s.1, s.2],
+                )?;
+                self.seals.insert(key, s);
+            }
+            None => {
+                self.db
+                    .execute("DELETE FROM seals WHERE key = ?1", [key as i64])?;
+                self.seals.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// The person wants the file as it is now, whatever changed it.
+    pub fn accept_contents(&mut self, key: u64) -> Result<()> {
+        let seal = std::fs::symlink_metadata(self.data_path(key))
+            .ok()
+            .map(|m| seal_of(&m));
+        self.set_seal(key, seal)?;
+        self.finished(key, self.write_no(key))
+    }
+
+    /// The vault's item in the way of `key` (its lasting identity), and whether the person said
+    /// to replace it.
+    pub fn conflict(&self, key: u64) -> Option<(i64, bool)> {
+        self.conflicts.get(&key).copied()
+    }
+
+    pub fn set_conflict(&mut self, key: u64, c: Option<(i64, bool)>) -> Result<()> {
+        if self.conflict(key) == c {
+            return Ok(());
+        }
+        match c {
+            Some((uid, accepted)) => {
+                self.db.execute(
+                    "INSERT OR REPLACE INTO conflicts (key, uid, accepted) VALUES (?1, ?2, ?3)",
+                    params![key as i64, uid, accepted as i64],
+                )?;
+                self.conflicts.insert(key, (uid, accepted));
+            }
+            None => {
+                self.db
+                    .execute("DELETE FROM conflicts WHERE key = ?1", [key as i64])?;
+                self.conflicts.remove(&key);
+            }
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Goes up with every change to the file's contents.
+    pub fn write_no(&self, key: u64) -> u64 {
+        self.wrote.get(&key).map_or(0, |w| w.0)
+    }
+
+    fn note_write(&mut self, key: u64) {
+        self.writes += 1;
+        self.wrote.insert(key, (self.writes, Instant::now()));
+    }
+
+    /// The app that writes the file said that all of it is there, as of write `no`.
+    pub fn finished(&mut self, key: u64, no: u64) -> Result<()> {
+        if self.write_no(key) == no && self.unsaved.contains(&key) {
+            self.db
+                .execute("DELETE FROM unsaved WHERE key = ?1", [key as i64])?;
+            self.unsaved.remove(&key);
+        }
+        Ok(())
+    }
+
+    /// Did the contents change in the last `quiet`, or are they not on the disk for good?
+    pub fn being_saved(&self, key: u64, quiet: Duration) -> bool {
+        self.unsynced.contains(&key) || self.wrote.get(&key).is_some_and(|w| w.1.elapsed() < quiet)
+    }
+
+    /// Has the app that writes the file not said that it is done?
+    pub fn unfinished(&self, key: u64) -> bool {
+        self.unsaved.contains(&key)
+    }
+
+    /// For tests: nothing was written lately.
+    #[doc(hidden)]
+    pub fn pretend_quiet(&mut self) {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(3600));
+        for w in self.wrote.values_mut() {
+            w.1 = long_ago.unwrap_or(w.1);
+        }
     }
 
     /// What happened to staged changes that the person did not do.
@@ -369,8 +559,9 @@ impl Overlay {
         Ok(())
     }
 
-    /// Look at every staged file on the disk, and mark those whose contents went missing while
-    /// LockTight was running. Don't call it while a write is under way.
+    /// Look at every staged file on the disk, and mark those whose contents went missing, or were
+    /// changed by something else, while LockTight was running. Don't call it while a write is under
+    /// way.
     pub fn check_contents(&mut self) -> Result<()> {
         let mut lost = Vec::new();
         for r in self.rows.values() {
@@ -378,6 +569,15 @@ impl Overlay {
                 continue;
             }
             match std::fs::symlink_metadata(self.data_path(r.key)) {
+                Ok(m)
+                    if m.len() >= r.size
+                        && !r.local_only
+                        && !self.unsynced.contains(&r.key)
+                        && !self.incomplete.contains_key(&r.key)
+                        && self.changed_outside(r.key, &m) =>
+                {
+                    lost.push((r.key, false, HELD_CHANGED.to_string()))
+                }
                 Ok(m) if m.len() >= r.size => {}
                 Ok(_) => lost.push((r.key, r.local_only, LOST_SHORT.to_string())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -403,6 +603,14 @@ impl Overlay {
     /// Call it before a file's contents change: until they are on the disk for good, a crash
     /// makes the file incomplete.
     pub fn will_change(&mut self, key: u64) -> Result<()> {
+        self.note_write(key);
+        if !self.unsaved.contains(&key) {
+            self.db.execute(
+                "INSERT OR IGNORE INTO unsaved (key) VALUES (?1)",
+                [key as i64],
+            )?;
+            self.unsaved.insert(key);
+        }
         if self.unsynced.contains(&key) {
             return Ok(());
         }
@@ -445,14 +653,18 @@ impl Overlay {
         let r = (|| -> Result<Vec<u64>> {
             let mut done = Vec::new();
             for (key, version) in files {
-                let Some(row) = self.rows.get(key) else {
+                let Some(row) = self.rows.get(key).cloned() else {
                     self.db
                         .execute("DELETE FROM unsynced WHERE key = ?1", [*key as i64])?;
                     done.push(*key);
                     continue;
                 };
-                self.persist(row)?;
+                self.persist(&row)?;
                 if row.version == *version {
+                    // Written before the contents were called safe, so this is what they are.
+                    if let Ok(m) = std::fs::symlink_metadata(self.data_path(*key)) {
+                        self.set_seal(*key, Some(seal_of(&m)))?;
+                    }
                     self.db
                         .execute("DELETE FROM unsynced WHERE key = ?1", [*key as i64])?;
                     done.push(*key);
@@ -691,6 +903,7 @@ impl Overlay {
             r.mtime = mtime;
             r.version = self.clock;
             self.dirty.insert(key);
+            self.note_write(key);
         }
     }
 
@@ -739,10 +952,14 @@ impl Overlay {
             .execute("DELETE FROM rows WHERE key = ?1", [key as i64])?;
         self.set_tag_base(key, &Attrs::default())?;
         self.clear_incomplete(key)?;
+        self.set_conflict(key, None)?;
+        self.set_seal(key, None)?;
         if self.unsynced.remove(&key) {
             self.db
                 .execute("DELETE FROM unsynced WHERE key = ?1", [key as i64])?;
         }
+        self.finished(key, self.write_no(key))?;
+        self.wrote.remove(&key);
         self.generation += 1;
         let old = self.rows.remove(&key);
         self.dirty.remove(&key);
@@ -753,6 +970,121 @@ impl Overlay {
             }
         }
         Ok(old)
+    }
+
+    /// In one step: `gone` gives way, and `row` (if any) is where it says. Either all of it is
+    /// written down or, with an error, nothing has changed, here and on the disk. The staged
+    /// contents of what gave way are removed last, when the rest is on the disk for good. `uids`
+    /// are the lasting identities of the catalog items that the rows refer to.
+    pub fn replace(
+        &mut self,
+        gone: Option<Gone>,
+        row: Option<Row>,
+        uids: &[(u64, Option<i64>)],
+    ) -> Result<()> {
+        if let Some(r) = &row
+            && !r.deleted
+            && let Some(&other) = self.by_name.get(&(r.parent, r.name.clone()))
+            && other != r.key
+            && Some(other) != gone.as_ref().map(|g| g.key)
+        {
+            return Err(Error::Exists(r.name.clone()));
+        }
+        let had_data = gone
+            .as_ref()
+            .and_then(|g| self.rows.get(&g.key))
+            .is_some_and(|r| r.staged);
+        let clock = self.clock;
+        let mut new: Vec<Row> = Vec::new();
+        new.extend(gone.as_ref().and_then(|g| g.deleted.clone()));
+        new.extend(row);
+        for r in &mut new {
+            self.clock += 1;
+            r.version = self.clock;
+        }
+        if had_data {
+            self.db
+                .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=1")?;
+        }
+        let written = (|| -> Result<()> {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
+            if let Some(g) = &gone {
+                for table in PER_KEY {
+                    self.db.execute(
+                        &format!("DELETE FROM {table} WHERE key = ?1"),
+                        [g.key as i64],
+                    )?;
+                }
+                if let Some(x) = g.untagged {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO cleared (key) VALUES (?1)",
+                        [x as i64],
+                    )?;
+                }
+            }
+            for r in &new {
+                self.persist(r)?;
+            }
+            for (key, uid) in uids {
+                match uid {
+                    Some(u) => self.db.execute(
+                        "INSERT OR REPLACE INTO base_uid (key, uid) VALUES (?1, ?2)",
+                        params![*key as i64, u],
+                    )?,
+                    None => self
+                        .db
+                        .execute("DELETE FROM base_uid WHERE key = ?1", [*key as i64])?,
+                };
+            }
+            self.db.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = self.db.execute_batch("ROLLBACK");
+        }
+        if had_data {
+            let _ = self
+                .db
+                .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=0");
+        }
+        if let Err(e) = written {
+            self.clock = clock;
+            return Err(e);
+        }
+        // From here on nothing can fail.
+        self.generation += 1;
+        if let Some(g) = gone {
+            if let Some(old) = self.rows.remove(&g.key) {
+                self.unindex(&old);
+            }
+            self.dirty.remove(&g.key);
+            self.unsynced.remove(&g.key);
+            self.unsaved.remove(&g.key);
+            self.wrote.remove(&g.key);
+            self.seals.remove(&g.key);
+            self.conflicts.remove(&g.key);
+            self.incomplete.remove(&g.key);
+            self.tag_base.remove(&g.key);
+            self.cleared.extend(g.untagged);
+            if had_data {
+                let _ = std::fs::remove_file(self.data_path(g.key));
+            }
+        }
+        for r in new {
+            if let Some(old) = self.rows.remove(&r.key) {
+                self.unindex(&old);
+            }
+            self.dirty.remove(&r.key);
+            self.index(&r);
+            self.rows.insert(r.key, r);
+        }
+        for (key, uid) in uids {
+            match uid {
+                Some(u) => self.base_uid.insert(*key, *u),
+                None => self.base_uid.remove(key),
+            };
+        }
+        Ok(())
     }
 
     /// Give a row a new key (after a commit turned it into catalog node `new`), and its contents
@@ -780,6 +1112,12 @@ impl Overlay {
         moved.key = new;
         self.db.execute_batch("BEGIN IMMEDIATE")?;
         let done = (|| -> Result<()> {
+            for table in ["unsaved", "seals", "conflicts"] {
+                self.db.execute(
+                    &format!("UPDATE OR REPLACE {table} SET key = ?2 WHERE key = ?1"),
+                    [old as i64, new as i64],
+                )?;
+            }
             for table in ["rows", "tag_base", "incomplete", "unsynced"] {
                 self.db
                     .execute(&format!("DELETE FROM {table} WHERE key = ?1"), [old as i64])?;
@@ -817,6 +1155,18 @@ impl Overlay {
             self.unsynced.insert(new);
         }
         self.unsynced.remove(&old);
+        if self.unsaved.remove(&old) {
+            self.unsaved.insert(new);
+        }
+        if let Some(w) = self.wrote.remove(&old) {
+            self.wrote.insert(new, w);
+        }
+        if let Some(s) = self.seals.remove(&old) {
+            self.seals.insert(new, s);
+        }
+        if let Some(c) = self.conflicts.remove(&old) {
+            self.conflicts.insert(new, c);
+        }
         self.dirty.remove(&old);
         self.tag_base.remove(&old);
         self.incomplete.remove(&old);

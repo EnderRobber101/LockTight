@@ -7,11 +7,21 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// The limit of a commit request: one without is an upload that a person started. (App versions
+/// before `scheduled` sent only the number.)
+pub(crate) fn scheduled_limit(scheduled: bool, max: Option<usize>) -> Option<usize> {
+    max.or(scheduled.then_some(usize::MAX))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Status,
-    Changes,
+    /// What an upload would do now; with `scheduled`, one that nobody looks at first.
+    Changes {
+        #[serde(default)]
+        scheduled: bool,
+    },
     /// Commit staged changes; `token` (from `Changes`) makes sure exactly the previewed
     /// changes are committed. With `background`, returns at once and the result shows up as
     /// `last_job` in `Status`.
@@ -19,6 +29,9 @@ pub enum Request {
         token: Option<u64>,
         #[serde(default)]
         background: bool,
+        /// Nobody looked at the changes. Files that are not surely complete are left out.
+        #[serde(default)]
+        scheduled: bool,
         /// The scheduled upload's limit: refuse (before writing) if the exact plan being
         /// committed deletes or replaces more files than this.
         #[serde(default)]
@@ -61,14 +74,16 @@ pub enum Request {
     /// The storage overview (lists the LockTight folder and asks for the room left).
     Storage,
     /// Preview Clean Up: deleted files removed for good (all, or those deleted more than
-    /// `older_than_days` ago) and, with `repack`, half-empty blobs rewritten. Returns a token.
+    /// `older_than_days` ago) and, with `repack`, half-empty blobs rewritten after that. Returns
+    /// a token.
     CleanupPlan {
         #[serde(default)]
         older_than_days: Option<u64>,
         #[serde(default)]
         repack: bool,
     },
-    /// Run the Clean Up previewed by `CleanupPlan` (in the background).
+    /// Run the Clean Up previewed by `CleanupPlan` (in the background). Its result says in
+    /// `repack_left_out` whether the repacking needs another preview.
     Cleanup {
         token: u64,
         #[serde(default)]
@@ -78,9 +93,17 @@ pub enum Request {
     },
     /// Deleted files and folders that can still be restored.
     Deleted,
-    /// Restore a deleted file or folder (to where it was).
+    /// Restore a deleted file or folder to where it was, or into the top folder (`to_top`).
+    /// `uid` and `deleted_at`, as listed by `Deleted`, name exactly one item. Without them it is
+    /// the most recently deleted one at `path`.
     Restore {
         path: String,
+        #[serde(default)]
+        uid: Option<i64>,
+        #[serde(default)]
+        deleted_at: Option<i64>,
+        #[serde(default)]
+        to_top: bool,
     },
     /// What Google sees: every file in the LockTight folder, and what it is (decoded here).
     Inspect,
@@ -98,7 +121,8 @@ pub enum Request {
         current: String,
         new: String,
     },
-    /// Show that the person has the vault's 24 recovery words. It takes no files before that.
+    /// Show that the person has the vault's 24 recovery words. It takes no files before that. The
+    /// answer says what became of earlier words: `none`, `stopped` or `unconfirmed`.
     ConfirmKit {
         words: String,
     },

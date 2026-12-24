@@ -10,10 +10,10 @@ use crate::fs::{MountFs, NfsFs, State};
 use crate::stage::Overlay;
 use locktight_core::consts::APP_NAME;
 use locktight_core::maintenance::{DefragPlan, GcPlan};
-use locktight_core::preflight::ChangeSet;
+use locktight_core::preflight::{ChangeSet, LeftOut};
 use locktight_core::progress::Progress;
 use locktight_core::repair::RepairPlan;
-use locktight_core::vault::{PutPlan, SyncOutcome, Vault};
+use locktight_core::vault::{DeletedId, PutPlan, SyncOutcome, Vault};
 use locktight_core::{Error, Result};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use serde::Serialize;
@@ -95,6 +95,9 @@ pub struct CommitReport {
     pub files_uploaded: u64,
     pub bytes_stored: u64,
     pub blobs_written: usize,
+    /// What a scheduled upload left out for now, and how many of these were being saved just then.
+    pub waiting: Vec<LeftOut>,
+    pub being_saved: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -135,7 +138,8 @@ pub struct JobResult {
     pub data: serde_json::Value,
 }
 
-/// Plan a Clean Up, and the token that approves exactly it.
+/// Plan a Clean Up, and the token that approves exactly it. The repacking is planned on what is
+/// left after the removal.
 async fn plan_cleanup(
     v: &mut Vault,
     older_than_days: Option<u64>,
@@ -145,9 +149,13 @@ async fn plan_cleanup(
         .plan_gc_with(older_than_days.map(|d| d as i64 * 86_400), false)
         .await?;
     let defrag = match repack {
-        true => Some(v.plan_defrag(DEFRAG_THRESHOLD, None)?),
+        true => Some(v.plan_defrag_after(&gc, DEFRAG_THRESHOLD, None)?),
         false => None,
     };
+    // Every piece that is moved, and what it costs.
+    let work = defrag
+        .as_ref()
+        .map(|d| format!("{:?} {:?}", d.work(), d.parity));
     let objects: Vec<&str> = gc
         .orphans
         .iter()
@@ -162,8 +170,97 @@ async fn plan_cleanup(
         &gc.purge,
         objects,
         defrag.as_ref().map(|d| &d.changes),
+        work,
     ))?;
     Ok((gc, defrag, token))
+}
+
+/// What Clean Up would do, with the token that approves it.
+pub async fn preview_cleanup(
+    v: &mut Vault,
+    older_than_days: Option<u64>,
+    repack: bool,
+) -> Result<serde_json::Value> {
+    let (gc, defrag, token) = plan_cleanup(v, older_than_days, repack).await?;
+    let repack_json = defrag.as_ref().map(|d| {
+        serde_json::json!({
+            "blobs": d.sources.len(),
+            "bytes": d.bytes,
+            "freed": d.freed.len(),
+            "summary": d.changes.summary(),
+        })
+    });
+    Ok(serde_json::json!({
+        "token": token,
+        "empty": gc.changes.is_empty()
+            && defrag.as_ref().is_none_or(|d| d.changes.is_empty()),
+        "summary": gc.changes.summary(),
+        "diff": gc.changes.render(200),
+        "changes": gc.changes,
+        "purge_items": gc.purge.len(),
+        "blobs_freed": gc.blobs.len() + gc.orphans.len(),
+        "orphans": gc.orphans.len(),
+        "strays": gc.strays.len(),
+        "stray_bytes": gc.strays.iter().map(|s| s.object.size).sum::<u64>(),
+        "foreign": gc.foreign,
+        "parity_download_bytes": gc.parity.download_bytes,
+        "repack": repack_json,
+    }))
+}
+
+/// Do the Clean Up that this token approves.
+pub async fn run_cleanup(
+    v: &mut Vault,
+    token: u64,
+    older_than_days: Option<u64>,
+    repack: bool,
+) -> Result<serde_json::Value> {
+    let (gc, defrag, now) = plan_cleanup(v, older_than_days, repack).await?;
+    if now != token {
+        return Err(Error::Stale(
+            "what Clean Up would remove changed since the preview; review it again".into(),
+        ));
+    }
+    let r = v.execute_cleanup(gc, defrag, DEFRAG_THRESHOLD).await?;
+    let (g, d) = (r.gc, r.defrag);
+    Ok(serde_json::json!({
+        "purged": g.purged_nodes,
+        "blobs_deleted": g.blobs_deleted + g.orphans_deleted + d.blobs_freed,
+        "strays_trashed": g.strays_trashed,
+        "blobs_written": d.blobs_written,
+        "bytes_moved": d.bytes_moved,
+        "files_verified": d.files_verified,
+        "repack_left_out": r.repack_left_out,
+    }))
+}
+
+/// Restore the item that a `Restore` request names; returns where it is now.
+pub async fn restore_deleted(v: &mut Vault, req: Request) -> Result<serde_json::Value> {
+    let Request::Restore {
+        path,
+        uid,
+        deleted_at,
+        to_top,
+    } = req
+    else {
+        return Err(Error::Invalid("not a request to restore something".into()));
+    };
+    let restored = match (uid, deleted_at) {
+        (Some(uid), Some(deleted_at)) => v.restore(DeletedId { uid, deleted_at }, to_top).await?,
+        (None, None) if !to_top => v.undelete(&path).await?,
+        _ => {
+            return Err(Error::Invalid(
+                "a deleted item is named by its uid and its deleted_at together".into(),
+            ));
+        }
+    };
+    Ok(serde_json::json!({ "restored": restored }))
+}
+
+/// Confirm the vault's recovery words; says what became of earlier ones.
+pub async fn confirm_words(v: &mut Vault, words: &str) -> Result<serde_json::Value> {
+    let earlier = v.confirm_recovery_kit(words).await?;
+    Ok(serde_json::json!({ "confirmed": true, "earlier_words": earlier }))
 }
 
 /// Plan a repair, and the token that approves exactly it.
@@ -231,25 +328,34 @@ fn resolved(p: &Path) -> PathBuf {
 }
 
 /// What is mounted at `p`, from the kernel's mount table. Reads no file on the mount, so a dead
-/// server cannot make it hang.
-fn mounted_at(p: &Path) -> Option<Mounted> {
+/// server cannot make it hang. An error means that nobody knows, not that nothing is there.
+fn mounted_at(p: &Path) -> std::io::Result<Option<Mounted>> {
     use std::ffi::CStr;
     let want = resolved(p);
-    // SAFETY: getfsstat with a null buffer returns the count; the second call fills at most
-    // `n` entries of a buffer sized for them. MNT_NOWAIT never blocks on a filesystem.
-    let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if n <= 0 {
-        return None;
+    let mut buf: Vec<libc::statfs> = Vec::new();
+    loop {
+        // SAFETY: getfsstat with a null buffer returns the count; the second call fills at most
+        // as many entries as the buffer has room for. MNT_NOWAIT never blocks on a filesystem.
+        let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if n <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        buf.reserve(n as usize + 8);
+        let size = (buf.capacity() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+        let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        if got <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (got as usize) < buf.capacity() {
+            // SAFETY: the kernel filled that many.
+            unsafe { buf.set_len(got as usize) };
+            break;
+        }
+        // Full: more may have been mounted in between.
+        buf = Vec::with_capacity(buf.capacity() * 2);
     }
-    let mut buf: Vec<libc::statfs> = Vec::with_capacity(n as usize + 8);
-    let size = (buf.capacity() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
-    let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-    if got <= 0 {
-        return None;
-    }
-    unsafe { buf.set_len(got as usize) };
     // The last one: a mount on top of another hides it.
-    buf.iter().rev().find_map(|f| {
+    Ok(buf.iter().rev().find_map(|f| {
         let on = unsafe { CStr::from_ptr(f.f_mntonname.as_ptr()) }.to_string_lossy();
         (Path::new(on.as_ref()) == want).then(|| {
             let ty = unsafe { CStr::from_ptr(f.f_fstypename.as_ptr()) };
@@ -261,7 +367,7 @@ fn mounted_at(p: &Path) -> Option<Mounted> {
                 fsid: unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(f.f_fsid) },
             }
         })
-    })
+    }))
 }
 
 /// An entry of the mount table: filesystem type, source and id.
@@ -299,86 +405,87 @@ fn other_mount_at(vault_dir: &Path, at: &Path) -> Option<MountInfo> {
 enum Unmount {
     /// Fails while files are open there.
     Normal,
-    /// Normal first, then forced.
-    Force,
-    /// The server is gone: forced only (a normal unmount would wait out NFS timeouts).
-    Dead,
+    /// Also with open files, or without a server.
+    Forced,
 }
 
-/// Unmount `p`: `umount`, then `diskutil` (which works through Disk Arbitration, so it still
-/// succeeds when macOS's Network Volumes privacy setting keeps this process from touching the
-/// mount).
-async fn unmount_path(p: &Path, how: Unmount) -> std::result::Result<(), String> {
-    // The unmount(2) system call itself: no helper process, and with MNT_FORCE it does not
-    // wait for a dead server.
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let path = resolved(p);
-        let flags = if how == Unmount::Normal {
-            0
-        } else {
-            libc::MNT_FORCE
-        };
-        let r = tokio::task::spawn_blocking(move || {
-            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-            // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
-            let rc = unsafe { libc::unmount(c.as_ptr(), flags) };
-            Some(if rc == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
+/// How long one try of a normal or a forced unmount may take, and all tries of one lock together.
+const UNMOUNT_TRY: Duration = Duration::from_secs(5);
+const UNMOUNT_LIMIT: Duration = Duration::from_secs(12);
+
+/// The same for a volume whose process is gone, before an unlock. macOS often refuses `umount`
+/// then, and `diskutil` asks the missing server first, which takes it about 10 seconds.
+const LEFTOVER_LIMIT: Duration = Duration::from_secs(45);
+
+/// Run a program for at most `limit`. Its output when it failed.
+async fn run_within(
+    prog: &str,
+    args: &[&std::ffi::OsStr],
+    limit: Duration,
+) -> std::result::Result<(), String> {
+    let run = tokio::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(limit, run).await {
+        Err(_) => Err(format!("{prog} did not end within {} s", limit.as_secs())),
+        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Ok(o)) if o.status.success() => Ok(()),
+        Ok(Ok(o)) => {
+            let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+            Err(match said(&o.stderr) {
+                e if e.is_empty() => said(&o.stdout),
+                e => e,
             })
-        })
-        .await;
-        match r {
-            Ok(Some(Ok(()))) => {
-                tracing::debug!("unmounted {} with unmount(2)", p.display());
-                return Ok(());
-            }
-            Ok(Some(Err(e))) => tracing::debug!("unmount(2) of {}: {e}", p.display()),
-            _ => {}
         }
     }
-    let mut tries: Vec<(&str, Vec<&std::ffi::OsStr>)> = Vec::new();
-    if how == Unmount::Dead {
-        tries.push((
-            "/usr/sbin/diskutil",
-            vec!["unmount".as_ref(), "force".as_ref()],
-        ));
-        tries.push(("/sbin/umount", vec!["-f".as_ref()]));
-    } else {
-        tries.push(("/sbin/umount", vec![]));
-        tries.push(("/usr/sbin/diskutil", vec!["unmount".as_ref()]));
-    }
-    if how == Unmount::Force {
-        tries.push(("/sbin/umount", vec!["-f".as_ref()]));
-        tries.push((
-            "/usr/sbin/diskutil",
-            vec!["unmount".as_ref(), "force".as_ref()],
-        ));
-    }
-    let mut last = String::new();
+}
+
+/// Unmount the volume `id` at `p`, before `until`: `umount`, then `diskutil` (which works through
+/// Disk Arbitration, so it still succeeds when macOS's Network Volumes privacy setting keeps this
+/// process from touching the mount).
+///
+/// Always in a process of its own. The kernel can keep a thread in unmount(2) for as long as it
+/// likes, and a process with such a thread cannot end, whoever asks: the vault's keys would stay
+/// in memory. A helper that hangs holds no keys.
+async fn unmount_path(
+    p: &Path,
+    id: [i32; 2],
+    how: Unmount,
+    each: Duration,
+    until: std::time::Instant,
+) -> std::result::Result<(), String> {
+    let (umount, diskutil) = ("/sbin/umount", "/usr/sbin/diskutil");
+    let tries: &[(&str, &[&str])] = match how {
+        Unmount::Normal => &[(umount, &[]), (diskutil, &["unmount"])],
+        Unmount::Forced => &[(umount, &["-f"]), (diskutil, &["unmount", "force"])],
+    };
+    let mut last = String::from("no time was left");
     for (prog, args) in tries {
-        match tokio::process::Command::new(prog)
-            .args(args)
-            .arg(p)
-            .output()
-            .await
-        {
-            Ok(o) if o.status.success() => {
-                tracing::debug!("unmounted {} with {prog}", p.display());
-                return Ok(());
-            }
-            Ok(o) => {
-                last = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                if last.is_empty() {
-                    last = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                }
-            }
-            Err(e) => last = e.to_string(),
+        // Whatever else may be there by now is not ours to remove.
+        match mounted_at(p) {
+            Ok(Some(m)) if m.fsid == id => {}
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(format!("macOS did not say what is mounted: {e}")),
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+        args.push(p.as_os_str());
+        match run_within(prog, &args, left.min(each)).await {
+            Ok(()) => tracing::debug!("unmounted {} with {prog}", p.display()),
+            Err(e) => last = e,
         }
     }
-    Err(last)
+    // What counts is the mount table, not what a program said.
+    match mounted_at(p) {
+        Ok(Some(m)) if m.fsid == id => Err(last),
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("macOS did not say what is mounted: {e}")),
+    }
 }
 
 impl Mount {
@@ -396,7 +503,13 @@ impl Mount {
         // before that.
         let mp = resolved(&opts.mountpoint);
         let place = crate::place::take(&mp, &vault_dir)?;
-        if let Some(Mounted { ty, from, .. }) = mounted_at(&mp) {
+        let there = mounted_at(&mp).map_err(|e| {
+            Error::Invalid(format!(
+                "macOS did not say whether something is mounted at {} ({e}); try again",
+                mp.display()
+            ))
+        })?;
+        if let Some(Mounted { ty, from, fsid }) = there {
             if is_locktight_mount(&ty, &from) {
                 // No process holds the folder, so this was left behind by one that crashed. A
                 // LockTight from before that lock says in its vault's folder where it is mounted.
@@ -409,7 +522,9 @@ impl Mount {
                     )));
                 }
                 tracing::warn!("removing a leftover LockTight mount at {}", mp.display());
-                unmount_path(&mp, Unmount::Dead).await.map_err(|e| {
+                let until = std::time::Instant::now() + LEFTOVER_LIMIT;
+                let r = unmount_path(&mp, fsid, Unmount::Forced, LEFTOVER_LIMIT, until).await;
+                r.map_err(|e| {
                     Error::Invalid(format!(
                         "a leftover LockTight mount at {} could not be removed ({e}); \
                          run `diskutil unmount force {}`",
@@ -535,7 +650,7 @@ impl Mount {
         };
         self.fs.open_mount_window(false);
         res?;
-        *self.fsid.lock().unwrap() = mounted_at(&self.mountpoint).map(|m| m.fsid);
+        *self.fsid.lock().unwrap() = self.our_volume().ok().flatten();
         self.mounted.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -615,13 +730,14 @@ impl Mount {
         Ok(())
     }
 
-    /// Whether the mount at our folder is the one we made.
-    fn still_there(&self) -> bool {
-        let ours = *self.fsid.lock().unwrap();
-        mounted_at(&self.mountpoint).is_some_and(|m| ours.is_none_or(|id| id == m.fsid))
+    /// The id of the LockTight volume at our folder. While we hold the folder's lock it is ours.
+    fn our_volume(&self) -> std::io::Result<Option<[i32; 2]>> {
+        let m = mounted_at(&self.mountpoint)?;
+        Ok(m.filter(|m| is_locktight_mount(&m.ty, &m.from))
+            .map(|m| m.fsid))
     }
 
-    /// Unmount (the NFS server keeps running until the kernel lets go).
+    /// Unmount within a set time (the NFS server keeps running until the kernel lets go).
     pub async fn unmount(&self, force: bool) -> Result<()> {
         if !self.mounted.load(Ordering::SeqCst) {
             return Ok(());
@@ -629,26 +745,36 @@ impl Mount {
         if let Err(e) = self.fs.settle_all() {
             tracing::warn!("saving staged changes: {e}");
         }
-        let mut last = String::new();
+        let until = std::time::Instant::now() + UNMOUNT_LIMIT;
+        // Finder's eject button may have unmounted it, and something else may be there now.
+        let id = *self.fsid.lock().unwrap();
+        let mut last = String::from("no time was left");
         for attempt in 0..2 {
-            // Finder's eject button may have unmounted it, and something else may be there now.
-            if !self.still_there() {
-                self.mounted.store(false, Ordering::SeqCst);
-                return Ok(());
-            }
             let how = if force && attempt == 1 {
-                Unmount::Force
+                Unmount::Forced
             } else {
                 Unmount::Normal
             };
-            match unmount_path(&self.mountpoint, how).await {
+            // The first try of a lock that will be forced leaves time for that.
+            let first = std::time::Instant::now() + UNMOUNT_TRY;
+            let until = if force && attempt == 0 {
+                until.min(first)
+            } else {
+                until
+            };
+            let r = match id.map_or_else(|| self.our_volume(), |id| Ok(Some(id))) {
+                Ok(Some(id)) => unmount_path(&self.mountpoint, id, how, UNMOUNT_TRY, until).await,
+                Ok(None) => Ok(()),
+                Err(e) => Err(format!("macOS did not say what is mounted: {e}")),
+            };
+            match r {
                 Ok(()) => {
                     self.mounted.store(false, Ordering::SeqCst);
                     return Ok(());
                 }
                 Err(e) => last = e,
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         Err(Error::Backend(format!(
             "could not unmount {} ({last}); close files that are open there and try again",
@@ -656,30 +782,36 @@ impl Mount {
         )))
     }
 
-    /// Unmount and stop everything.
-    pub async fn stop(&self, force: bool) -> Result<()> {
-        let r = self.unmount(force).await;
-        if r.is_ok() {
-            // An upload still running or paused (the app quit) ends properly, so what it sent
-            // is removed now and not left for Clean Up.
-            if self.progress.control.stop() {
-                let until = std::time::Instant::now() + Duration::from_secs(10);
-                while self.job.lock().unwrap().is_some() && std::time::Instant::now() < until {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-            for t in self.tasks.lock().unwrap().drain(..) {
-                t.abort();
-            }
-            let _ = std::fs::remove_file(&self.socket);
-            let _ = std::fs::remove_file(control::info_path(&self.vault_dir));
-            self.place.lock().unwrap().take();
-            // What was written while unmounting, too.
-            if let Err(e) = self.fs.settle_all() {
-                tracing::warn!("saving staged changes: {e}");
+    /// Unmount and stop everything. Without `force`, an error means that the vault is still open.
+    ///
+    /// With `force` everything stops, whatever macOS does with the volume, so that this process
+    /// can end and the keys go with it. If macOS still lists the volume, the reason is returned:
+    /// it is empty, and the next unlock removes it.
+    pub async fn stop(&self, force: bool) -> Result<Option<String>> {
+        let left = match self.unmount(force).await {
+            Ok(()) => None,
+            Err(e) if force => Some(e.to_string()),
+            Err(e) => return Err(e),
+        };
+        // An upload still running or paused (the app quit) ends properly, so what it sent is
+        // removed now and not left for Clean Up.
+        if self.progress.control.stop() {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while self.job.lock().unwrap().is_some() && std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        r
+        for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(control::info_path(&self.vault_dir));
+        // What was written while unmounting, too.
+        if let Err(e) = self.fs.settle_all() {
+            tracing::warn!("saving staged changes: {e}");
+        }
+        self.place.lock().unwrap().take();
+        Ok(left)
     }
 
     fn start_background(self: &Arc<Self>) {
@@ -833,8 +965,8 @@ impl Mount {
     }
 
     /// The Pre-Flight Diff of everything staged.
-    pub async fn changes(&self) -> Result<Prepared> {
-        preview(&self.fs)
+    pub async fn changes(&self, scheduled: bool) -> Result<Prepared> {
+        preview_for(&self.fs, scheduled)
     }
 
     /// The person has seen the status's notes.
@@ -1118,7 +1250,14 @@ impl Mount {
         self.pending_upload.clear();
         let plan = self
             .vault
-            .run(move |v| Box::pin(async move { v.plan_put(&paths, &dest) }))
+            .run(move |v| {
+                Box::pin(async move {
+                    let mut plan = v.plan_put(&paths, &dest)?;
+                    let bytes = plan.upload_bytes();
+                    v.note_unknown_room(&mut plan.changes, bytes).await;
+                    Ok(plan)
+                })
+            })
             .await?;
         let mut out = serde_json::json!({
             "empty": plan.changes.is_empty(),
@@ -1239,8 +1378,8 @@ impl Mount {
     }
 
     /// Clean Up preview: what `gc` would remove for good, and (with `repack`) what `defrag`
-    /// would rewrite. The token covers both lists; the repacking is planned again when it
-    /// runs, after the removal.
+    /// would rewrite after that. The token covers both. The repacking is planned again when it
+    /// runs, after the removal, and is left out if it is other work than this.
     pub async fn cleanup_plan(
         &self,
         older_than_days: Option<u64>,
@@ -1249,35 +1388,7 @@ impl Mount {
         self.refuse_if_busy()?;
         self.refuse_if_staged("cleaning up")?;
         self.vault
-            .run(move |v| {
-                Box::pin(async move {
-                    let (gc, defrag, token) = plan_cleanup(v, older_than_days, repack).await?;
-                    let repack_json = defrag.as_ref().map(|d| {
-                        serde_json::json!({
-                            "blobs": d.sources.len(),
-                            "bytes": d.bytes,
-                            "freed": d.freed.len(),
-                            "summary": d.changes.summary(),
-                        })
-                    });
-                    Ok(serde_json::json!({
-                        "token": token,
-                        "empty": gc.changes.is_empty()
-                            && defrag.as_ref().is_none_or(|d| d.changes.is_empty()),
-                        "summary": gc.changes.summary(),
-                        "diff": gc.changes.render(200),
-                        "changes": gc.changes,
-                        "purge_items": gc.purge.len(),
-                        "blobs_freed": gc.blobs.len() + gc.orphans.len(),
-                        "orphans": gc.orphans.len(),
-                        "strays": gc.strays.len(),
-                        "stray_bytes": gc.strays.iter().map(|s| s.object.size).sum::<u64>(),
-                        "foreign": gc.foreign,
-                        "parity_download_bytes": gc.parity.download_bytes,
-                        "repack": repack_json,
-                    }))
-                })
-            })
+            .run(move |v| Box::pin(preview_cleanup(v, older_than_days, repack)))
             .await
     }
 
@@ -1290,34 +1401,9 @@ impl Mount {
         self.refuse_if_staged("cleaning up")?;
         self.spawn_job("cleanup", move |v, fs| {
             Box::pin(async move {
-                let (gc, _, now) = plan_cleanup(v, older_than_days, repack).await?;
-                if now != token {
-                    return Err(Error::Stale(
-                        "what Clean Up would remove changed since the preview; review it again"
-                            .into(),
-                    ));
-                }
-                let g = if gc.changes.is_empty() {
-                    Default::default()
-                } else {
-                    v.execute_gc(gc).await?
-                };
-                let mut d = locktight_core::maintenance::DefragReport::default();
-                if repack {
-                    let plan = v.plan_defrag(DEFRAG_THRESHOLD, None)?;
-                    if !plan.changes.is_empty() {
-                        d = v.execute_defrag(plan).await?;
-                    }
-                }
+                let done = run_cleanup(v, token, older_than_days, repack).await?;
                 refresh(v, &fs, false).await?;
-                Ok(serde_json::json!({
-                    "purged": g.purged_nodes,
-                    "blobs_deleted": g.blobs_deleted + g.orphans_deleted + d.blobs_freed,
-                    "strays_trashed": g.strays_trashed,
-                    "blobs_written": d.blobs_written,
-                    "bytes_moved": d.bytes_moved,
-                    "files_verified": d.files_verified,
-                }))
+                Ok(done)
             })
         })?;
         Ok(serde_json::json!({ "started": true }))
@@ -1334,16 +1420,16 @@ impl Mount {
     }
 
     /// Restore a deleted file or folder; Finder shows it again at once.
-    pub async fn restore(&self, path: String) -> Result<serde_json::Value> {
+    pub async fn restore(&self, req: Request) -> Result<serde_json::Value> {
         self.refuse_if_busy()?;
         self.refuse_if_staged("restoring")?;
         let fs = self.fs.clone();
         self.vault
             .run(move |v| {
                 Box::pin(async move {
-                    let restored = v.undelete(&path).await?;
+                    let restored = restore_deleted(v, req).await?;
                     refresh(v, &fs, false).await?;
-                    Ok(serde_json::json!({ "restored": restored }))
+                    Ok(restored)
                 })
             })
             .await
@@ -1403,11 +1489,13 @@ impl Mount {
     /// Someone shows that they have the vault's recovery words, while the vault is open.
     pub async fn confirm_kit(&self, words: Zeroizing<String>) -> Result<serde_json::Value> {
         self.refuse_if_busy()?;
+        let fs = self.fs.clone();
         self.vault
             .run(move |v| {
                 Box::pin(async move {
-                    v.confirm_recovery_kit(&words).await?;
-                    Ok(serde_json::json!({ "confirmed": true }))
+                    let r = confirm_words(v, &words).await;
+                    show_newer_vault(v, &fs, true).await;
+                    r
                 })
             })
             .await
@@ -1417,10 +1505,14 @@ impl Mount {
     /// it goes to the app over the private socket and is kept nowhere.
     pub async fn new_kit(&self) -> Result<serde_json::Value> {
         self.refuse_if_busy()?;
+        let fs = self.fs.clone();
         self.vault
             .run(move |v| {
                 Box::pin(async move {
-                    let words = v.new_recovery_kit(true).await?.to_words();
+                    // This writes to the vault's list of kits.
+                    let seed = v.new_recovery_kit(true).await;
+                    show_newer_vault(v, &fs, true).await;
+                    let words = seed?.to_words();
                     let id = hex::encode(v.vault_id());
                     let kit = locktight_core::kit::kit_text(&words, &id, crate::fs::now().0);
                     Ok(serde_json::json!({
@@ -1596,32 +1688,40 @@ impl Mount {
         let r: Result<serde_json::Value> = async {
             Ok(match req {
                 Request::Status => serde_json::to_value(self.status())?,
-                Request::Changes => {
-                    let p = self.changes().await?;
+                Request::Changes { scheduled } => {
+                    let p = self.changes(scheduled).await?;
                     serde_json::json!({
                         "token": p.token,
                         "empty": p.is_empty(),
                         "summary": p.changes.summary(),
                         "diff": p.changes.render(200),
+                        "being_saved": p.being_saved(),
+                        "waiting": p.waiting,
                         "changes": p.changes,
                     })
                 }
                 Request::Commit {
                     token,
                     background: false,
-                    max_replaced_or_deleted,
-                } => serde_json::to_value(self.commit(token, max_replaced_or_deleted).await?)?,
+                    scheduled,
+                    max_replaced_or_deleted: max,
+                } => {
+                    let limit = control::scheduled_limit(scheduled, max);
+                    serde_json::to_value(self.commit(token, limit).await?)?
+                }
                 Request::Commit {
                     token,
                     background: true,
-                    max_replaced_or_deleted,
+                    scheduled,
+                    max_replaced_or_deleted: max,
                 } => {
+                    let limit = control::scheduled_limit(scheduled, max);
                     let fs = self.fs.clone();
                     let work = self.vault_dir.join("stage").join("commit");
                     self.spawn_job("commit", move |v, _| {
                         Box::pin(async move {
                             Ok(serde_json::to_value(
-                                commit_staged(v, fs, work, token, max_replaced_or_deleted).await?,
+                                commit_staged(v, fs, work, token, limit).await?,
                             )?)
                         })
                     })?;
@@ -1650,7 +1750,7 @@ impl Mount {
                     repack,
                 } => self.cleanup(token, older_than_days, repack)?,
                 Request::Deleted => self.deleted().await?,
-                Request::Restore { path } => self.restore(path).await?,
+                req @ Request::Restore { .. } => self.restore(req).await?,
                 Request::Inspect => self.inspect().await?,
                 Request::Parity { set } => self.parity(set).await?,
                 Request::Name { set } => self.set_name(set).await?,
@@ -1766,13 +1866,15 @@ impl Mount {
 }
 
 /// Everything a mount serves, without the NFS server: catalog copy, staging overlay, caches.
-/// Stages a new file at the top of the vault as if Finder had written it, without mounting. For
+/// Stages a new file at the top of the vault as if Finder had written it (and, with `closed`, as
+/// if the app that wrote it had closed it), without mounting. For
 /// the CLI's hidden test command; the vault must not be mounted at the same time.
 pub async fn stage_file_for_test(
     vault: &mut Vault,
     opts: &MountOptions,
     name: &str,
     data: &[u8],
+    closed: bool,
 ) -> Result<()> {
     let fs = build_fs(vault, opts).await?;
     let fail = |what: &str, e: nfsserve::nfs::nfsstat3| Error::Invalid(format!("{what}: {e:?}"));
@@ -1789,6 +1891,9 @@ pub async fn stage_file_for_test(
         fs.op_write(id, (i << 20) as u64, c)
             .await
             .map_err(|e| fail("write", e))?;
+    }
+    if closed {
+        fs.op_commit(id).await.map_err(|e| fail("close", e))?;
     }
     fs.settle_all()
 }
@@ -1823,7 +1928,8 @@ pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<Moun
     let (uid, gid) = uid_gid();
     let fs = Arc::new(MountFs::new(st, store, uid, gid));
     fs.zip_folders.store(opts.zip_folders, Ordering::Relaxed);
-
+    // Nobody writes yet. What got another number above has it for good from here on.
+    fs.settle_all()?;
     Ok(fs)
 }
 
@@ -1864,11 +1970,17 @@ async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Vec<St
 /// A job failed after it had already made a new version (Clean Up works in steps): show that
 /// one, because the data of the version before may be gone.
 async fn show_what_was_done(vault: &mut Vault, fs: &MountFs) {
+    show_newer_vault(vault, fs, false).await
+}
+
+/// Show the version that the vault has now, if it is another one. `remote`: another Mac may have
+/// made it, so what waits here from Finder is compared with it.
+async fn show_newer_vault(vault: &mut Vault, fs: &MountFs, remote: bool) {
     let shown = fs.st.lock().unwrap().cat.meta_get("commit_id").ok();
     if vault.commit_id().ok() == shown {
         return;
     }
-    if let Err(e) = refresh(vault, fs, false).await {
+    if let Err(e) = refresh(vault, fs, remote).await {
         tracing::warn!("showing the vault as it is now: {e}");
     }
 }
@@ -1882,10 +1994,19 @@ pub fn learn_new_data(vault: &mut Vault, fs: &MountFs) -> Result<locktight_core:
 
 /// What a commit would do right now. Looks for staged files whose contents went missing first.
 pub fn preview(fs: &MountFs) -> Result<Prepared> {
+    preview_for(fs, false)
+}
+
+/// The same for an upload that nobody looks at first (`scheduled`): see [`commit::prepare_for`].
+pub fn preview_for(fs: &MountFs, scheduled: bool) -> Result<Prepared> {
+    if scheduled {
+        fs.settle_finished()?;
+    }
     let _still = fs.hold_writes();
     let mut st = fs.st.lock().unwrap();
     st.ov.check_contents()?;
-    commit::prepare(&st)
+    st.hold_conflicts()?;
+    commit::prepare_for(&st, scheduled.then_some(commit::QUIET))
 }
 
 fn over_limit(prep: &Prepared, max_replaced_or_deleted: Option<usize>) -> Result<()> {
@@ -1909,6 +2030,9 @@ fn stale_preview() -> Error {
 /// commit, every staged input and what is at each destination, and it is checked again under
 /// this Mac's write gate and the lease immediately before anything is written. A stale preview
 /// writes nothing.
+///
+/// With `max_replaced_or_deleted` this is a scheduled upload: nobody looks at it first, so it
+/// deletes or replaces at most that many files, and leaves out what is not surely complete.
 ///
 /// Everything becomes one new version of the vault. Stopping or failing before that changes
 /// nothing there.
@@ -1952,7 +2076,8 @@ pub async fn commit_staged(
     let _ = fs.st.lock().unwrap().ov.flush();
     // Before taking any lock: a stale preview, or one over the scheduled upload's limit,
     // writes nothing at all (both are checked again under the lock).
-    let prep = preview(&fs)?;
+    let scheduled = max_replaced_or_deleted.is_some();
+    let prep = preview_for(&fs, scheduled)?;
     if let Some(t) = token
         && prep.token != t
     {
@@ -1993,7 +2118,9 @@ async fn commit_held(
         let _still = fs.hold_writes();
         let mut st = fs.st.lock().unwrap();
         st.ov.check_contents()?;
-        let prep = commit::prepare(&st)?;
+        st.hold_conflicts()?;
+        let quiet = max_replaced_or_deleted.map(|_| commit::QUIET);
+        let prep = commit::prepare_for(&st, quiet)?;
         if let Some(t) = token
             && t != prep.token
         {
@@ -2007,6 +2134,8 @@ async fn commit_held(
         let _ = std::fs::remove_dir_all(&work);
         return Ok(CommitReport {
             version: vault.version(),
+            being_saved: prep.being_saved(),
+            waiting: prep.waiting,
             changes: prep.changes,
             files_uploaded: 0,
             bytes_stored: 0,
@@ -2054,6 +2183,8 @@ async fn commit_held(
     refreshed?;
     Ok(CommitReport {
         version: vault.version(),
+        being_saved: prep.being_saved(),
+        waiting: prep.waiting,
         changes: prep.changes,
         files_uploaded: files,
         bytes_stored: stored,
@@ -2097,11 +2228,39 @@ mod tests {
         assert!(!is_locktight_mount("nfs", "OtherApp:/LockTight"));
     }
 
+    /// A helper that hangs costs its time limit, and nothing more.
+    #[tokio::test]
+    async fn a_helper_that_hangs_is_given_up() {
+        let t = std::time::Instant::now();
+        let e = run_within("/bin/sleep", &["60".as_ref()], Duration::from_millis(200)).await;
+        assert!(e.unwrap_err().contains("did not end"));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(run_within("/usr/bin/true", &[], UNMOUNT_TRY).await.is_ok());
+        assert!(
+            run_within("/usr/bin/false", &[], UNMOUNT_TRY)
+                .await
+                .is_err()
+        );
+        // All tries of a lock fit in the time before the process ends by itself.
+        assert!(UNMOUNT_LIMIT <= control::LOCK_AT_ONCE);
+    }
+
+    /// Only the volume that was meant is ever unmounted: another id counts as gone already.
+    #[tokio::test]
+    async fn another_volume_is_left_alone() {
+        let until = std::time::Instant::now() + UNMOUNT_TRY;
+        let at = Path::new("/System/Volumes/Data");
+        unmount_path(at, [0, 0], Unmount::Normal, UNMOUNT_TRY, until)
+            .await
+            .unwrap();
+        assert!(mounted_at(at).unwrap().is_some());
+    }
+
     #[test]
     fn mount_table_lookup() {
-        let Mounted { ty, .. } = mounted_at(Path::new("/")).expect("/ is mounted");
+        let Mounted { ty, .. } = mounted_at(Path::new("/")).unwrap().expect("/ is mounted");
         assert!(!ty.is_empty());
         let t = tempfile::tempdir().unwrap();
-        assert!(mounted_at(t.path()).is_none());
+        assert!(mounted_at(t.path()).unwrap().is_none());
     }
 }

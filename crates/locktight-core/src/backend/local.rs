@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 pub struct LocalBackend {
     root: PathBuf,
+    /// Only `prepare` makes the LockTight folder; everything else fails if it is gone.
+    must_exist: bool,
 }
 
 impl LocalBackend {
@@ -18,6 +20,41 @@ impl LocalBackend {
     pub fn new(base: &Path) -> Self {
         LocalBackend {
             root: base.join(APP_NAME),
+            must_exist: false,
+        }
+    }
+
+    /// The same for a backup. A disk that is unplugged, or a folder that is moved, during a run
+    /// must not get a new folder in its place: it would hold half a backup and pass for it.
+    pub fn for_backup(base: &Path) -> Self {
+        LocalBackend {
+            must_exist: true,
+            ..Self::new(base)
+        }
+    }
+
+    /// Before something is written into the LockTight folder.
+    fn open_root(&self) -> Result<()> {
+        if self.must_exist && !self.root.is_dir() {
+            return Err(Error::NotFound(format!(
+                "{} is no longer there",
+                self.root.display()
+            )));
+        }
+        std::fs::create_dir_all(&self.root)?;
+        Ok(())
+    }
+
+    /// Give `tmp` the first free name for one more object called `name`. Two at once each get
+    /// their own: neither replaces the other.
+    fn publish_new(&self, tmp: &Path, name: &str) -> Result<String> {
+        loop {
+            let id = Self::free_id(&self.root, name);
+            match rename_new(tmp, &self.root.join(&id)) {
+                Ok(()) => return Ok(id),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
@@ -45,7 +82,8 @@ impl LocalBackend {
     fn free_id(dir: &Path, name: &str) -> String {
         let mut id = name.to_string();
         let mut n = 2;
-        while dir.join(&id).exists() {
+        // A link to nowhere takes a name too.
+        while dir.join(&id).symlink_metadata().is_ok() {
             id = format!("{name}~{n}");
             n += 1;
         }
@@ -83,6 +121,25 @@ fn name_of(id: &str) -> &str {
     }
 }
 
+/// Rename without ever replacing a file, where the disk can do that.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (a, b) = (c(from)?, c(to)?);
+        // SAFETY: renamex_np(2) with two valid C strings; RENAME_EXCL fails with EEXIST.
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+            return Err(e);
+        }
+    }
+    std::fs::rename(from, to)
+}
+
 fn io_to_backend(e: std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         Error::NotFound(e.to_string())
@@ -104,7 +161,7 @@ impl Backend for LocalBackend {
 
     async fn put_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         let id = self.existing(name)?.unwrap_or_else(|| name.to_string());
-        std::fs::create_dir_all(&self.root)?;
+        self.open_root()?;
         let tmp = self.root.join(format!(".{name}.tmp"));
         std::fs::write(&tmp, &data)?;
         std::fs::rename(&tmp, self.root.join(&id))?;
@@ -113,12 +170,16 @@ impl Backend for LocalBackend {
 
     async fn create_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         self.abs(name)?;
-        std::fs::create_dir_all(&self.root)?;
-        let tmp = self.root.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, &data)?;
-        let id = Self::free_id(&self.root, name);
-        std::fs::rename(&tmp, self.root.join(&id))?;
-        Ok(id)
+        self.open_root()?;
+        let mark = hex::encode(crate::crypto::random_array::<4>());
+        let tmp = self.root.join(format!(".{name}.{mark}.tmp"));
+        let id = std::fs::write(&tmp, &data)
+            .map_err(Error::from)
+            .and_then(|()| self.publish_new(&tmp, name));
+        if id.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        id
     }
 
     async fn get_named(&self, _kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
@@ -137,7 +198,7 @@ impl Backend for LocalBackend {
     }
 
     async fn begin_blob(&self, blob_id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
-        std::fs::create_dir_all(&self.root)?;
+        self.open_root()?;
         let name = blob_name(blob_id);
         let final_path = self.root.join(&name);
         let partial = self.root.join(format!(".{name}.partial"));
@@ -177,6 +238,7 @@ impl Backend for LocalBackend {
     /// Moves the file to `LockTight/.trash/` (skipped by `list`; empty it yourself).
     async fn trash(&self, id: &str) -> Result<()> {
         let from = self.abs(id)?;
+        self.open_root()?;
         let dir = self.root.join(".trash");
         std::fs::create_dir_all(&dir)?;
         match std::fs::rename(&from, dir.join(Self::free_id(&dir, id))) {

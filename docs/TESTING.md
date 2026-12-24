@@ -6,7 +6,7 @@ Two scripts test LockTight end to end with the real `locktight` command. Each on
 - never touches your Google Drive, `~/LockTight` or any real vault;
 - deletes everything when it finishes, even if a test fails.
 
-## 1. The Finder mount smoke test (about 1 minute)
+## 1. The Finder mount smoke test (about 2 minutes)
 
 This checks that the vault works as a real folder through macOS. The script mounts the vault,
 reads files, then edits them: copy, move, delete, append and symlink. It commits the changes,
@@ -35,7 +35,7 @@ unmounts, and checks every file afterwards.
   Volumes**, then repeat step 3.
 - **It says `FAIL:`:** select all the Terminal output, copy it, and share it with an LLM or in an issue report. The
   script prints the last lines of the mount's log for exactly this purpose.
-- **It seems stuck for more than 2 minutes:** press Ctrl-C. The script still unmounts and
+- **It seems stuck:** wait up to 4 minutes. The script then stops by itself and says so. You can also press Ctrl-C. The script still unmounts and
   cleans up. Then run this before trying again, to confirm nothing is left mounted (an empty
   result means nothing is):
   ```bash
@@ -55,7 +55,7 @@ scripts/feature-tests.sh
 ```
 
 Each check prints ✓ or ✗, and the last line is the total, for example
-`Result: 166 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
+`Result: 173 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
 you can look at what the "Drive" folder holds.
 
 What it covers:
@@ -73,7 +73,7 @@ What it covers:
 cargo test --workspace
 ```
 
-This runs about 60 tests in about 25 seconds, including the crash and fault-injection "chaos"
+This runs all Rust tests in some minutes, including the crash and fault-injection "chaos"
 tests. What each suite proves is in [ARCHITECTURE.md](ARCHITECTURE.md#tests).
 
 ## 4. The Mac app
@@ -124,7 +124,8 @@ a real setup.
    - **Offline Files**: drop a file from `~/LockTight`.
    - **Check & Repair**: **Full Check…**, read the notice, **Start Check**.
    - **Recently Deleted**: delete a file in `~/LockTight` and upload that change; it appears
-     here. Click **Restore** and it's back in Finder.
+     here. Click **Restore** and it's back in Finder. Delete a folder with a file in it that you deleted
+     before: the file's row now says that the folder comes first.
    - **Clean Up**: delete another file and upload, then **Preview Clean Up…** lists it. Click
      **Clean Up** and confirm; Overview → Storage shows the space freed.
    - **What Google Sees**: random names and sizes, with what each file is on the right. Click a

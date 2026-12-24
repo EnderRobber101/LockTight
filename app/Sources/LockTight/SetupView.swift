@@ -402,14 +402,15 @@ struct SetupView: View {
         working = true
         defer { working = false }
         let p = passphrase
+        let confirmed: KitConfirmation
         do {
             if forOpenVault {
-                try await model.confirmWords(k.words)
+                let r = try await model.confirmWords(k.words)
                 model.resumedSetup = nil
-                model.show("Your new recovery words work. The earlier ones no longer do. The vault takes files now.")
+                model.show(r, "Your new recovery words work. The vault takes files now.")
                 return
             }
-            try await model.confirmKit(k, passphrase: p)
+            confirmed = try await model.confirmKit(k, passphrase: p)
         } catch {
             model.show(error)
             return
@@ -418,6 +419,10 @@ struct SetupView: View {
         confirmPassphrase = ""
         kit = nil
         await model.finishSetup(vaultId: k.vaultId, passphrase: p)
+        // A new vault has no earlier words, one whose setup was cut off may have.
+        if confirmed.aboutEarlierWords != nil, model.banner == nil {
+            model.show(confirmed, "Your new recovery words work.")
+        }
     }
 
     /// Save the recovery kit as a text file the user picks (a USB drive is best): readable only

@@ -26,11 +26,22 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
     public var maxReplacedOrDeleted: Int?
     public var words: String?
     public var now: Bool?
+    public var scheduled: Bool?
+    public var uid: Int64?
+    public var deletedAt: Int64?
+    public var toTop: Bool?
 
     public init(cmd: String) { self.cmd = cmd }
 
     public static let status = ControlRequest(cmd: "status")
     public static let changes = ControlRequest(cmd: "changes")
+    /// What an upload that nobody looks at first would do now. It leaves out files that are not
+    /// surely complete.
+    public static let scheduledChanges: ControlRequest = {
+        var r = ControlRequest(cmd: "changes")
+        r.scheduled = true
+        return r
+    }()
     public static let pins = ControlRequest(cmd: "pins")
     public static let checkPause = ControlRequest(cmd: "check_pause")
     public static let uploadPause = ControlRequest(cmd: "upload_pause")
@@ -89,9 +100,15 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
         return r
     }
 
-    public static func restore(_ path: String) -> ControlRequest {
+    /// Restore exactly this deleted item, to where it was or into the top folder.
+    public static func restore(_ item: DeletedItem, toTop: Bool = false) -> ControlRequest {
         var r = ControlRequest(cmd: "restore")
-        r.path = path
+        r.path = item.path
+        if let uid = item.uid {
+            r.uid = uid
+            r.deletedAt = item.deletedAt
+        }
+        if toTop { r.toTop = true }
         return r
     }
 
@@ -118,12 +135,20 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
 
     /// Upload the staged Finder changes previewed with this token (in the background). The
     /// mount checks the token again under the write lock: if anything changed since the
-    /// preview, nothing is written. A scheduled upload also passes its limit, which the mount
-    /// checks on the exact plan it commits.
-    public static func commit(token: UInt64, maxReplacedOrDeleted: Int? = nil) -> ControlRequest {
+    /// preview, nothing is written.
+    public static func commit(token: UInt64) -> ControlRequest {
         var r = ControlRequest(cmd: "commit")
         r.token = token
         r.background = true
+        return r
+    }
+
+    /// The upload of the schedule. The mount makes the plan itself, and refuses it if it deletes or
+    /// replaces more files than the limit (nil: the person set none).
+    public static func scheduledCommit(maxReplacedOrDeleted: Int?) -> ControlRequest {
+        var r = ControlRequest(cmd: "commit")
+        r.background = true
+        r.scheduled = true
         r.maxReplacedOrDeleted = maxReplacedOrDeleted
         return r
     }

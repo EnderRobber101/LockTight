@@ -369,8 +369,45 @@ enum SelfTest {
         check(!model.autoUploadDue && model.autoUploadWaiting == nil, "the next try uploads it")
         await model.lock()
         _ = await wait("locking") { model.phase == .locked }
+        await unsentSteps(defaults: defaults, passphrase: passphrase)
         print(failures == 0 ? "PASS: sign-in self-test" : "FAIL: \(failures) step(s) failed")
         return failures == 0
+    }
+
+    /// A file that its app never finished: the schedule leaves it out and says so, and Delete Vault
+    /// asks about it before anything is deleted.
+    static func unsentSteps(defaults: UserDefaults, passphrase: String) async {
+        // Opened again: the app that just uploaded waits a while before it tries again.
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        await model.start()
+        guard let v = model.vault, let cli = model.cli else { check(false, "the vault is still there"); return }
+        let size = 100 * 1024
+        let staged = try? await cli.run(["test-stage", "unfinished.bin", "--size", "100KiB", "--unclosed"], vault: v.id,
+                                        secrets: ["PASSPHRASE": passphrase])
+        guard staged?.status == 0 else { check(false, "a file is staged: \(staged?.errorMessage ?? "")"); return }
+        model.settings.autoUploadHandledThrough = Date(timeIntervalSince1970: 1000)
+        await model.unlock(passphrase: passphrase)
+        guard await wait("unlocking", { model.phase == .unlocked && model.status != nil }) else { return }
+        let version = model.status?.vaultVersion
+        _ = await wait("the scheduled upload to look", timeout: 40) { model.autoUploadHeld }
+        check(model.autoUploadWaiting?.contains("unfinished.bin") == true && !model.autoUploadDue
+              && model.status?.vaultVersion == version && model.status?.stagedItems == 1,
+              "a scheduled upload leaves an unfinished file out and says so (\(model.autoUploadWaiting ?? "nothing said"))")
+        await model.lock()
+        guard await wait("locking", { model.phase == .locked }) else { return }
+
+        await model.deleteVault(v, passphrase: passphrase)
+        let q = model.deleteQuestion
+        check(q?.unsent.items.count == 1 && q?.unsent.items.first?.text.contains("unfinished.bin") == true
+              && q?.unsent.bytes == UInt64(size) && model.vaults.contains { $0.id == v.id },
+              "Delete Vault asks about a change that is only on this Mac, and deletes nothing yet")
+        let to = FileManager.default.temporaryDirectory.appendingPathComponent("lt-unsent-\(getpid())")
+        defer { try? FileManager.default.removeItem(at: to) }
+        model.deleteQuestion = nil
+        await model.deleteVault(v, passphrase: passphrase, unsent: .save(to))
+        let copy = try? Data(contentsOf: to.appendingPathComponent("unfinished.bin"))
+        check(copy?.count == size && !model.vaults.contains { $0.id == v.id } && model.deleteQuestion == nil,
+              "it saves a copy first, and then deletes the vault")
     }
 
     /// `LOCKTIGHT_SELFTEST=upload`: a Finder change waits in the vault and an upload time has

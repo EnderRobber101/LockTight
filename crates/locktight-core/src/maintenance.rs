@@ -99,7 +99,44 @@ pub struct DefragPlan {
     /// Chunks to relocate, already in Locality-First Best-Fit order.
     pub chunks: Vec<(i64, ChunkRef)>,
     pub bytes: u64,
+    /// What leaving their parity groups costs the freed blobs.
+    pub parity: ParityRemovalCost,
     pub changes: ChangeSet,
+}
+
+/// One piece of a file that repacking moves: the file, where in the file it starts, and where in
+/// which blobs its bytes are now.
+pub type MovedChunk<'a> = (i64, u64, &'a [ExtentRow]);
+
+impl DefragPlan {
+    /// Exactly what is read, written and freed, for an approval of it: the blobs that are taken
+    /// apart, those that are freed, every chunk with its place and size, and the bytes moved.
+    #[allow(clippy::type_complexity)]
+    pub fn work(&self) -> (&[[u8; 16]], &[[u8; 16]], Vec<MovedChunk<'_>>, u64) {
+        let chunks = self
+            .chunks
+            .iter()
+            .map(|(n, c)| (*n, c.file_offset, c.pieces.as_slice()))
+            .collect();
+        (&self.sources, &self.freed, chunks, self.bytes)
+    }
+
+    /// Whether this is the work that was approved, for no more downloads and uploads.
+    fn is_as_approved(&self, approved: &DefragPlan) -> bool {
+        self.work() == approved.work()
+            && self.parity.download_bytes <= approved.parity.download_bytes
+            && self.parity.upload_bytes <= approved.parity.upload_bytes
+    }
+}
+
+/// What a Clean Up did.
+#[derive(Clone, Debug, Default)]
+pub struct CleanupReport {
+    pub gc: GcReport,
+    pub defrag: DefragReport,
+    /// The repacking would have been other work than what was approved, so it was not done. It
+    /// needs another preview.
+    pub repack_left_out: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -200,9 +237,12 @@ impl Vault {
             ));
         }
         for n in &purge_nodes {
-            if n.node_type != NodeType::Dir {
+            let path = self.catalog.path_of(n.node_id)?;
+            if n.is_dir() {
+                changes.dirs_purged.push(path);
+            } else {
                 changes.purged.push(FileChange {
-                    path: self.catalog.path_of(n.node_id)?,
+                    path,
                     size: n.size_bytes,
                     sha512: hex_sha(&n.sha512),
                 });
@@ -267,10 +307,10 @@ impl Vault {
                 .notes
                 .push(format!("frees {} of Drive storage", fmt_bytes(freed)));
         }
-        if !changes.purged.is_empty() {
+        if !purge_nodes.is_empty() {
             changes
                 .notes
-                .push("purged files can no longer be restored with `undelete`".into());
+                .push("what is purged can no longer be restored with `undelete`".into());
         }
         Ok(GcPlan {
             version: self.version(),
@@ -407,21 +447,7 @@ impl Vault {
         if !plan.purge.is_empty() || !plan.blobs.is_empty() {
             self.txn_begin()?;
             let res = (|| -> Result<bool> {
-                let mut tail = false;
-                for &n in &plan.purge {
-                    self.catalog.purge_node(n)?;
-                }
-                for id in &plan.blobs {
-                    if self.catalog.referenced_bytes(id)? != 0 {
-                        return Err(Error::Integrity(
-                            "a blob scheduled for GC is still referenced".into(),
-                        ));
-                    }
-                    if self.catalog.blob(id)?.map(|b| b.state) == Some(BlobState::ActiveTail) {
-                        tail = true;
-                    }
-                    self.catalog.set_blob_state(id, BlobState::PendingGc)?;
-                }
+                let tail = self.apply_gc(&plan)?;
                 if let Some(t) = &ptxn {
                     stripe_ids = self.apply_parity(t, &uploaded, &[])?;
                 }
@@ -504,6 +530,78 @@ impl Vault {
         })
     }
 
+    /// Remove the planned items and blobs from the catalog, inside a transaction. Returns whether
+    /// the Active Tail went with them.
+    fn apply_gc(&self, plan: &GcPlan) -> Result<bool> {
+        let mut tail = false;
+        for &n in &plan.purge {
+            self.catalog.purge_node(n)?;
+        }
+        for id in &plan.blobs {
+            if self.catalog.referenced_bytes(id)? != 0 {
+                return Err(Error::Integrity(
+                    "a blob scheduled for GC is still referenced".into(),
+                ));
+            }
+            if self.catalog.blob(id)?.map(|b| b.state) == Some(BlobState::ActiveTail) {
+                tail = true;
+            }
+            self.catalog.set_blob_state(id, BlobState::PendingGc)?;
+        }
+        Ok(tail)
+    }
+
+    // ============================================================================ clean up
+
+    /// Plan the repacking that is left once `gc` is done. Removing deleted files empties blobs
+    /// further, so a plan made from the catalog as it is now would show too little. The removal is
+    /// tried out in a transaction that is always rolled back.
+    pub fn plan_defrag_after(
+        &self,
+        gc: &GcPlan,
+        threshold: f64,
+        path: Option<&str>,
+    ) -> Result<DefragPlan> {
+        let trial = self.catalog.begin()?;
+        self.apply_gc(gc)?;
+        for (stripe, leaving) in self.group_by_stripe(&gc.blobs)? {
+            for (blob, _) in &leaving {
+                self.catalog.remove_member(blob)?;
+            }
+            if self.catalog.stripe_members(stripe)?.is_empty() {
+                self.catalog.delete_stripe(stripe)?;
+            }
+        }
+        self.catalog
+            .recompute_blob_stats(self.geometry.capacity())?;
+        let plan = self.plan_defrag(threshold, path)?;
+        trial.rollback()?;
+        Ok(plan)
+    }
+
+    /// Remove what `gc` lists for good, and then repack as approved. The repacking is planned
+    /// again on what is really there. If it is not the approved work, it is left out.
+    pub async fn execute_cleanup(
+        &mut self,
+        gc: GcPlan,
+        repack: Option<DefragPlan>,
+        threshold: f64,
+    ) -> Result<CleanupReport> {
+        let mut rep = CleanupReport {
+            gc: self.execute_gc(gc).await?,
+            ..Default::default()
+        };
+        if let Some(approved) = repack {
+            let plan = self.plan_defrag(threshold, None)?;
+            if plan.is_as_approved(&approved) {
+                rep.defrag = self.execute_defrag(plan).await?;
+            } else {
+                rep.repack_left_out = true;
+            }
+        }
+        Ok(rep)
+    }
+
     // ============================================================================ defrag
 
     pub fn plan_defrag(&self, threshold: f64, path: Option<&str>) -> Result<DefragPlan> {
@@ -554,6 +652,7 @@ impl Vault {
                 freed: vec![],
                 chunks: vec![],
                 bytes: 0,
+                parity: Default::default(),
                 changes,
             });
         }
@@ -653,9 +752,8 @@ impl Vault {
                 freed.push(*s);
             }
         }
-        changes
-            .notes
-            .extend(self.parity_removal_cost(&freed)?.notes());
+        let parity = self.parity_removal_cost(&freed)?;
+        changes.notes.extend(parity.notes());
         for s in &sources {
             changes.blobs_deleted.push(BlobChange {
                 blob: blob_name(s),
@@ -677,6 +775,7 @@ impl Vault {
             freed,
             chunks,
             bytes,
+            parity,
             changes,
         })
     }

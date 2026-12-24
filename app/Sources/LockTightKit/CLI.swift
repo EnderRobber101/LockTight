@@ -30,6 +30,9 @@ public struct CLIResult: Sendable {
     /// to an older one.
     public static let fileListLostStatus: Int32 = 4
 
+    /// The CLI exits with this status when Delete Vault found Finder changes that are nowhere else.
+    public static let unsentStatus: Int32 = 7
+
     /// Why the command failed.
     public var failure: LTError { isSignedOut ? .signedOut(errorMessage) : .cli(errorMessage) }
 

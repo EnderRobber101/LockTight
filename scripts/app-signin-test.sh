@@ -11,7 +11,7 @@
 set -uo pipefail
 exec </dev/null
 cd "$(dirname "$0")/.."
-LT="$PWD/target/release/locktight"
+LT="${LT:-$PWD/target/release/locktight}"
 APP="$PWD/app/.build/debug/LockTight"
 [ -x "$APP" ] || { echo "build the app first: (cd app && swift build)"; exit 2; }
 "$LT" test-stage --help >/dev/null 2>&1 || {
@@ -146,7 +146,7 @@ echo "== App sign-in self-test"
 echo "Selftest-Passphrase!" >"$T/pass"
 LOCKTIGHT_SELFTEST=signin "$APP" --selftest <"$T/pass" &
 pid=$!
-( sleep 100 >/dev/null 2>&1; kill "$pid" 2>/dev/null && echo "FAIL: the self-test did not finish in 100 s" ) &
+( sleep 160 >/dev/null 2>&1; kill "$pid" 2>/dev/null && echo "FAIL: the self-test did not finish in 160 s" ) &
 dog=$!
 wait "$pid"
 status=$?

@@ -9,7 +9,8 @@
 //!   and only then published with one rename. With overwrite off, the rename refuses to replace
 //!   anything (`RENAME_EXCL`), so a file that appears halfway through a restore stays intact.
 //!   With overwrite on, only the final file or link is replaced: never a folder, and a link at
-//!   the destination is replaced itself, not followed.
+//!   the destination is replaced itself, not followed. A disk that has no such rename (some USB
+//!   sticks) gets an empty file under the final name first, which fails if there is one already.
 //! * A failed write removes its temp file at once. Each temp file is also listed in a small
 //!   journal under the LockTight folder, so one left by a crash is removed on the next start.
 //! * Folders created by this run can be given their recorded mode and time; folders that
@@ -158,6 +159,15 @@ impl DestRoot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A second handle on the same folder, which knows what was created here so far.
+    pub fn try_clone(&self) -> Result<DestRoot> {
+        Ok(DestRoot {
+            fd: self.fd.try_clone()?,
+            path: self.path.clone(),
+            created: self.created.clone(),
+        })
     }
 
     fn check_rel(rel: &Path) -> Result<()> {
@@ -418,7 +428,40 @@ fn publish_at(dir: RawFd, tmp: &CString, name: &CString, overwrite: bool) -> std
     } else {
         no_replace_rename(dir, tmp, name)
     };
-    if r != 0 { Err(errno()) } else { Ok(()) }
+    if r == 0 {
+        return Ok(());
+    }
+    match errno() {
+        e if !overwrite && matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+            rename_over_own(dir, tmp, name)
+        }
+        e => Err(e),
+    }
+}
+
+/// Take the name with an empty file of our own, which never replaces anything, and rename `tmp`
+/// over that.
+fn rename_over_own(dir: RawFd, tmp: &CString, name: &CString) -> std::io::Result<()> {
+    // SAFETY: openat(2) relative to our directory descriptor; the new descriptor is owned here.
+    unsafe {
+        let fd = libc::openat(
+            dir,
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        );
+        if fd < 0 {
+            return Err(errno());
+        }
+        drop(OwnedFd::from_raw_fd(fd));
+    }
+    // SAFETY: renameat(2) and unlinkat(2) within one directory descriptor.
+    if unsafe { libc::renameat(dir, tmp.as_ptr(), dir, name.as_ptr()) } != 0 {
+        let e = errno();
+        unsafe { libc::unlinkat(dir, name.as_ptr(), 0) };
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -465,6 +508,12 @@ pub struct TempFile {
 impl TempFile {
     pub fn file(&self) -> &File {
         self.file.as_ref().expect("open until published")
+    }
+
+    /// Where the file is until it is published.
+    pub fn path(&self) -> PathBuf {
+        self.shown
+            .with_file_name(OsStr::from_bytes(self.tmp.as_bytes()))
     }
 
     /// Read the temp file back and check its SHA-512 (when known), give it its mode and time,
@@ -686,6 +735,25 @@ mod tests {
         write(&mut root, "a/late.txt", b"restored", true).unwrap();
         assert_eq!(std::fs::read(dest.join("a/late.txt")).unwrap(), b"restored");
         assert!(temps(&dest).is_empty(), "{:?}", temps(&dest));
+    }
+
+    /// A disk without a rename that refuses to replace.
+    #[test]
+    fn the_other_way_to_publish_replaces_nothing_either() {
+        let d = tempfile::tempdir().unwrap();
+        let root = DestRoot::open(d.path()).unwrap();
+        let (tmp, name) = (c"tmp".to_owned(), c"kit.txt".to_owned());
+        std::fs::write(d.path().join("tmp"), "new").unwrap();
+        std::fs::write(d.path().join("kit.txt"), "mine").unwrap();
+        let e = rename_over_own(root.fd.as_raw_fd(), &tmp, &name).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(d.path().join("kit.txt")).unwrap(), b"mine");
+        std::fs::remove_file(d.path().join("kit.txt")).unwrap();
+        rename_over_own(root.fd.as_raw_fd(), &tmp, &name).unwrap();
+        assert_eq!(std::fs::read(d.path().join("kit.txt")).unwrap(), b"new");
+        // What cannot be put in place leaves no empty file behind.
+        assert!(rename_over_own(root.fd.as_raw_fd(), &tmp, &c"other".to_owned()).is_err());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]

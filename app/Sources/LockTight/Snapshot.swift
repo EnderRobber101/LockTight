@@ -202,12 +202,24 @@ enum Snapshot {
         render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(unlocked),
                "settings-uploads", dir)
 
+        // Recently Deleted with an item whose folder is deleted too, and Delete Vault with changes
+        // that were never uploaded.
+        let day = Int64(Date().timeIntervalSince1970) - 86_400
+        let gone: DeletedReply = decode(#"{"items":[{"uid":3,"path":"/Taxes/2024/receipts.pdf","folder":false,"files":1,"bytes":1290000,"deleted_at":\#(day),"restore_first":{"path":"/Taxes/2024","uid":2,"deleted_at":\#(day + 7200)}},{"uid":2,"path":"/Taxes/2024","folder":true,"files":14,"bytes":88000000,"deleted_at":\#(day + 7200),"restore_first":null},{"uid":1,"path":"/story.txt","folder":false,"files":1,"bytes":2048,"deleted_at":\#(day),"restore_first":null}]}"#)
+        render(DeletedView(sample: gone.items).environment(unlocked).frame(width: 760, height: 420), "deleted-items", dir)
+        let left: UnsentReply = decode(#"{"items":[{"path":"/Letters/draft.pages","what":"new","size":240000,"text":"New: /Letters/draft.pages (234 KiB)"},{"path":"/Taxes/2024.xlsx","what":"edited","size":88000,"text":"Edited: /Taxes/2024.xlsx (86 KiB)"}],"bytes":328000,"unfinished_upload":true}"#)
+        render(UnsentChangesSheet(question: .init(vault: vault, passphrase: "", unsent: left)).environment(unlocked), "delete-unsent", dir)
+
         // Backups.
         let fresh = AppModel(preview: .locked, backups: BackupModel(preview: nil, sets: []))
         render(BackupsWindow().environment(fresh).frame(width: 760, height: 900), "backups-setup", dir)
         let waiting = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: false), sets: ["main"]))
         waiting.backups.newKeyFile = "/Users/you/Downloads/LockTight Backup Key.txt"
         render(BackupsWindow().environment(waiting).frame(width: 760, height: 1000), "backups-key-check", dir)
+        for problem in ["relative", "missing", "empty", "delete"] {
+            let lost = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: true, problem: problem), sets: ["main"]))
+            render(BackupsWindow().environment(lost).frame(width: 760, height: 700), "backups-\(problem)", dir)
+        }
         let going = AppModel(preview: .unlocked, backups: BackupModel(preview: sampleBackup(verified: true), sets: ["main"]))
         going.backups.running = true
         going.backups.progress = decode(#"{"event":"progress","phase":"uploading","bytes_read":1288490188,"total_bytes":4294967296,"bytes_uploaded":805306368,"bytes_downloaded":0,"files_done":812,"total_files":3104,"can_pause":true,"pausing":false,"paused":false,"stopping":false}"#)
@@ -263,19 +275,21 @@ enum Snapshot {
         """)
     }
 
-    static func sampleBackup(verified: Bool) -> BackupStatus {
+    /// `problem`: what is wrong with the place of the backup, or "delete" for one half deleted.
+    static func sampleBackup(verified: Bool, problem: String? = nil) -> BackupStatus {
         let now = Int64(Date().timeIntervalSince1970)
         let versions = verified
             ? #"[{"version":12,"created_at":\#(now - 86_400),"files":3104,"bytes":4294967296,"pinned":false},{"version":11,"created_at":\#(now - 8 * 86_400),"files":3090,"bytes":4280000000,"pinned":false},{"version":7,"created_at":\#(now - 40 * 86_400),"files":2950,"bytes":4100000000,"pinned":true}]"#
             : "[]"
         return decode("""
-        {"set":"main","backup_id":"2JMM-GRSZ","target":"drive","folders":["/Users/you/Documents","/Users/you/Pictures/Scans"],
+        {"set":"main","backup_id":"2JMM-GRSZ","target":"\(problem == nil || problem == "delete" ? "drive" : "local:/Volumes/Backup Disk/Mac")","folders":["/Users/you/Documents","/Users/you/Pictures/Scans"],
          "excludes":[".DS_Store","._*","node_modules","Caches",".cache","*.tmp"],"schedule":"weekly","versions":\(versions),
          "blobs":\(verified ? 19 : 0),"stored_bytes":\(verified ? 5100273664 : 0),
          "last_run":\(verified ? #"{"started_at":\#(now - 86_400),"finished_at":\#(now - 85_000),"ok":true,"message":"version 12: 3104 files, 41 uploaded","version":12}"# : "null"),
          "last_success_at":\(verified ? String(now - 86_400) : "null"),
          "key_saved_path":"/Users/you/Downloads/LockTight Backup Key.txt","key_verified_at":\(verified ? String(now - 30 * 86_400) : "null"),
          "needs_key_check":\(!verified),"key_check_due":false,
+         "target_problem":\(problem.map { $0 == "delete" ? "null" : "\"\($0)\"" } ?? "null"),"delete_pending":\(problem == "delete"),
          "key_copy_in_downloads":\(verified ? #""/Users/you/Downloads/LockTight Backup Key.txt""# : "null")}
         """)
     }

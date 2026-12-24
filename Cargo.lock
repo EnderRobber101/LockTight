@@ -1316,6 +1316,7 @@ dependencies = [
  "locktight-mount",
  "rpassword",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "zeroize",

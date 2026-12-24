@@ -6,20 +6,54 @@
 //! nothing. Staged files are cloned (APFS copy-on-write, instant) before uploading, so Finder can
 //! keep writing while the commit runs; rows changed in the meantime stay staged for the next one.
 //!
-//! An item that is held back (see `stage`) is not uploaded, nor is anything in a held folder, and an
-//! item in the vault that it would replace is neither replaced nor deleted.
+//! An item that is held back (see `stage`) is left out as a whole: its contents, its new name or
+//! place, its tags, the deletion of what it replaces, whatever is in it when it is a folder, and
+//! whatever needs the place that it would have left. The rest goes up without it.
+//!
+//! An upload that nobody looks at (a scheduled one) leaves out more: a file that is still being
+//! saved, one that its app has not said is complete, and one that would become empty.
 
 use crate::fs::{State, View};
-use crate::stage::Kind;
+use crate::ino::OVERLAY_BASE;
+use crate::stage::{HELD_CONFLICT, Kind, Row};
 use locktight_core::attrs::Attrs;
-use locktight_core::catalog::{Catalog, CatalogOp};
-use locktight_core::preflight::{ChangeSet, FileChange, LeftOut, Overwrite, Rename};
+use locktight_core::catalog::{Catalog, CatalogOp, NodeRow};
+use locktight_core::preflight::{ChangeSet, FileChange, LeftOut, MetaChange, Overwrite, Rename};
 use locktight_core::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// (key, version, final vault path or `None` if deleted).
 pub type Covered = (u64, u64, Option<String>);
+
+/// A file that changed this recently may still be being saved.
+pub const QUIET: Duration = Duration::from_secs(30);
+
+/// Why a scheduled upload leaves a file out, in words for the person.
+pub const WAITS_SAVING: &str = "it is still being saved";
+pub const WAITS_UNFINISHED: &str = "the app that writes it has not said that it is complete";
+pub const WAITS_EMPTY: &str = "it would become empty, and only you can say whether that is meant";
+
+/// What the disk says about a staged file. Anything that changes it changes this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp([i64; 7]);
+
+impl Stamp {
+    fn of(p: &Path) -> std::io::Result<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(p)?;
+        Ok(Stamp([
+            m.dev() as i64,
+            m.ino() as i64,
+            m.len() as i64,
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ]))
+    }
+}
 
 /// What a commit will do, built from the overlay without touching the vault.
 #[derive(Clone, Debug)]
@@ -35,9 +69,19 @@ pub struct Prepared {
     /// Finder tags and other extended attributes of the files to upload.
     pub tags: HashMap<u64, Attrs>,
     pub local_only: usize,
+    /// What a scheduled upload leaves for later, or for the person to look at.
+    pub waiting: Vec<LeftOut>,
+    /// The files to upload, as they were on the disk when this was made.
+    stamps: HashMap<u64, Stamp>,
 }
 
 impl Prepared {
+    /// How many of `waiting` were being saved just now, so that it makes sense to try again soon.
+    pub fn being_saved(&self) -> usize {
+        let l = self.waiting.iter();
+        l.filter(|w| w.reason == WAITS_SAVING).count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty() && self.puts.is_empty()
     }
@@ -116,13 +160,128 @@ impl Binding {
         self.add(format!("dest {path} = {id}").as_bytes());
     }
 
+    /// The staged bytes of `r`: whoever changes them, the approval is for others.
+    fn contents(&mut self, st: &State, r: &Row, stamps: &mut HashMap<u64, Stamp>) -> Result<()> {
+        if r.kind == Kind::File {
+            let s = Stamp::of(&st.ov.data_path(r.key))?;
+            self.add(format!("bytes {:?}", s.0).as_bytes());
+            stamps.insert(r.key, s);
+        }
+        Ok(())
+    }
+
     fn token(&self) -> u64 {
         let h = locktight_core::crypto::sha512(&self.0);
         u64::from_le_bytes(h[..8].try_into().unwrap())
     }
 }
 
+/// Staged rows that a commit leaves out, and deletions that it does not carry out.
+#[derive(Default)]
+struct Out {
+    rows: HashSet<u64>,
+    kept: HashSet<u64>,
+}
+
+/// The rows by where they are in the merged view, or were when they were deleted.
+struct Places<'a> {
+    st: &'a State,
+    rows: &'a [Row],
+    /// The item that the vault has where a row goes (looked up once).
+    there: HashMap<u64, NodeRow>,
+}
+
+impl<'a> Places<'a> {
+    fn new(st: &'a State, rows: &'a [Row]) -> Result<Places<'a>> {
+        let mut there = HashMap::new();
+        for r in rows.iter().filter(|r| !r.deleted) {
+            if let Some(n) = st.vault_item_at(r)? {
+                there.insert(r.key, n);
+            }
+        }
+        Ok(Places { st, rows, there })
+    }
+
+    /// The file or folder in the vault that `r` takes the place of (not one that was moved away).
+    fn replaced(&self, r: &Row) -> Option<&NodeRow> {
+        let n = self.there.get(&r.key)?;
+        let moved = |x: &Row| !x.deleted;
+        (!self.st.ov.get(n.node_id as u64).is_some_and(moved)).then_some(n)
+    }
+
+    /// `rows` and everything that cannot go without them.
+    fn close(&self, rows: HashSet<u64>) -> Result<Out> {
+        let mut out = Out {
+            rows,
+            kept: HashSet::new(),
+        };
+        while !out.rows.is_empty() && self.grow(&mut out)? {}
+        Ok(out)
+    }
+
+    fn grow(&self, out: &mut Out) -> Result<bool> {
+        let before = (out.rows.len(), out.kept.len());
+        // Where the items that are left out would be, and the folders that these are in.
+        let mut places: HashSet<(u64, String)> = HashSet::new();
+        let mut paths: HashSet<String> = HashSet::new();
+        for k in &out.rows {
+            let mut at = *k;
+            while let Some(v) = self.st.view(at)
+                && let Some(p) = v.parent()
+                && places.insert((p, v.name().to_string()))
+            {
+                at = p;
+            }
+            let path = self.st.path_of(*k).unwrap_or_default();
+            for (i, _) in path.match_indices('/').skip(1) {
+                paths.insert(path[..i].to_string());
+            }
+            paths.insert(path);
+        }
+        for r in self.rows.iter().filter(|r| r.deleted && r.is_base()) {
+            // What it would replace stays.
+            if places.contains(&(r.parent, r.name.clone()))
+                || paths.contains(&self.st.cat.path_of(r.key as i64).unwrap_or_default())
+            {
+                out.kept.insert(r.key);
+            }
+        }
+        for r in self.rows.iter().filter(|r| !r.deleted) {
+            if out.rows.contains(&r.key) {
+                continue;
+            }
+            let mut at = r.parent;
+            let inside = loop {
+                if out.rows.contains(&at) {
+                    break true;
+                }
+                match self.st.view(at).and_then(|v| v.parent()) {
+                    Some(p) => at = p,
+                    None => break false,
+                }
+            };
+            // Does what is in its place stay there after all?
+            let taken = self.there.get(&r.key).is_some_and(|n| {
+                let both = !r.is_base() && r.kind == Kind::Dir && n.is_dir();
+                let k = n.node_id as u64;
+                !both && (out.kept.contains(&k) || out.rows.contains(&k))
+            });
+            if inside || taken {
+                out.rows.insert(r.key);
+            }
+        }
+        Ok(before != (out.rows.len(), out.kept.len()))
+    }
+}
+
+/// What an upload that a person looks at first would do now.
 pub fn prepare(st: &State) -> Result<Prepared> {
+    prepare_for(st, None)
+}
+
+/// With `quiet`, what an upload does that nobody looks at. Files that changed less than that ago
+/// are left out, and so are those that are not complete or would become empty.
+pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
     let mut changes = ChangeSet::new("commit staged Finder changes");
     let mut detach = Vec::new();
     let mut deletes = Vec::new();
@@ -131,36 +290,97 @@ pub fn prepare(st: &State) -> Result<Prepared> {
     let mut puts = Vec::new();
     let mut covered = Vec::new();
     let mut local_only = 0usize;
-    let mut meta_changes = 0usize;
     let mut rows: Vec<_> = st.ov.rows().cloned().collect();
     rows.sort_by_key(|r| r.key);
     let mut bind = Binding::new(st)?;
+    if quiet.is_some() {
+        bind.add(b"scheduled");
+    }
     let moved_or_listed: HashSet<i64> = rows
         .iter()
         .filter(|r| r.is_base())
         .map(|r| r.key as i64)
         .collect();
-    // Where held items are. What the vault has there stays.
-    let mut held_paths: Vec<String> = Vec::new();
-    for (key, why) in st.ov.incomplete() {
-        let Some(r) = st.ov.get(*key).filter(|r| !r.deleted) else {
-            continue;
+    let places = Places::new(st, &rows)?;
+    let path_of = |r: &Row| st.path_of(r.key).unwrap_or_else(|| format!("/{}", r.name));
+    let mut left: HashSet<u64> = HashSet::new();
+    // In the order of the keys, so that the same state gives the same token.
+    for r in rows.iter().filter(|r| !r.deleted) {
+        let why = match st.ov.incomplete().get(&r.key) {
+            Some(why) => why.clone(),
+            // Found before an upload, too (`State::hold_conflicts`); this makes sure of it.
+            None if places.there.contains_key(&r.key) && st.conflicts_with(r)?.is_some() => {
+                HELD_CONFLICT.into()
+            }
+            None => continue,
         };
-        let path = st.path_of(*key).unwrap_or_else(|| format!("/{}", r.name));
         bind.add(b"incomplete");
         bind.row(r);
         changes.incomplete.push(LeftOut {
-            path: path.clone(),
-            reason: why.clone(),
+            path: path_of(r),
+            reason: why,
         });
-        held_paths.push(path);
+        left.insert(r.key);
     }
-    let covers = |folder: &str, p: &str| {
-        p == folder || p.strip_prefix(folder).is_some_and(|x| x.starts_with('/'))
+    let mut waiting = Vec::new();
+    let mut unsure = Vec::new();
+    let mut emptied = Vec::new();
+    for r in rows.iter().filter(|r| r.staged && !r.deleted) {
+        if left.contains(&r.key) || st.in_held_folder(r.key) || st.local_only(r.key) {
+            continue;
+        }
+        let had = match r.is_base() {
+            true => st.cat.node(r.key as i64)?.map_or(0, |n| n.size_bytes),
+            false => places.replaced(r).map_or(0, |n| n.size_bytes),
+        };
+        let why = if st.ov.being_saved(r.key, quiet.unwrap_or_default()) {
+            WAITS_SAVING
+        } else if r.size == 0 && had > 0 {
+            WAITS_EMPTY
+        } else if r.size > 0 && st.ov.unfinished(r.key) {
+            WAITS_UNFINISHED
+        } else {
+            continue;
+        };
+        if quiet.is_none() {
+            if r.size == 0 && had > 0 {
+                emptied.push(format!("{} ({had} bytes in the vault now)", path_of(r)));
+            } else {
+                unsure.push(path_of(r));
+            }
+            continue;
+        }
+        bind.add(format!("waits {}", r.key).as_bytes());
+        waiting.push(LeftOut {
+            path: path_of(r),
+            reason: why.into(),
+        });
+        left.insert(r.key);
+    }
+    let some = |l: &[String]| match l.len() {
+        n if n > 5 => format!("{} and {} more", l[..5].join(", "), n - 5),
+        _ => l.join(", "),
     };
-    for r in rows {
-        let held = st.ov.incomplete().contains_key(&r.key);
-        if !r.deleted && ((held && !r.is_base()) || st.in_held_folder(r.key)) {
+    if !emptied.is_empty() {
+        changes
+            .notes
+            .push(format!("these files become empty: {}", some(&emptied)));
+    }
+    if !unsure.is_empty() {
+        changes.notes.push(format!(
+            "these files may still be being saved, so make sure that they are complete: {}",
+            some(&unsure)
+        ));
+    }
+    let chosen = left.clone();
+    let out = places.close(left)?;
+    let mut stamps = HashMap::new();
+    let mut with_them = Vec::new();
+    for r in &rows {
+        if !r.deleted && out.rows.contains(&r.key) {
+            if !chosen.contains(&r.key) && !st.in_held_folder(r.key) && !st.local_only(r.key) {
+                with_them.push(path_of(r));
+            }
             continue;
         }
         let fin = if r.deleted { None } else { st.path_of(r.key) };
@@ -169,14 +389,20 @@ pub fn prepare(st: &State) -> Result<Prepared> {
             // Clutter is not part of the commit, and Finder writes it whenever it shows a
             // folder, so it does not make a preview stale either. What a companion file says
             // about its item is bound below.
-            if fin.is_none() || local {
-                local_only += (local && st.described_by(&r).is_none()) as usize;
+            let Some(fin) = fin.filter(|_| !local) else {
+                local_only += (local && st.described_by(r).is_none()) as usize;
                 continue;
-            }
-            bind.row(&r);
-            let fin = fin.unwrap();
+            };
+            bind.row(r);
+            // A new item where the vault already has one (for example a file another Mac added
+            // since this was staged) replaces it: say so.
+            let existing = places.replaced(r);
+            bind.destination(&fin, existing);
             match r.kind {
                 Kind::Dir => {
+                    if let Some(n) = existing.filter(|n| !n.is_dir()) {
+                        give_way(st, n, &moved_or_listed, &mut deletes, &mut changes)?;
+                    }
                     covered.push((r.key, r.version, Some(fin.clone())));
                     placed.push((
                         depth(&fin),
@@ -185,14 +411,18 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                             mtime: r.mtime.0,
                         },
                     ));
-                    changes.dirs_created.push(fin.clone());
+                    changes.dirs_created.push(fin);
                 }
                 Kind::File | Kind::Symlink => {
-                    // A new item where the vault already has one (for example a file another
-                    // Mac added since this was staged) replaces it: say so.
-                    let existing = st.cat.resolve(&fin)?.filter(|n| n.deleted_at.is_none());
-                    bind.destination(&fin, existing.as_ref());
                     match existing {
+                        Some(n) if n.is_dir() => {
+                            give_way(st, n, &moved_or_listed, &mut deletes, &mut changes)?;
+                            changes.added.push(FileChange {
+                                path: fin.clone(),
+                                size: r.size,
+                                sha512: None,
+                            });
+                        }
                         Some(n) => changes.overwritten.push(Overwrite {
                             path: fin.clone(),
                             old_size: n.size_bytes,
@@ -206,13 +436,14 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                             sha512: None,
                         }),
                     }
+                    bind.contents(st, r, &mut stamps)?;
                     puts.push((r.key, fin.clone()));
                     covered.push((r.key, r.version, Some(fin)));
                 }
             }
             continue;
         }
-        bind.row(&r);
+        bind.row(r);
         let node = st
             .cat
             .node(r.key as i64)?
@@ -220,38 +451,38 @@ pub fn prepare(st: &State) -> Result<Prepared> {
             .ok_or_else(|| Error::NotFound(format!("staged item {} is gone", r.name)))?;
         let base_path = st.cat.path_of(node.node_id)?;
         bind.destination(&base_path, Some(&node));
-        if fin.is_none() && held_paths.iter().any(|p| covers(&base_path, p)) {
+        if out.kept.contains(&r.key) {
+            // The new folder in its place becomes one with it, so it is not deleted any more. With
+            // its row left, it would hide what is held in there.
+            let one = |x: &Row| {
+                !x.deleted
+                    && !x.is_base()
+                    && x.kind == Kind::Dir
+                    && (x.parent, &x.name) == (r.parent, &r.name)
+                    && !out.rows.contains(&x.key)
+            };
+            if node.is_dir() && rows.iter().any(one) {
+                covered.push((r.key, r.version, None));
+                continue;
+            }
             changes.notes.push(format!(
-                "{base_path} stays in the vault, because the file that replaces it is held back"
+                "{base_path} stays in the vault, because what replaces it is not uploaded yet"
             ));
             continue;
         }
-        if fin.is_none() || local {
-            deletes.push(CatalogOp::Delete { node: node.node_id });
-            for (path, n) in st.cat.subtree(node.node_id, false)? {
-                if n.node_type != locktight_core::catalog::NodeType::Dir
-                    && (n.node_id == node.node_id || !moved_or_listed.contains(&n.node_id))
-                {
-                    changes.deleted.push(FileChange {
-                        path,
-                        size: n.size_bytes,
-                        sha512: hex_sha(&n.sha512),
-                    });
-                }
-            }
-            if node.node_type == locktight_core::catalog::NodeType::Dir {
-                changes
-                    .notes
-                    .push(format!("folder {base_path} will be removed"));
-            }
+        let Some(fin) = fin.filter(|_| !local) else {
+            give_way(st, &node, &moved_or_listed, &mut deletes, &mut changes)?;
             covered.push((r.key, r.version, None));
             continue;
-        }
-        let fin = fin.unwrap();
+        };
         let moved = Some(r.parent as i64) != node.parent_id || r.name != node.name;
         if moved {
-            let occupant = st.cat.resolve(&fin)?.filter(|n| n.deleted_at.is_none());
-            bind.destination(&fin, occupant.as_ref());
+            let occupant = places.replaced(r);
+            bind.destination(&fin, occupant);
+            if let Some(n) = occupant.filter(|n| st.ov.get(n.node_id as u64).is_none()) {
+                // The person chose that.
+                give_way(st, n, &moved_or_listed, &mut deletes, &mut changes)?;
+            }
             detach.push(CatalogOp::Detach { node: node.node_id });
             let (pp, name) = split(&fin);
             placed.push((
@@ -267,9 +498,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                 to: fin.clone(),
             });
         }
-        if held {
-            // Its new name or place is published, its contents are not.
-        } else if r.staged {
+        if r.staged {
             changes.overwritten.push(Overwrite {
                 path: fin.clone(),
                 old_size: node.size_bytes,
@@ -277,6 +506,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                 old_sha512: hex_sha(&node.sha512),
                 new_sha512: None,
             });
+            bind.contents(st, r, &mut stamps)?;
             puts.push((r.key, fin.clone()));
         } else {
             let mode = (r.mode & 0o7777 != node.mode & 0o7777).then_some(r.mode & 0o7777);
@@ -287,17 +517,23 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                     mode,
                     mtime,
                 });
-                meta_changes += 1;
+                changes.meta_changed.push(MetaChange {
+                    path: fin.clone(),
+                    folder: node.is_dir(),
+                    old_mode: node.mode & 0o7777,
+                    new_mode: r.mode & 0o7777,
+                    old_mtime: node.mtime,
+                    new_mtime: r.mtime.0,
+                });
             }
         }
-        if !held {
-            covered.push((r.key, r.version, Some(fin)));
-        }
+        covered.push((r.key, r.version, Some(fin)));
     }
-    if meta_changes > 0 {
-        changes
-            .notes
-            .push(format!("{meta_changes} items get new dates or permissions"));
+    if !with_them.is_empty() {
+        changes.notes.push(format!(
+            "these changes wait too, because they need the place of something that is left out: {}",
+            some(&with_them)
+        ));
     }
     if local_only > 0 {
         changes.notes.push(format!(
@@ -312,9 +548,12 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         let Some(path) = st.path_of(c.key) else {
             continue;
         };
-        let new = c.key >= crate::ino::OVERLAY_BASE;
-        if (new && st.ov.incomplete().contains_key(&c.key)) || st.in_held_folder(c.key) {
-            continue;
+        let mut at = Some(c.key);
+        while let Some(k) = at.filter(|k| !out.rows.contains(k)) {
+            at = st.view(k).and_then(|v| v.parent());
+        }
+        if at.is_some() {
+            continue; // it, or a folder that it is in, is left out
         }
         bind.add(b"tags");
         bind.add(path.as_bytes());
@@ -323,7 +562,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
             tags.insert(c.key, c.attrs.clone());
             continue;
         }
-        if !new {
+        if c.key < OVERLAY_BASE {
             changes.attrs_changed.push(path.clone());
         }
         retag.push(CatalogOp::SetAttrs {
@@ -348,7 +587,44 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         covered,
         tags,
         local_only,
+        waiting,
+        stamps,
     })
+}
+
+/// Vault item `n` is deleted (and can be restored until the next Clean Up).
+fn give_way(
+    st: &State,
+    n: &NodeRow,
+    moved_or_listed: &HashSet<i64>,
+    deletes: &mut Vec<CatalogOp>,
+    changes: &mut ChangeSet,
+) -> Result<()> {
+    deletes.push(CatalogOp::Delete { node: n.node_id });
+    // Folders come before what is in them.
+    let mut elsewhere = HashSet::new();
+    for (path, x) in st.cat.subtree(n.node_id, false)? {
+        let with_folder = x.parent_id.is_some_and(|p| elsewhere.contains(&p));
+        if x.node_id != n.node_id && (with_folder || moved_or_listed.contains(&x.node_id)) {
+            let row = st.ov.get(x.node_id as u64);
+            // It was moved away or is deleted by itself, and everything in it with it.
+            if with_folder || row.is_some_and(|r| r.deleted || Some(r.parent as i64) != x.parent_id)
+            {
+                elsewhere.insert(x.node_id);
+            }
+            continue;
+        }
+        if x.is_dir() {
+            changes.dirs_deleted.push(path);
+        } else {
+            changes.deleted.push(FileChange {
+                path,
+                size: x.size_bytes,
+                sha512: hex_sha(&x.sha512),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Clone staged files (and create symlinks) into `work` with the right dates and permissions,
@@ -367,7 +643,14 @@ pub fn stage_files(st: &State, p: &Prepared, work: &Path) -> Result<Vec<(PathBuf
                 std::os::unix::fs::symlink(r.target.clone().unwrap_or_default(), &local)?;
             }
             _ => {
-                std::fs::copy(st.ov.data_path(*key), &local)?; // clonefile on APFS
+                let from = st.ov.data_path(*key);
+                std::fs::copy(&from, &local)?; // clonefile on APFS
+                // The copy is what goes up. It has the bytes that were looked at, or none.
+                if p.stamps.get(key) != Some(&Stamp::of(&from)?) {
+                    return Err(Error::Stale(format!(
+                        "{path} changed on this Mac just now; review the changes again"
+                    )));
+                }
                 let f = std::fs::File::options().write(true).open(&local)?;
                 let len = f.metadata()?.len();
                 if len < r.size {

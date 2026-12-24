@@ -151,6 +151,8 @@ final class IntegrationTests: XCTestCase {
             XCTAssertTrue(d.lockAtOnce(socketPath: socket, within: 15))
             XCTAssertLessThan(-start.timeIntervalSinceNow, 15)
             XCTAssertNil(VaultProcess(pid: pid))
+            // The volume is a separate question.
+            XCTAssertEqual(VaultVolume.isListed(at: mnt.path), false)
             XCTAssertFalse(Self.mounted(mnt))
         }
 
@@ -163,6 +165,16 @@ final class IntegrationTests: XCTestCase {
             XCTAssertNil(VaultProcess(pid: pid))
             guard case .exited(let status, _) = try await events.next() else { return XCTFail("no exit reported") }
             XCTAssertEqual(status, MountDaemon.endedToLockStatus)
+            // Nothing could unmount it: the app says so, and the next unlock removes it.
+            XCTAssertEqual(VaultVolume.isListed(at: mnt.path), true)
+            let (next, log) = try startDaemon(secrets: pass, vault: v)
+            let first = try await log.next()
+            guard case .mounted = first else { return XCTFail("the volume that was left was not replaced: \(first)") }
+            XCTAssertEqual(VaultVolume.isListed(at: mnt.path), true)
+            next.closeStdin()
+            guard case .unmounted = try await log.next(), case .exited(0, _) = try await log.next()
+            else { return XCTFail("did not lock") }
+            XCTAssertEqual(VaultVolume.isListed(at: mnt.path), false)
         }
 
         // While it is still being unlocked there is no socket to ask.
@@ -180,7 +192,7 @@ final class IntegrationTests: XCTestCase {
                   let process = VaultProcess(pid: pid) else { return XCTFail("not mounted") }
             kill(pid, SIGSTOP)
             XCTAssertFalse(VaultLock.atOnce(socketPath: socket, process: process, within: 1))
-            XCTAssertTrue(process.isRunning)
+            XCTAssertEqual(process.state, .running)
             kill(pid, SIGCONT)
             // The app asks again when the Mac wakes.
             XCTAssertTrue(VaultLock.atOnce(socketPath: socket, process: process, within: 14))

@@ -7,9 +7,15 @@ import SwiftUI
 /// Deleted files and folders that can still be restored, until Clean Up removes them for good.
 struct DeletedView: View {
     @Environment(AppModel.self) private var model
-    @State private var items: [DeletedItem] = []
-    @State private var loaded = false
+    @State private var items: [DeletedItem]
+    @State private var loaded: Bool
     @State private var restoring: String?
+
+    /// `sample` is for pictures of the page. The real list comes from the vault.
+    init(sample: [DeletedItem] = []) {
+        _items = State(initialValue: sample)
+        _loaded = State(initialValue: !sample.isEmpty)
+    }
 
     var body: some View {
         Page(.deleted, scrolls: false, subtitle: "Deleted files and folders can be restored until Clean Up removes them for good. Until then they still use space on Drive.") {
@@ -53,13 +59,20 @@ struct DeletedView: View {
                 Text(it.name).lineLimit(1).truncationMode(.middle)
                 Text(detail(it)).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
+                if let f = it.restoreFirst {
+                    Text("The folder \(f.path) is deleted too (\(f.date.formatted(.relative(presentation: .named)))). Restore that folder first, or restore this into the top folder.")
+                        .font(.caption).foregroundStyle(Tint.peach.base)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer()
-            if restoring == it.path {
+            if restoring == it.id {
                 ProgressView().controlSize(.small)
             } else {
-                Button("Restore") { Task { await restore(it) } }
-                    .disabled(restoring != nil || model.jobRunning)
+                Button(it.restoreFirst == nil ? "Restore" : "Restore into Top Folder") {
+                    Task { await restore(it) }
+                }
+                .disabled(restoring != nil || model.jobRunning)
             }
         }
         .padding(.vertical, 2)
@@ -85,17 +98,18 @@ struct DeletedView: View {
 
     func restore(_ it: DeletedItem) async {
         guard let c = model.control else { return }
-        restoring = it.path
+        restoring = it.id
         defer { restoring = nil }
+        let toTop = it.restoreFirst != nil
         do {
-            let r = try await c.send(.restore(it.path), as: RestoreReply.self, timeout: 300)
-            model.show(r.restored == it.path
-                ? "Restored \(it.name)."
-                : "Restored as \(r.restored): something else now has the old name.")
+            let r = try await c.send(.restore(it, toTop: toTop), as: RestoreReply.self, timeout: 300)
+            model.show(it.said(restoredAt: r.restored, toTop: toTop))
             await load()
             await model.poll()
             Task { await model.refreshStorage() }
         } catch {
+            // The list may be an old one: show what there is now.
+            await load()
             model.show(error)
         }
     }
@@ -215,6 +229,17 @@ struct CleanupView: View {
                         }
                         if p.changes.purged.count > 100 {
                             Text("… and \(p.changes.purged.count - 100) more").foregroundStyle(.secondary)
+                        }
+                        ForEach(p.changes.dirsPurged.prefix(100), id: \.self) { path in
+                            HStack {
+                                Text(path).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text("folder").foregroundStyle(.secondary)
+                            }
+                            .font(.callout)
+                        }
+                        if p.changes.dirsPurged.count > 100 {
+                            Text("… and \(p.changes.dirsPurged.count - 100) more folders").foregroundStyle(.secondary)
                         }
                     }
                     .padding(10)
@@ -774,6 +799,8 @@ struct DeleteVaultSheet: View {
                 ? "Every file of \(vault.titleWithId) moves to your Google Drive trash. Google keeps trashed files for 30 days, then deletes them for good. This Mac forgets the vault, and other Macs can no longer open it."
                 : "Every file of \(vault.titleWithId) in \(vault.backendLabel) moves to the trash, and this Mac forgets the vault.")
                 .fixedSize(horizontal: false, vertical: true)
+            Text("Finder changes that you did not upload are not part of that. If there are any, LockTight shows them first and deletes nothing yet.")
+                .fixedSize(horizontal: false, vertical: true)
             Text("LockTight locks first. Type **\(vault.shortId)** and your passphrase to confirm.")
                 .fixedSize(horizontal: false, vertical: true)
             TextField(vault.shortId, text: $typed)
@@ -786,21 +813,75 @@ struct DeleteVaultSheet: View {
                 Button("Delete Vault", role: .destructive) {
                     let p = passphrase
                     shown = false
-                    Task {
-                        do {
-                            try await model.deleteVault(passphrase: p)
-                            model.show(vault.backend == "drive"
-                                ? "Vault deleted. Its files are in your Google Drive trash for 30 days."
-                                : "Vault deleted. Its files are in the trash.")
-                        } catch {
-                            model.show(error)
-                        }
-                    }
+                    Task { await model.deleteVault(vault, passphrase: p) }
                 }
                 .disabled(typed.trimmingCharacters(in: .whitespaces) != vault.shortId || passphrase.isEmpty)
             }
         }
         .padding(22)
         .frame(width: 460)
+    }
+}
+
+/// Delete Vault found Finder changes that are nowhere else. Nothing is deleted yet.
+struct UnsentChangesSheet: View {
+    @Environment(AppModel.self) private var model
+    let question: AppModel.DeleteQuestion
+
+    private var unsent: UnsentReply { question.unsent }
+    private var hasFiles: Bool { unsent.items.contains { ["new", "edited", "unnamed", "new_folder", "new_link"].contains($0.what) } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                TintIcon(symbol: "exclamationmark.triangle.fill", tint: .peach, size: 30)
+                Text("Some changes are only on this Mac").font(.title3.weight(.semibold))
+            }
+            Text("Nothing was deleted yet. These Finder changes were never uploaded to \(question.vault.titleWithId). Deleting the vault removes them for good. They do not go to the trash.")
+                .fixedSize(horizontal: false, vertical: true)
+            if !unsent.items.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(unsent.items.prefix(200).enumerated()), id: \.offset) { _, i in
+                            Text(i.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if unsent.items.count > 200 {
+                            Text("and \(unsent.items.count - 200) more").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 220)
+            }
+            if unsent.unfinishedUpload {
+                Text("An upload also stopped before it was finished. To keep it, cancel, unlock the vault and choose Resume Upload.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Button("Cancel") { model.deleteQuestion = nil }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Discard and Delete Vault", role: .destructive) { go(.discard) }
+                if hasFiles {
+                    Button("Save to a Folder, Then Delete…") { save() }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
+    }
+
+    private func save() {
+        let p = NSSavePanel()
+        p.message = "LockTight makes this folder and copies the files into it. It deletes the vault only after every copy was checked."
+        p.nameFieldStringValue = "Unsent changes from \(question.vault.shortId)"
+        p.prompt = "Save and Delete Vault"
+        if p.runModal() == .OK, let url = p.url { go(.save(url)) }
+    }
+
+    private func go(_ choice: AppModel.UnsentChoice) {
+        let q = question
+        model.deleteQuestion = nil
+        Task { await model.deleteVault(q.vault, passphrase: q.passphrase, unsent: choice) }
     }
 }

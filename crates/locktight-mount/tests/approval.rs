@@ -13,7 +13,7 @@ use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
 use locktight_mount::commit;
 use locktight_mount::fs::MountFs;
-use locktight_mount::mount::{MountOptions, build_fs, commit_staged};
+use locktight_mount::mount::{MountOptions, build_fs, commit_staged, preview_for};
 use nfsserve::nfs::{filename3, sattr3};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,7 +187,11 @@ async fn a_stale_preview_writes_nothing_and_the_fresh_one_names_the_replacement(
         "a stale preview wrote something"
     );
 
-    // The fresh preview says the new file replaces B's.
+    // The new file would replace B's, so it waits until the person says so.
+    let fresh = commit::prepare(&fs.st.lock().unwrap()).unwrap();
+    assert_eq!(fresh.changes.incomplete.len(), 1);
+    assert!(fresh.is_empty(), "{:?}", fresh.changes);
+    fs.keep_incomplete("/docs/new.txt").unwrap();
     let fresh = commit::prepare(&fs.st.lock().unwrap()).unwrap();
     assert!(fresh.changes.added.is_empty(), "{:?}", fresh.changes.added);
     let over: Vec<(&str, u64, u64)> = fresh
@@ -241,7 +245,7 @@ async fn a_scheduled_upload_over_its_limit_is_refused_before_writing() {
     let docs = ino(&fs, "/docs").await;
     fs.op_remove(docs, &n("a.txt")).await.unwrap();
     fs.op_remove(docs, &n("b.txt")).await.unwrap();
-    let prep = commit::prepare(&fs.st.lock().unwrap()).unwrap();
+    let prep = preview_for(&fs, true).unwrap();
     assert_eq!(prep.changes.deleted.len(), 2);
     let before = fx.listing().await;
     let work = root.join("work");

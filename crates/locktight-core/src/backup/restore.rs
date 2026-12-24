@@ -2,7 +2,7 @@
 //! a new Mac with nothing set up, and on this Mac (which can never open a backup by itself).
 
 use super::db::{FileRec, PieceRec};
-use super::key::BackupKey;
+use super::key::{BackupKey, local_date};
 use super::{
     RemoteSettings, VersionIndex, decode_index, envelope_from, open_settings, run_aad, run_keyring,
     settings_name, signer_from,
@@ -42,6 +42,18 @@ pub struct RestoreReport {
     pub problems: Vec<String>,
     /// Items written under another name, because the disk sees two names as the same.
     pub renamed: Vec<crate::preflight::Rename>,
+    /// Paths that were asked for and are not in this version (only with [`RestoreOptions::partial`]).
+    pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RestoreOptions {
+    /// What to restore: files, or folders with everything in them. Everything if empty.
+    pub paths: Vec<String>,
+    /// Replace files that exist at the destination.
+    pub overwrite: bool,
+    /// Restore what there is, although some of `paths` are not in the version.
+    pub partial: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +94,7 @@ impl Source {
         let kem = key.kem_secret();
         let public = kem.public();
         let policy = RetryPolicy::default();
-        retry(&policy, "open the backup folder", || backend.prepare()).await?;
+        // Not prepared first: that would make a folder where there is no backup.
         let listing = retry(&policy, "list the backup folder", || backend.list()).await?;
         let sname = settings_name(&public);
         if !listing.iter().any(|o| o.name == sname) {
@@ -181,31 +193,47 @@ impl Source {
         out
     }
 
+    /// The version `sel` means, by its place among all that are there. If that one cannot be
+    /// opened, no other one is taken for it: the person decides which to restore instead.
     async fn pick(&self, sel: VersionSel) -> Result<VersionIndex> {
-        if let VersionSel::Number(n) = sel {
-            return self.open_version(n).await;
-        }
-        let want = if sel == VersionSel::Latest { 0 } else { 1 };
-        let mut good = 0;
-        let mut problems = Vec::new();
-        for n in self.versions.keys().rev() {
-            match self.open_version(*n).await {
-                Ok(idx) => {
-                    if good == want {
-                        return Ok(idx);
-                    }
-                    good += 1;
-                }
-                Err(e) => problems.push(format!("version {n}: {e}")),
+        let (n, called) = match sel {
+            VersionSel::Number(n) => return self.open_version(n).await,
+            VersionSel::Latest => (self.versions.keys().next_back(), "latest"),
+            VersionSel::Previous => (self.versions.keys().rev().nth(1), "previous"),
+        };
+        let Some(&n) = n else {
+            return Err(Error::NotFound(match self.versions.keys().next() {
+                Some(only) => format!("no previous version: only version {only} is there"),
+                None => "this backup has no versions yet".into(),
+            }));
+        };
+        let why = match self.open_version(n).await {
+            Ok(idx) => return Ok(idx),
+            // These say nothing about the version.
+            Err(
+                e @ (Error::Network(_)
+                | Error::Transient(_)
+                | Error::SignedOut
+                | Error::Auth(_)
+                | Error::ApiOff),
+            ) => return Err(e),
+            Err(e) => e,
+        };
+        let mut older = Vec::new();
+        for v in self.versions.range(..n).rev().map(|(v, _)| *v) {
+            if let Ok(idx) = self.open_version(v).await {
+                older.push(format!("{v} ({})", local_date(idx.created_at)));
             }
         }
-        Err(Error::NotFound(format!(
-            "no {} version that opens{}",
-            if want == 0 { "latest" } else { "previous" },
-            if problems.is_empty() {
-                String::new()
+        Err(Error::Integrity(format!(
+            "the {called} backup, version {n}, cannot be opened ({why}). Nothing was restored. {}",
+            if older.is_empty() {
+                "No older version can be opened either".into()
             } else {
-                format!(" ({})", problems.join("; "))
+                format!(
+                    "Older versions that can be asked for by number: {}",
+                    older.join(", ")
+                )
             }
         )))
     }
@@ -281,6 +309,21 @@ impl Source {
         paths: &[String],
         overwrite: bool,
     ) -> Result<RestoreReport> {
+        let opts = RestoreOptions {
+            paths: paths.to_vec(),
+            overwrite,
+            partial: false,
+        };
+        self.restore_with(sel, dest, &opts).await
+    }
+
+    pub async fn restore_with(
+        &self,
+        sel: VersionSel,
+        dest: &Path,
+        opts: &RestoreOptions,
+    ) -> Result<RestoreReport> {
+        let overwrite = opts.overwrite;
         let _awake = crate::power::stay_awake();
         let p = self.progress.clone();
         p.set_phase("opening the backup");
@@ -290,19 +333,44 @@ impl Source {
             created_at: idx.created_at,
             ..Default::default()
         };
-        let wanted = |path: &str| {
-            paths.is_empty()
-                || paths.iter().any(|q| {
-                    let q = q.trim_matches('/');
-                    path == q || path.starts_with(&format!("{q}/"))
-                })
+        // Every path must be in the version before anything is written: one that is not there may
+        // be the file that matters.
+        let mut paths: Vec<&str> = Vec::new();
+        for q in &opts.paths {
+            let q = match q.trim_matches('/') {
+                "" => q.as_str(), // named as it was given; nothing is called that
+                t => t,
+            };
+            if !paths.contains(&q) {
+                paths.push(q);
+            }
+        }
+        let is_in = |path: &str, q: &str| {
+            path.strip_prefix(q)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
+        let (paths, missing): (Vec<&str>, Vec<&str>) = paths
+            .into_iter()
+            .partition(|q| idx.files.iter().any(|f| is_in(&f.path, q)));
+        if !missing.is_empty() && (!opts.partial || paths.is_empty()) {
+            return Err(Error::NotFound(format!(
+                "version {} has nothing at {}. Nothing was restored{}",
+                idx.version,
+                missing.join(", "),
+                if paths.is_empty() {
+                    ""
+                } else {
+                    ". Add --partial to restore the rest"
+                }
+            )));
+        }
+        rep.missing = missing.iter().map(|q| q.to_string()).collect();
+        let wanted = |path: &str| opts.paths.is_empty() || paths.iter().any(|q| is_in(path, q));
         let mut sel_files: Vec<&FileRec> = idx.files.iter().filter(|f| wanted(&f.path)).collect();
         if sel_files.is_empty() {
             return Err(Error::NotFound(format!(
-                "nothing in version {} matches {}",
-                idx.version,
-                paths.join(", ")
+                "version {} has no files in it",
+                idx.version
             )));
         }
         // Everything below `dest` is opened without following links (see `safe_write`).

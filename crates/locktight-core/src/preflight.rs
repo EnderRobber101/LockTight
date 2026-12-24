@@ -39,6 +39,59 @@ pub struct LeftOut {
     pub reason: String,
 }
 
+/// The first `limit` of `items` as a list, with the number of the others.
+pub fn some_of(items: &[String], limit: usize) -> String {
+    let mut t = items[..items.len().min(limit)].join(", ");
+    if items.len() > limit {
+        t += &format!(" and {} more", items.len() - limit);
+    }
+    t
+}
+
+/// Something that an upload passes over because of its name or kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Skipped {
+    pub path: String,
+    /// A folder, so nothing inside it is uploaded either.
+    pub folder: bool,
+    pub reason: String,
+}
+
+/// An item whose contents stay as they are, while its permissions or its date change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct MetaChange {
+    pub path: String,
+    pub folder: bool,
+    pub old_mode: u32,
+    pub new_mode: u32,
+    /// Unix seconds.
+    pub old_mtime: i64,
+    pub new_mtime: i64,
+}
+
+impl MetaChange {
+    /// "permissions 644 → 755, date 2020-09-13 → 2021-01-07".
+    fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if self.old_mode != self.new_mode {
+            parts.push(format!(
+                "permissions {:03o} → {:03o}",
+                self.old_mode, self.new_mode
+            ));
+        }
+        if self.old_mtime != self.new_mtime {
+            let day = |t| crate::backup::key::local_date(t);
+            let (old, new) = (day(self.old_mtime), day(self.new_mtime));
+            parts.push(if old == new {
+                "another time on the same day".into()
+            } else {
+                format!("date {old} → {new}")
+            });
+        }
+        parts.join(", ")
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct ChangeSet {
     pub operation: String,
@@ -49,9 +102,27 @@ pub struct ChangeSet {
     pub purged: Vec<FileChange>,
     pub unchanged: Vec<String>,
     pub dirs_created: Vec<String>,
+    /// Folders that are deleted, each one by itself.
+    #[serde(default)]
+    pub dirs_deleted: Vec<String>,
+    /// Folders that are removed for good.
+    #[serde(default)]
+    pub dirs_purged: Vec<String>,
+    /// Deleted files that come back, at the place that they get.
+    #[serde(default)]
+    pub restored: Vec<FileChange>,
+    /// Deleted folders that come back.
+    #[serde(default)]
+    pub dirs_restored: Vec<String>,
     /// Same contents, but different Finder tags or other extended attributes.
     #[serde(default)]
     pub attrs_changed: Vec<String>,
+    /// Same contents, but other permissions or another date.
+    #[serde(default)]
+    pub meta_changed: Vec<MetaChange>,
+    /// What an upload passes over because of its name or kind.
+    #[serde(default)]
+    pub skipped: Vec<Skipped>,
     /// Files (and folders) that could not be read. The rest is uploaded without them.
     #[serde(default)]
     pub left_out: Vec<LeftOut>,
@@ -101,7 +172,12 @@ impl ChangeSet {
             && self.deleted.is_empty()
             && self.purged.is_empty()
             && self.dirs_created.is_empty()
+            && self.dirs_deleted.is_empty()
+            && self.dirs_purged.is_empty()
+            && self.restored.is_empty()
+            && self.dirs_restored.is_empty()
             && self.attrs_changed.is_empty()
+            && self.meta_changed.is_empty()
             && self.blobs_deleted.is_empty()
             && self.blobs_rewritten.is_empty()
     }
@@ -111,6 +187,16 @@ impl ChangeSet {
         let sz = |v: &[FileChange]| fmt_bytes(v.iter().map(|f| f.size).sum());
         if !self.renamed.is_empty() {
             parts.push(format!("{} renamed or moved", self.renamed.len()));
+        }
+        if !self.restored.is_empty() {
+            parts.push(format!(
+                "{} restored ({})",
+                self.restored.len(),
+                sz(&self.restored)
+            ));
+        }
+        if !self.dirs_restored.is_empty() {
+            parts.push(format!("{} folders restored", self.dirs_restored.len()));
         }
         if !self.added.is_empty() {
             parts.push(format!("{} added ({})", self.added.len(), sz(&self.added)));
@@ -125,6 +211,9 @@ impl ChangeSet {
                 sz(&self.deleted)
             ));
         }
+        if !self.dirs_deleted.is_empty() {
+            parts.push(format!("{} folders deleted", self.dirs_deleted.len()));
+        }
         if !self.purged.is_empty() {
             parts.push(format!(
                 "{} permanently purged ({})",
@@ -132,11 +221,23 @@ impl ChangeSet {
                 sz(&self.purged)
             ));
         }
+        if !self.dirs_purged.is_empty() {
+            parts.push(format!(
+                "{} folders permanently purged",
+                self.dirs_purged.len()
+            ));
+        }
         if !self.dirs_created.is_empty() {
             parts.push(format!("{} folders created", self.dirs_created.len()));
         }
         if !self.attrs_changed.is_empty() {
             parts.push(format!("{} with changed tags", self.attrs_changed.len()));
+        }
+        if !self.meta_changed.is_empty() {
+            parts.push(format!(
+                "{} with changed permissions or date",
+                self.meta_changed.len()
+            ));
         }
         if !self.left_out.is_empty() {
             parts.push(format!("{} left out", self.left_out.len()));
@@ -155,6 +256,9 @@ impl ChangeSet {
         }
         if !self.unchanged.is_empty() {
             parts.push(format!("{} unchanged (skipped)", self.unchanged.len()));
+        }
+        if !self.skipped.is_empty() {
+            parts.push(format!("{} skipped", self.skipped.len()));
         }
         if parts.is_empty() {
             "no changes".into()
@@ -193,6 +297,16 @@ impl ChangeSet {
             limit,
             |r| format!("→ {}  →  {}", r.from, r.to),
         );
+        section(&mut out, "+ Restored", &self.restored, limit, |f| {
+            format!("+ {}  ({})", f.path, fmt_bytes(f.size))
+        });
+        section(
+            &mut out,
+            "+ Folders restored",
+            &self.dirs_restored,
+            limit,
+            |d| format!("+ {d}/"),
+        );
         section(&mut out, "+ Added", &self.added, limit, |f| {
             format!("+ {}  ({})", f.path, fmt_bytes(f.size))
         });
@@ -222,6 +336,13 @@ impl ChangeSet {
         );
         section(
             &mut out,
+            "- Folders deleted (soft, reversible until GC)",
+            &self.dirs_deleted,
+            limit,
+            |d| format!("- {d}/"),
+        );
+        section(
+            &mut out,
             "✗ Permanently purged",
             &self.purged,
             limit,
@@ -233,6 +354,13 @@ impl ChangeSet {
                     short_sha(&f.sha512)
                 )
             },
+        );
+        section(
+            &mut out,
+            "✗ Folders permanently purged",
+            &self.dirs_purged,
+            limit,
+            |d| format!("✗ {d}/"),
         );
         section(
             &mut out,
@@ -250,6 +378,16 @@ impl ChangeSet {
         );
         section(
             &mut out,
+            "Permissions or date changed (the contents are the same)",
+            &self.meta_changed,
+            limit,
+            |m| {
+                let slash = if m.folder { "/" } else { "" };
+                format!("  {}{slash}  ({})", m.path, m.detail())
+            },
+        );
+        section(
+            &mut out,
             "! Left out: LockTight could not read them",
             &self.left_out,
             limit,
@@ -261,6 +399,19 @@ impl ChangeSet {
             &self.incomplete,
             limit,
             |l| format!("! {}  ({})", l.path, l.reason),
+        );
+        section(
+            &mut out,
+            "Not uploaded because of the name or kind",
+            &self.skipped,
+            limit,
+            |s| {
+                if s.folder {
+                    format!("  {}/  (whole folder: {})", s.path, s.reason)
+                } else {
+                    format!("  {}  ({})", s.path, s.reason)
+                }
+            },
         );
         section(
             &mut out,

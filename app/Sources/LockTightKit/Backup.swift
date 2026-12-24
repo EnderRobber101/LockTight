@@ -43,6 +43,41 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     public let needsKeyCheck: Bool
     public let keyCheckDue: Bool
     public let keyCopyInDownloads: String?
+    public let targetProblem: String?
+    public let deletePending: Bool?
+
+    /// What keeps the backup from running where it is.
+    public enum PlaceProblem: Equatable, Sendable {
+        /// An older version saved a path that can mean another folder each time.
+        case uncertain
+        case missing
+        /// The place is there, but nothing of this backup is in it.
+        case empty
+    }
+
+    public var placeProblem: PlaceProblem? {
+        switch targetProblem {
+        case nil: return nil
+        case "relative": return .uncertain
+        case "missing": return .missing
+        default: return .empty
+        }
+    }
+
+    /// A delete was begun and is not finished: the backup does not run until it is.
+    public var isHalfDeleted: Bool { deletePending == true }
+
+    /// Why a scheduled backup would only fail, if it would. Google Drive is asked each time:
+    /// after a new sign-in the files can be there again.
+    public var cannotRunReason: String? {
+        if isHalfDeleted { return "deleting this backup is not finished" }
+        switch placeProblem {
+        case .uncertain: return "LockTight has to know which folder this backup is in"
+        case .missing: return "the backup disk isn't connected"
+        case .empty: return isDriveTarget ? nil : "its folder holds none of this backup's files"
+        case nil: return nil
+        }
+    }
 
     /// The last time a scheduled backup was dealt with: it succeeded, or the person stopped it.
     /// A stopped one waits for its next time instead of starting again an hour later.
@@ -81,12 +116,18 @@ public struct BackupRunReport: Codable, Equatable, Sendable {
     public let versionsRemoved: UInt64
     public let blobsDeleted: UInt64
     public let warnings: [String]
+    public let filesCompared: UInt64?
+    public let filesNotCompared: UInt64?
 
     public var summary: String {
         var s = "Version \(version): \(filesTotal) files, \(filesUploaded) changed or new"
         if filesDeduplicated > 0 { s += ", \(filesDeduplicated) moved or copied" }
         if filesRepacked > 0 { s += ", \(filesRepacked) unchanged but stored again to free space" }
         s += " (\(Fmt.bytes(bytesStored)) uploaded)"
+        if let n = filesCompared, n > 0 { s += ". \(n) file\(n == 1 ? "" : "s") read and compared" }
+        if let n = filesNotCompared, n > 0 {
+            s += ". \(n) file\(n == 1 ? " is" : "s are") only in iCloud and kept by size and date"
+        }
         s += ". Spot check: \(blobsChecked) blob\(blobsChecked == 1 ? "" : "s") compared"
         s += damagedBlobs.isEmpty
             ? ", no damage."
@@ -107,6 +148,8 @@ public struct BackupVerifyReply: Codable, Equatable, Sendable {
     public let verifiedAt: Int64
     public let keyCopyInDownloads: String?
     public let trashed: String?
+    /// Why the key file should not stay where it is.
+    public let warnings: [String]?
 }
 
 public struct BackupVersionInfo: Codable, Equatable, Sendable, Identifiable {
@@ -121,14 +164,63 @@ public struct BackupVersionInfo: Codable, Equatable, Sendable, Identifiable {
 
 public struct BackupVersionsReply: Codable, Equatable, Sendable {
     public let backupId: String
+    /// Newest first.
     public let versions: [BackupVersionInfo]
+
+    /// The version a restore starts with: the newest, if it can be opened. An older one is never
+    /// put in its place; that is for the person to choose.
+    public var preselected: UInt64? {
+        versions.first.flatMap { $0.problem == nil ? $0.version : nil }
+    }
+
+    /// The versions that cannot be opened and are newer than `version`, or than every one that
+    /// can be opened if none is chosen.
+    public func unreadable(newerThan version: UInt64?) -> [BackupVersionInfo] {
+        let limit = version ?? versions.first { $0.problem == nil }?.version ?? 0
+        return versions.filter { $0.problem != nil && $0.version > limit }
+    }
+
+    /// What to know before a restore, if newer versions than `version` cannot be opened.
+    public func warning(for version: UInt64?) -> String? {
+        let bad = unreadable(newerThan: version).map { String($0.version) }
+        guard !bad.isEmpty else { return nil }
+        let which = bad.count == 1
+            ? "Version \(bad[0]) is newer, but it can't be opened."
+            : "Versions \(bad.joined(separator: ", ")) are newer, but they can't be opened."
+        if let v = version { return "\(which) A restore from version \(v) brings back older files." }
+        if versions.allSatisfy({ $0.problem != nil }) { return "No version of this backup can be opened." }
+        return "\(which) To restore older files instead, choose a version below."
+    }
 }
 
 /// `backup delete`: what went to the trash.
 public struct BackupDeleteReply: Codable, Equatable, Sendable {
+    /// The files made with one key.
+    public struct Generation: Codable, Equatable, Sendable {
+        public let backupId: String?
+        public let current: Bool
+        public let files: UInt64
+        public let bytes: UInt64
+    }
+
     public let files: UInt64
     public let bytes: UInt64
     public let failed: UInt64
+    public let generations: [Generation]?
+    /// Files that were left because they are not proven to be this backup's.
+    public let notes: [String]?
+
+    public var filesOfEarlierKeys: UInt64 {
+        (generations ?? []).filter { !$0.current }.reduce(0) { $0 + $1.files }
+    }
+}
+
+/// `backup set-target`: where the backup is from now on.
+public struct BackupTargetReply: Codable, Equatable, Sendable {
+    public let target: String
+    public let startedAgain: Bool
+    public let versions: [UInt64]
+    public let versionsMissing: [UInt64]
 }
 
 public struct BackupRestoreReply: Codable, Equatable, Sendable {
@@ -141,6 +233,8 @@ public struct BackupRestoreReply: Codable, Equatable, Sendable {
     public let problems: [String]
     /// Files restored under another name, because the disk treats the two names as one.
     public let renamed: [Rename]?
+    /// Paths that were asked for and are not in that version.
+    public let missing: [String]?
 }
 
 /// A `{"event":"progress",…}` line printed while a backup or restore runs.
@@ -384,8 +478,15 @@ public struct BackupClient: Sendable {
     }
 
     /// `backup run`, to be started with `run(onLine:)` and decoded with `lastJSON`.
-    public func runTask(set: String?) throws -> CLIStream {
-        try CLIStream(cli: cli, args: base(set) + ["run"], takesCommands: true)
+    public func runTask(set: String?, compareContents: Bool = false) throws -> CLIStream {
+        let how = compareContents ? ["--compare-contents"] : []
+        return try CLIStream(cli: cli, args: base(set) + ["run"] + how, takesCommands: true)
+    }
+
+    /// Say where the backup is now, or begin a new one there. The command checks the place first.
+    public func setTarget(set: String?, target: String, startAgain: Bool) async throws -> BackupTargetReply {
+        let how = startAgain ? ["--start-again", "--yes"] : []
+        return try await cli.json(BackupTargetReply.self, base(set) + ["set-target", target] + how)
     }
 
     public func config(set: String?, addFolders: [URL] = [], removeFolders: [String] = [],

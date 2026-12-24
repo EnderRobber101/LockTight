@@ -17,7 +17,9 @@
 
 pub mod db;
 pub mod key;
+mod place;
 pub mod restore;
+pub mod target;
 
 use crate::backend::BackendSpec;
 use crate::backend::{
@@ -36,8 +38,9 @@ use crate::home::{Home, write_atomic};
 use crate::names::{Names, ObjectName, object_name};
 use crate::progress::Progress;
 use crate::stable::freeze_for;
-use db::{BlobRec, FileRec, IndexDb, PieceRec, RunCommit, VersionRow};
+use db::{BlobRec, FileRec, IndexDb, PieceRec, RunCommit, Seen, VersionRow};
 use key::BackupKey;
+pub use place::{DeletedGeneration, Deleting, DeletingPart, TargetReport};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
@@ -46,6 +49,8 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use target::DirId;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -142,6 +147,18 @@ pub struct BackupState {
     /// Earlier keys whose files are removed after the first successful run under the new key.
     #[serde(default)]
     pub retired: Vec<Retired>,
+    /// SHA-512 of each settings object that this Mac wrote for the current key: this Mac cannot
+    /// open them, and their name alone does not prove that they are this backup's.
+    #[serde(default)]
+    pub settings_sums: Vec<String>,
+    /// The last run found nothing of this backup in Google Drive.
+    #[serde(default)]
+    pub target_lost: bool,
+    /// The highest version number used before the backup was started again in another place.
+    #[serde(default)]
+    pub version_floor: u64,
+    #[serde(default)]
+    pub deleting: Option<Deleting>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,6 +166,13 @@ pub struct Retired {
     #[serde(with = "b64")]
     pub names_key: Vec<u8>,
     pub settings_name: String,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default)]
+    pub settings_sums: Vec<String>,
+    /// The versions made with this key that are still to be removed.
+    #[serde(default)]
+    pub versions: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,6 +238,11 @@ pub struct RunReport {
     /// Changed or new files uploaded (including files written again after damage).
     pub files_uploaded: u64,
     pub files_unchanged: u64,
+    /// Files with the size and date of the last backup whose contents were read and compared.
+    pub files_compared: u64,
+    pub bytes_compared: u64,
+    /// The same, but only in iCloud: kept by size and date, not downloaded to compare them.
+    pub files_not_compared: u64,
     pub files_deduplicated: u64,
     pub files_repacked: u64,
     pub bytes_read: u64,
@@ -260,14 +289,23 @@ pub struct StatusReport {
     pub key_check_due: bool,
     /// A copy of the key file is still in Downloads (it was copied, not moved).
     pub key_copy_in_downloads: Option<String>,
+    /// Why the backup cannot run where it is: "relative" (the place is on record as a relative
+    /// path), "missing" (no such folder) or "empty" (nothing of this backup is there).
+    pub target_problem: Option<&'static str>,
+    /// A delete was begun and is not finished; the backup does not run until it is.
+    pub delete_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct InitReport {
     pub set: String,
+    /// Where the backup is kept, as a full path.
+    pub target: String,
     pub backup_id: String,
     pub key_file: Option<String>,
     pub verified: bool,
+    /// Why the key file should not stay where it was saved.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -275,6 +313,8 @@ pub struct VerifyReport {
     pub backup_id: String,
     pub verified_at: i64,
     pub key_copy_in_downloads: Option<String>,
+    /// Why the key file should not stay where it is.
+    pub warnings: Vec<String>,
 }
 
 pub struct InitOptions {
@@ -294,6 +334,18 @@ pub struct DeleteReport {
     pub files: u64,
     pub bytes: u64,
     pub failed: u64,
+    /// The same for each key: the current one first, then those from before a new key was made.
+    pub generations: Vec<DeletedGeneration>,
+    /// What was left in the folder because it is not proven to be this backup's.
+    pub notes: Vec<String>,
+}
+
+/// How a run looks for changes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunOptions {
+    /// Read every file and compare its contents with the last backup, also where nothing about
+    /// the file suggests a change.
+    pub compare_contents: bool,
 }
 
 pub struct Backup {
@@ -551,12 +603,55 @@ fn stored_as_is(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Folders that a run never reads, whatever they are called.
+#[derive(Clone, Copy, Default)]
+struct Skip {
+    /// Where this backup itself is kept.
+    own: Option<DirId>,
+    /// LockTight's index and clones for backups.
+    work: Option<DirId>,
+}
+
+struct Found {
+    rec: FileRec,
+    path: PathBuf,
+    seen: Seen,
+    /// Its contents are only in iCloud: reading it would download it.
+    in_cloud: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn in_cloud(m: &std::fs::Metadata) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    std::os::macos::fs::MetadataExt::st_flags(m) & SF_DATALESS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_cloud(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Walk the chosen folders. Paths in the backup are `<folder name>/<relative path>`.
 fn scan(
     folders: &[PathBuf],
     excludes: &[String],
+    skip: Skip,
     warnings: &mut Vec<String>,
-) -> (Vec<(FileRec, PathBuf)>, BTreeMap<String, String>) {
+) -> (Vec<Found>, BTreeMap<String, String>) {
+    fn found(rec: FileRec, path: PathBuf, m: &std::fs::Metadata) -> Found {
+        Found {
+            rec,
+            path,
+            seen: Seen::of(m),
+            in_cloud: in_cloud(m),
+        }
+    }
+    fn own_place(path: &Path) -> String {
+        format!(
+            "skipped {}: this backup is kept there, and a backup does not back up itself",
+            path.display()
+        )
+    }
     fn rec(kind: &str, path: String, m: &std::fs::Metadata) -> FileRec {
         FileRec {
             path,
@@ -586,7 +681,8 @@ fn scan(
         dir: &Path,
         prefix: &str,
         excludes: &[String],
-        out: &mut Vec<(FileRec, PathBuf)>,
+        skip: Skip,
+        out: &mut Vec<Found>,
         warnings: &mut Vec<String>,
     ) {
         let mut entries: Vec<_> = match std::fs::read_dir(dir) {
@@ -613,20 +709,28 @@ fn scan(
             let bpath = format!("{prefix}/{name}");
             let ft = m.file_type();
             if ft.is_dir() {
+                let id = Some(DirId::from(&m));
+                if id == skip.own {
+                    warnings.push(own_place(&path));
+                    continue;
+                }
+                if id == skip.work {
+                    continue;
+                }
                 let mut r = rec("d", bpath.clone(), &m);
                 r.attrs = attrs(&path, warnings);
-                out.push((r, path.clone()));
-                walk(&path, &bpath, excludes, out, warnings);
+                out.push(found(r, path.clone(), &m));
+                walk(&path, &bpath, excludes, skip, out, warnings);
             } else if ft.is_file() {
                 let mut r = rec("f", bpath, &m);
                 r.attrs = attrs(&path, warnings);
-                out.push((r, path));
+                out.push(found(r, path, &m));
             } else if ft.is_symlink() {
                 let mut r = rec("l", bpath, &m);
                 r.link = std::fs::read_link(&path)
                     .ok()
                     .map(|t| t.to_string_lossy().into_owned());
-                out.push((r, path));
+                out.push(found(r, path, &m));
             }
         }
     }
@@ -643,6 +747,18 @@ fn scan(
                 continue;
             }
         };
+        let above = target::with_parents(f);
+        if skip.own.is_some_and(|id| above.contains(&id)) {
+            warnings.push(own_place(f));
+            continue;
+        }
+        if skip.work.is_some_and(|id| above.contains(&id)) {
+            warnings.push(format!(
+                "skipped {}: LockTight keeps its own working files there",
+                f.display()
+            ));
+            continue;
+        }
         let base = f
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -656,10 +772,66 @@ fn scan(
         roots.insert(label.clone(), f.to_string_lossy().into_owned());
         let mut r = rec("d", label.clone(), &m);
         r.attrs = attrs(f, warnings);
-        out.push((r, f.clone()));
-        walk(f, &label, excludes, &mut out, warnings);
+        out.push(found(r, f.clone(), &m));
+        walk(f, &label, excludes, skip, &mut out, warnings);
     }
     (out, roots)
+}
+
+/// A file that looks as it did in the last backup.
+struct LooksSame {
+    index: usize,
+    path: PathBuf,
+    size: u64,
+    seen: Seen,
+    sha512: String,
+}
+
+/// Read these files and return the ones that do not have the recorded contents, or could not be
+/// read as they were found: those are backed up like changed ones.
+fn compare(
+    rt: &tokio::runtime::Handle,
+    progress: &Progress,
+    files: Vec<LooksSame>,
+) -> Result<Vec<usize>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut other = Vec::new();
+    for l in files {
+        let as_found = |f: &std::fs::File| {
+            f.metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == l.size && Seen::of(&m) == l.seen)
+        };
+        // Never wait for a pipe or follow a link that took the file's place.
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&l.path);
+        let mut same = false;
+        if let Ok(mut f) = file
+            && as_found(&f)
+        {
+            let mut h = Sha512::new();
+            let whole = loop {
+                rt.block_on(progress.control.checkpoint())?;
+                match f.read(&mut buf) {
+                    Ok(0) => break true,
+                    Ok(n) => {
+                        h.update(&buf[..n]);
+                        Progress::add(&progress.bytes_read, n as u64);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break false,
+                }
+            };
+            same = whole && as_found(&f) && hex::encode(h.finalize()) == l.sha512;
+        }
+        if !same {
+            other.push(l.index);
+        }
+        Progress::add(&progress.files_done, 1);
+    }
+    Ok(other)
 }
 
 // ------------------------------------------------------------------------------------ writer
@@ -1135,6 +1307,8 @@ impl Backup {
             }
             folders.push(c);
         }
+        let target = target::resolve(&target)?;
+        target::refuse_inside(&target, &folders)?;
         let key_dir = opts.key_dir.clone().unwrap_or_else(key::downloads_dir);
         if opts.existing_key.is_none()
             && !opts.allow_synced
@@ -1174,29 +1348,61 @@ impl Backup {
             last_run: None,
             last_success_at: None,
             retired: Vec::new(),
+            settings_sums: Vec::new(),
+            target_lost: false,
+            version_floor: 0,
+            deleting: None,
         };
         Geometry::new(state.blob_size)?;
-        backend.prepare().await?;
-        let b = Backup::attach(dir.clone(), state, backend, opts.params)?;
-        b.upload_settings().await?;
-        let mut b = b;
-        let mut key_file = None;
-        if new_key {
-            let pass = opts.passphrase.as_ref().map(|(p, k)| (p.as_slice(), *k));
-            let text = key.file_text(&backup_id, now, pass)?;
-            let path = key::save_key_file(&key_dir, &text)?;
-            b.state.key_saved_path = Some(path.clone());
-            key_file = Some(path.to_string_lossy().into_owned());
+        // Another backup's settings are never replaced: its versions could not be found again.
+        // Damaged ones may be all that is wrong with it.
+        let settings = settings_name(&state.public);
+        let there = retry(&opts.params.retry, "list the backup folder", || {
+            backend.list()
+        })
+        .await?;
+        if there.iter().any(|o| o.name == settings) {
+            return Err(place::taken(&backup_id));
         }
-        std::fs::create_dir_all(&dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        save_state(&dir, &b.state)?;
-        b.db = IndexDb::open(&dir.join("index.db"))?;
+        backend.prepare().await?;
+        let mut state = state;
+        let mut b = Backup::attach(dir.clone(), state.clone(), backend, opts.params)?;
+        let made = b.create_settings(&mut state).await?;
+        let mut saved_key = None;
+        let mut finish = || -> Result<IndexDb> {
+            if new_key {
+                let pass = opts.passphrase.as_ref().map(|(p, k)| (p.as_slice(), *k));
+                let text = key.file_text(&backup_id, now, pass)?;
+                saved_key = Some(key::save_key_file(&key_dir, &text)?);
+                state.key_saved_path = saved_key.clone();
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            let db = IndexDb::open(&dir.join("index.db"))?;
+            save_state(&dir, &state)?;
+            Ok(db)
+        };
+        match finish() {
+            Ok(db) => b.db = db,
+            Err(e) => {
+                // No backup was set up, so nothing of it stays.
+                b.take_back(&made).await;
+                if let Some(k) = saved_key {
+                    let _ = std::fs::remove_file(k);
+                }
+                return Err(e);
+            }
+        }
+        b.state = state;
+        let warnings = saved_key.as_deref().map(|k| b.key_warnings(k));
+        let key_file = saved_key.map(|p| p.to_string_lossy().into_owned());
         let report = InitReport {
             set: set.into(),
+            target: b.state.target.display(),
             backup_id,
             key_file,
             verified: !new_key,
+            warnings: warnings.unwrap_or_default(),
         };
         Ok((b, report))
     }
@@ -1235,70 +1441,6 @@ impl Backup {
         Backup::attach(backups_dir(home).join(set), state, backend, params)
     }
 
-    /// Move every file of this backup on its target to the trash (Google Drive keeps trashed
-    /// files 30 days), then remove this Mac's record of it. Only this backup's own files are
-    /// touched: names that decode with its names key, and its settings file. Vaults, other
-    /// backups and anything else in the folder stay. If a file can't be trashed, this Mac's
-    /// record is kept so the delete can be run again.
-    pub async fn delete_remote(self, home: &Home) -> Result<DeleteReport> {
-        let lock = self.lock()?;
-        let p = self.progress.clone();
-        p.reset();
-        p.set_phase("listing");
-        let names = self.names();
-        let settings = settings_name(&self.state.public);
-        let listing = retry(&self.params.retry, "list the backup folder", || {
-            self.backend.list()
-        })
-        .await?;
-        // Versions first, settings last: a half-finished delete still looks like this backup.
-        let rank = |o: &ObjectInfo| match names.decode(&o.name) {
-            Some(ObjectName::Snapshot(_)) => Some(0),
-            Some(_) => Some(1),
-            None if o.name == settings => Some(2),
-            None => None,
-        };
-        let mut ours: Vec<(u8, &ObjectInfo)> = listing
-            .iter()
-            .filter_map(|o| rank(o).map(|r| (r, o)))
-            .collect();
-        ours.sort_by_key(|(r, _)| *r);
-        p.set_phase("moving to the trash");
-        let mut rep = DeleteReport::default();
-        for (_, o) in ours {
-            match retry(
-                &self.params.retry,
-                "move a backup file to the trash",
-                || self.backend.trash(&o.id),
-            )
-            .await
-            {
-                Ok(()) => {
-                    rep.files += 1;
-                    rep.bytes += o.size;
-                }
-                Err(_) => rep.failed += 1,
-            }
-        }
-        if rep.failed > 0 {
-            return Err(Error::Backend(format!(
-                "{} of the backup's {} files could not be moved to the trash. This Mac still \
-                 knows the backup, so run the delete again",
-                rep.failed,
-                rep.failed + rep.files
-            )));
-        }
-        let set = self
-            .dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        drop(lock);
-        drop(self);
-        Backup::forget(home, &set)?;
-        Ok(rep)
-    }
-
     /// Remove this Mac's record of a backup. Nothing on Drive is touched.
     pub fn forget(home: &Home, set: &str) -> Result<()> {
         let dir = backups_dir(home).join(set);
@@ -1314,32 +1456,6 @@ impl Backup {
 
     fn signer(&self) -> Result<HybridSigner> {
         signer_from(&self.state.sig_mldsa_seed, &self.state.sig_ed_seed)
-    }
-
-    fn remote_settings(&self) -> RemoteSettings {
-        RemoteSettings {
-            format: SETTINGS_FORMAT,
-            backup_id: self.state.backup_id.clone(),
-            names_key: self.state.names_key.clone(),
-            sig_mldsa_seed: self.state.sig_mldsa_seed.clone(),
-            sig_ed_seed: self.state.sig_ed_seed.clone(),
-            blob_size: self.state.blob_size,
-            created_at: self.state.created_at,
-        }
-    }
-
-    async fn upload_settings(&self) -> Result<()> {
-        let data = seal_settings(&self.state.public, &self.remote_settings())?;
-        let name = settings_name(&self.state.public);
-        retry(&self.params.retry, "upload backup settings", || {
-            self.backend.put_named(
-                ObjectKind::VaultConfig,
-                &name,
-                bytes::Bytes::from(data.clone()),
-            )
-        })
-        .await?;
-        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -1360,6 +1476,15 @@ impl Backup {
         }
         if out.is_empty() {
             return Err(Error::Invalid("a backup needs at least one folder".into()));
+        }
+        // Only the new ones: a backup from before this check can still be put right step by step.
+        let new: Vec<PathBuf> = out
+            .iter()
+            .filter(|f| !self.state.folders.contains(f))
+            .cloned()
+            .collect();
+        if !target::is_relative(&self.state.target) {
+            target::refuse_inside(&self.state.target, &new)?;
         }
         self.state.folders = out;
         self.save()
@@ -1417,7 +1542,13 @@ impl Backup {
             backup_id: self.state.backup_id.clone(),
             verified_at: now,
             key_copy_in_downloads: self.downloads_copy(path),
+            warnings: path.map(|p| self.key_warnings(p)).unwrap_or_default(),
         })
+    }
+
+    fn key_warnings(&self, key: &Path) -> Vec<String> {
+        let key = std::fs::canonicalize(key).unwrap_or(key.into());
+        target::key_warnings(&key, &self.state.target, &self.state.folders)
     }
 
     pub fn status(&self) -> Result<StatusReport> {
@@ -1463,6 +1594,8 @@ impl Backup {
                 .key_verified_at
                 .is_some_and(|t| now - t > 365 * 86_400),
             key_copy_in_downloads: self.downloads_copy(self.state.key_verified_path.as_deref()),
+            target_problem: self.target_problem()?,
+            delete_pending: self.state.deleting.is_some(),
         })
     }
 
@@ -1481,38 +1614,62 @@ impl Backup {
                 dir.display()
             )));
         }
+        let _lock = self.lock()?;
+        self.open_place(&self.params.retry.clone()).await?;
         let key = BackupKey::generate();
-        let old = Retired {
-            names_key: self.state.names_key.clone(),
+        let mut state = self.state.clone();
+        state.retired.push(Retired {
+            names_key: std::mem::replace(&mut state.names_key, random_array::<32>().to_vec()),
             settings_name: settings_name(&self.state.public),
-        };
-        self.state.public = key.public();
-        self.state.backup_id = key::backup_id(&self.state.public);
-        self.state.names_key = random_array::<32>().to_vec();
-        self.state.sig_mldsa_seed = random_array::<32>().to_vec();
-        self.state.sig_ed_seed = random_array::<32>().to_vec();
-        self.backend.prepare().await?;
-        self.upload_settings().await?;
+            backup_id: Some(self.state.backup_id.clone()),
+            settings_sums: std::mem::take(&mut state.settings_sums),
+            versions: self.db.versions()?.iter().map(|v| v.version).collect(),
+        });
+        state.public = key.public();
+        state.backup_id = key::backup_id(&state.public);
+        state.sig_mldsa_seed = random_array::<32>().to_vec();
+        state.sig_ed_seed = random_array::<32>().to_vec();
+        state.key_verified_at = None;
+        state.key_verified_path = None;
+        state.pinned = None;
+        state.version_floor = 0;
+        let made = self.create_settings(&mut state).await?;
         let now = now_unix();
         let pass = passphrase.as_ref().map(|(p, k)| (p.as_slice(), *k));
-        let path = key::save_key_file(&dir, &key.file_text(&self.state.backup_id, now, pass)?)?;
-        self.state.retired.push(old);
-        self.state.key_saved_path = Some(path.clone());
-        self.state.key_verified_at = None;
-        self.state.key_verified_path = None;
-        self.state.pinned = None;
+        let saved = key
+            .file_text(&state.backup_id, now, pass)
+            .and_then(|text| key::save_key_file(&dir, &text));
+        let path = match saved {
+            Ok(p) => p,
+            Err(e) => {
+                self.take_back(&made).await;
+                return Err(e);
+            }
+        };
+        state.key_saved_path = Some(path.clone());
+        if let Err(e) = save_state(&self.dir, &state) {
+            self.take_back(&made).await;
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        self.state = state;
         self.db.reset()?;
-        self.save()?;
         Ok(InitReport {
             set: self.state.set.clone(),
+            target: self.state.target.display(),
             backup_id: self.state.backup_id.clone(),
             key_file: Some(path.to_string_lossy().into_owned()),
             verified: false,
+            warnings: self.key_warnings(&path),
         })
     }
 
     /// Back up the chosen folders now: a new version, checked, then old versions retired.
     pub async fn run(&mut self) -> Result<RunReport> {
+        self.run_with(RunOptions::default()).await
+    }
+
+    pub async fn run_with(&mut self, opts: RunOptions) -> Result<RunReport> {
         let _awake = crate::power::stay_awake();
         if self.state.key_verified_at.is_none() {
             return Err(Error::Invalid(
@@ -1521,7 +1678,7 @@ impl Backup {
         }
         let _lock = self.lock()?;
         let started = now_unix();
-        let r = self.run_inner().await;
+        let r = self.run_inner(opts).await;
         self.state.last_run = Some(RunSummary {
             started_at: started,
             finished_at: now_unix(),
@@ -1560,23 +1717,14 @@ impl Backup {
         Ok(f)
     }
 
-    async fn run_inner(&mut self) -> Result<RunReport> {
+    async fn run_inner(&mut self, opts: RunOptions) -> Result<RunReport> {
         let p = self.progress.clone();
         p.reset();
         p.set_phase("scanning");
         let mut rep = RunReport::default();
         let names = self.names();
         let patient = p.control.policy(self.params.retry);
-        let listing = p
-            .control
-            .unless_stopped(async {
-                retry(&patient, "open the backup folder", || {
-                    self.backend.prepare()
-                })
-                .await?;
-                retry(&patient, "list the backup folder", || self.backend.list()).await
-            })
-            .await?;
+        let listing = p.control.unless_stopped(self.open_place(&patient)).await?;
         let mut remote_blobs: HashMap<String, ObjectInfo> = HashMap::new();
         let mut remote_versions: BTreeMap<u64, ObjectInfo> = BTreeMap::new();
         let settings = settings_name(&self.state.public);
@@ -1598,7 +1746,10 @@ impl Backup {
         if !have_settings {
             // Damaged or deleted on Drive: this Mac can write it again (it's sealed to the
             // public key).
-            self.upload_settings().await?;
+            let mut state = self.state.clone();
+            self.create_settings(&mut state).await?;
+            self.state = state;
+            self.save()?;
             rep.warnings
                 .push("the backup's settings file was missing on Drive; uploaded it again".into());
         }
@@ -1608,6 +1759,7 @@ impl Backup {
             .map(|v| v.version)
             .unwrap_or(0)
             .max(remote_versions.keys().last().copied().unwrap_or(0))
+            .max(self.state.version_floor)
             + 1;
         let k_run = SecretKey32::random();
         let env_raw = envelope_bytes(&hybrid_seal(
@@ -1621,25 +1773,41 @@ impl Backup {
 
         let folders = self.state.folders.clone();
         let excludes = self.state.excludes.clone();
-        let (scanned, roots, warnings) = tokio::task::spawn_blocking(move || {
+        let skip = Skip {
+            own: target::folder(&self.state.target).and_then(|f| DirId::of(&f)),
+            work: self.dir.parent().and_then(DirId::of),
+        };
+        let scanned_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        let (scanned, roots, warnings) = blocking(move || {
             let mut w = Vec::new();
-            let (s, r) = scan(&folders, &excludes, &mut w);
+            let (s, r) = scan(&folders, &excludes, skip, &mut w);
             (s, r, w)
         })
-        .await
-        .map_err(|e| Error::Backend(e.to_string()))?;
+        .await?;
         rep.warnings.extend(warnings);
-        let (mut files, abs): (Vec<FileRec>, Vec<PathBuf>) = scanned.into_iter().unzip();
+        let mut files = Vec::with_capacity(scanned.len());
+        let mut abs = Vec::with_capacity(scanned.len());
+        let mut seen = Vec::with_capacity(scanned.len());
+        for f in scanned {
+            files.push(f.rec);
+            abs.push(f.path);
+            seen.push((f.seen, f.in_cloud));
+        }
 
-        let prev: HashMap<String, FileRec> = match local_versions.last() {
-            Some(v) => self
-                .db
-                .files(v.version)?
-                .into_iter()
-                .map(|f| (f.path.clone(), f))
-                .collect(),
-            None => HashMap::new(),
-        };
+        let (prev, seen_before): (HashMap<String, FileRec>, HashMap<String, Seen>) =
+            match local_versions.last() {
+                Some(v) => (
+                    self.db
+                        .files(v.version)?
+                        .into_iter()
+                        .map(|f| (f.path.clone(), f))
+                        .collect(),
+                    self.db.seen(v.version)?,
+                ),
+                None => Default::default(),
+            };
         let mut pieces = self.db.pieces()?;
         let mut blobs = self.db.blobs()?;
         let mut newly_damaged: Vec<String> = Vec::new();
@@ -1658,8 +1826,13 @@ impl Backup {
                 })
             };
 
-        // Unchanged files keep their place; everything else is read from this Mac.
+        // Unchanged files keep their place; everything else is read from this Mac. A program can
+        // change a file and put its old size and date back, but not its change time and identity.
+        // Where those differ, or are not on record, the contents decide.
         let mut todo: BTreeSet<usize> = BTreeSet::new();
+        let mut looks_same: Vec<LooksSame> = Vec::new();
+        // Files whose recorded contents were not read in the state they were found in.
+        let mut unproven: HashSet<usize> = HashSet::new();
         let mut is_new: HashSet<usize> = HashSet::new();
         for (i, f) in files.iter_mut().enumerate() {
             if f.kind != "f" {
@@ -1674,9 +1847,26 @@ impl Backup {
                         .any(|(pid, _, _)| bad_piece(pid, &pieces, &blobs))
                     {
                         todo.insert(i);
-                    } else {
-                        rep.files_unchanged += 1;
+                        continue;
                     }
+                    rep.files_unchanged += 1;
+                    let (now, in_cloud) = &seen[i];
+                    let same_file = seen_before.get(&f.path) == Some(now);
+                    if f.size == 0 || (same_file && !opts.compare_contents) {
+                        continue;
+                    }
+                    if *in_cloud && !opts.compare_contents {
+                        rep.files_not_compared += 1;
+                        unproven.insert(i);
+                        continue;
+                    }
+                    looks_same.push(LooksSame {
+                        index: i,
+                        path: abs[i].clone(),
+                        size: f.size,
+                        seen: *now,
+                        sha512: f.sha512.clone(),
+                    });
                 }
                 Some(_) => {
                     todo.insert(i);
@@ -1686,6 +1876,19 @@ impl Backup {
                     is_new.insert(i);
                 }
             }
+        }
+        if !looks_same.is_empty() {
+            p.set_phase("comparing files");
+            rep.files_compared = looks_same.len() as u64;
+            rep.bytes_compared = looks_same.iter().map(|l| l.size).sum();
+            p.total_files.store(rep.files_compared, Ordering::Relaxed);
+            p.total_bytes.store(rep.bytes_compared, Ordering::Relaxed);
+            let (rt, progress) = (tokio::runtime::Handle::current(), p.clone());
+            let changed = blocking(move || compare(&rt, &progress, looks_same)).await??;
+            rep.files_unchanged -= changed.len() as u64;
+            todo.extend(changed);
+            // From here on the counters are about what is stored.
+            p.reset();
         }
         // New paths whose content is already stored (a move, rename or copy): reuse it.
         let mut by_sha: HashMap<String, Vec<(i64, u64, u64)>> = HashMap::new();
@@ -1780,15 +1983,14 @@ impl Backup {
         // Upload.
         let todo: Vec<usize> = todo.into_iter().collect();
         p.set_phase("uploading");
-        p.total_files
-            .store(todo.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        p.total_files.store(todo.len() as u64, Ordering::Relaxed);
         p.total_bytes.store(
             todo.iter().map(|&i| files[i].size).sum::<u64>()
                 + slices
                     .iter()
                     .map(|(i, pos, _, _)| files[*i].ext[*pos].2)
                     .sum::<u64>(),
-            std::sync::atomic::Ordering::Relaxed,
+            Ordering::Relaxed,
         );
         // Whole blobs, without counting on compression. Nothing has been uploaded yet.
         let bytes = Progress::get(&p.total_bytes);
@@ -1832,6 +2034,7 @@ impl Backup {
                 ));
                 drop_paths.insert(i);
             } else {
+                unproven.insert(i);
                 rep.warnings.push(format!(
                     "couldn't read {} ({e}); kept the copy from the last backup",
                     abs[i].display()
@@ -1839,10 +2042,12 @@ impl Backup {
             }
         }
         // Changed or new files (and files written again after damage); not the unchanged ones
-        // only moved out of a mostly empty blob, which `files_repacked` counts.
+        // only moved out of a mostly empty blob, which `files_repacked` counts, nor those whose
+        // last copy was kept.
         rep.files_uploaded = todo
             .iter()
             .filter(|i| !drop_paths.contains(i) && !repacked_whole.contains(i))
+            .filter(|i| !unproven.contains(i))
             .count() as u64;
 
         // Spot check: a random share of the backup's blobs, compared with their recorded hash.
@@ -1944,6 +2149,13 @@ impl Backup {
 
         // The version index, then this Mac's record of it.
         p.set_phase("saving");
+        let seen: Vec<(String, Seen)> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.kind == "f" && !drop_paths.contains(i) && !unproven.contains(i))
+            .map(|(i, f)| (f.path.clone(), seen[i].0))
+            .filter(|(_, s)| s.is_telling(scanned_at))
+            .collect();
         let files: Vec<FileRec> = files
             .into_iter()
             .enumerate()
@@ -2017,6 +2229,7 @@ impl Backup {
                 object_name,
             },
             files,
+            seen,
             damaged: newly_damaged,
         })?;
 
@@ -2024,7 +2237,7 @@ impl Backup {
         p.set_phase("cleaning up");
         self.retire(&remote_versions, &remote_blobs, &mut rep)
             .await?;
-        self.clean_retired_keys(&listing, &mut rep).await;
+        self.clean_retired_keys(&listing, &mut rep).await?;
         Ok(rep)
     }
 
@@ -2078,6 +2291,28 @@ impl Backup {
             key::local_date(v.created_at),
             lost.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
         )))
+    }
+
+    /// Remove the pieces that none of the versions `keep` needs from this Mac's record. Returns
+    /// the blobs that hold the others.
+    fn forget_unused_pieces(&mut self, keep: &BTreeSet<u64>) -> Result<HashSet<String>> {
+        let mut used_pieces = HashSet::new();
+        for v in keep {
+            for f in self.db.files(*v)? {
+                used_pieces.extend(f.ext.iter().map(|e| e.0));
+            }
+        }
+        let mut live_blobs = HashSet::new();
+        let mut dead_pieces = Vec::new();
+        for (id, pc) in &self.db.pieces()? {
+            if used_pieces.contains(id) {
+                live_blobs.extend(pc.segs.iter().map(|s| s.0.clone()));
+            } else {
+                dead_pieces.push(*id);
+            }
+        }
+        self.db.delete_pieces(&dead_pieces)?;
+        Ok(live_blobs)
     }
 
     async fn retire(
@@ -2134,23 +2369,7 @@ impl Backup {
             }
         }
 
-        let mut used_pieces = HashSet::new();
-        for v in &keep {
-            for f in self.db.files(*v)? {
-                used_pieces.extend(f.ext.iter().map(|e| e.0));
-            }
-        }
-        let pieces = self.db.pieces()?;
-        let mut live_blobs = HashSet::new();
-        let mut dead_pieces = Vec::new();
-        for (id, pc) in &pieces {
-            if used_pieces.contains(id) {
-                live_blobs.extend(pc.segs.iter().map(|s| s.0.clone()));
-            } else {
-                dead_pieces.push(*id);
-            }
-        }
-        self.db.delete_pieces(&dead_pieces)?;
+        let live_blobs = self.forget_unused_pieces(&keep)?;
         let blobs = self.db.blobs()?;
         for b in blobs.values() {
             if live_blobs.contains(&b.name) {
@@ -2171,30 +2390,6 @@ impl Backup {
         }
         self.db.prune_runs()?;
         Ok(())
-    }
-
-    /// After a new key: remove the old key's files once a backup under the new key exists.
-    async fn clean_retired_keys(&mut self, listing: &[ObjectInfo], rep: &mut RunReport) {
-        if self.state.retired.is_empty() {
-            return;
-        }
-        let mut all_ok = true;
-        for r in &self.state.retired {
-            let Ok(k) = <[u8; 32]>::try_from(r.names_key.as_slice()) else {
-                continue;
-            };
-            let names = Names::new(&SecretKey32::from_bytes(&k));
-            for o in listing {
-                if (o.name == r.settings_name || names.decode(&o.name).is_some())
-                    && !self.delete_quietly(&o.id, false, rep).await
-                {
-                    all_ok = false;
-                }
-            }
-        }
-        if all_ok {
-            self.state.retired.clear();
-        }
     }
 }
 

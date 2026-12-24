@@ -194,6 +194,9 @@ struct BackupStatusView: View {
     @State private var confirmForget = false
     @State private var confirmDelete = false
     @State private var confirmNewKey = false
+    @State private var compareContents = false
+    /// The place chosen for a new backup, until that is confirmed.
+    @State private var newPlace: String?
 
     var backups: BackupModel { model.backups }
 
@@ -206,6 +209,7 @@ struct BackupStatusView: View {
                     } else {
                         keyReminders(s)
                     }
+                    placeCard(s)
                     runBox(s)
                     versionsBox(s)
                     settingsBox(s)
@@ -234,6 +238,13 @@ struct BackupStatusView: View {
         } message: {
             Text("Every version of this backup moves to the trash and this Mac stops backing up. Your vault, other backups and your own files are not touched. Google Drive empties its trash after 30 days; after that the key file can't restore this backup.")
         }
+        .confirmationDialog("Begin a new backup?", isPresented: Binding(
+            get: { newPlace != nil }, set: { if !$0 { newPlace = nil } }
+        ), presenting: newPlace) { place in
+            Button("Begin a New Backup") { Task { await backups.setTarget(place, startAgain: true) } }
+        } message: { place in
+            Text("The next backup uploads everything again to \(place == "drive" ? "this Google Drive" : String(place.dropFirst("local:".count))), with the same key file. What is in the old place stays there, but this Mac does not use it any more.")
+        }
         .confirmationDialog("Make a new backup key?", isPresented: $confirmNewKey) {
             Button("Make a New Key") {
                 Task { await backups.newKey(keyFolder: Pick.downloads, passphrase: nil, allowSynced: false) }
@@ -246,6 +257,78 @@ struct BackupStatusView: View {
     func verify() {
         if let u = Pick.file(prompt: "Verify", message: "Choose the backup key file on its USB drive") {
             Task { await backups.verifyKey(u) }
+        }
+    }
+
+    /// The backup cannot run where it is: what is wrong, and the ways out.
+    @ViewBuilder
+    func placeCard(_ s: BackupStatus) -> some View {
+        if s.isHalfDeleted {
+            Card(tint: .peach) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Deleting this backup is not finished", systemImage: "trash").font(.headline)
+                    Text("Some of its files may still be in their place. No backup runs until the delete is finished.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        if !s.isDriveTarget { Button("Choose Where It Is Now…") { choosePlace() } }
+                        Button("Delete Again…") { confirmDelete = true }.buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(4)
+            }
+        } else if let p = s.placeProblem {
+            Card(tint: p == .missing ? .lavender : .peach) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(placeTitle(p, s), systemImage: "externaldrive.badge.questionmark").font(.headline)
+                    Text(placeText(p, s)).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        if backups.busy { ProgressView().controlSize(.small) }
+                        if s.isDriveTarget {
+                            Button("Start Again in This Google Drive…") { newPlace = "drive" }
+                        } else {
+                            Button("Start Again in an Empty Folder…") {
+                                if let u = Pick.folders(prompt: "Use", message: "Choose an empty place for a new backup",
+                                                        multiple: false, start: URL(fileURLWithPath: "/Volumes")).first {
+                                    newPlace = "local:\(u.path)"
+                                }
+                            }
+                            Button("Choose Where It Is Now…") { choosePlace() }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .disabled(backups.busy || backups.running)
+                }
+                .padding(4)
+            }
+        }
+    }
+
+    func placeTitle(_ p: BackupStatus.PlaceProblem, _ s: BackupStatus) -> String {
+        switch p {
+        case .uncertain: "Which folder is this backup in?"
+        case .missing: "The backup's folder is not there"
+        case .empty: s.isDriveTarget ? "This backup is not in this Google Drive" : "This backup is not in its folder"
+        }
+    }
+
+    func placeText(_ p: BackupStatus.PlaceProblem, _ s: BackupStatus) -> String {
+        switch p {
+        case .uncertain:
+            "Its place is on record as “\(s.targetLabel)”, which can mean another folder each time. No backup runs until you choose the folder."
+        case .missing:
+            "\(s.targetLabel) is missing. If it is on a disk or a server, connect that. If the folder was moved, choose where it is now."
+        case .empty:
+            s.isDriveTarget
+                ? "The last backup found none of its files there and stopped. Check that you are signed in to the Google account that has them."
+                : "\(s.targetLabel) holds none of this backup's files. If they are on a disk or a server, connect that. If the folder was moved, choose where it is now."
+        }
+    }
+
+    func choosePlace() {
+        if let u = Pick.folders(prompt: "Use", message: "Choose the folder holding the backup (the one containing LockTight)",
+                                multiple: false, start: URL(fileURLWithPath: "/Volumes")).first {
+            Task { await backups.setTarget("local:\(u.path)", startAgain: false) }
         }
     }
 
@@ -344,11 +427,20 @@ struct BackupStatusView: View {
                 if backups.running {
                     BackupControls()
                 } else {
-                    HStack {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Toggle("Compare the contents of every file", isOn: $compareContents)
+                            Text("Slower. Without this, a file that the disk damaged without changing its size or dates is taken as unchanged.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                         Spacer()
-                        Button("Back Up Now") { Task { await backups.backUpNow() } }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(s.needsKeyCheck)
+                        Button("Back Up Now") {
+                            let all = compareContents
+                            compareContents = false
+                            Task { await backups.backUpNow(compareContents: all) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(s.needsKeyCheck || s.isHalfDeleted || s.placeProblem == .uncertain)
                     }
                 }
             }
@@ -629,6 +721,10 @@ struct RestoreSheet: View {
             if let v = versions {
                 Card("Version (Backup ID \(v.backupId))", tint: .lavender) {
                     VStack(alignment: .leading, spacing: 4) {
+                        if let w = v.warning(for: chosen) {
+                            Label(w, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        }
                         ForEach(v.versions) { info in
                             HStack {
                                 Image(systemName: chosen == info.version ? "largecircle.fill.circle" : "circle")
@@ -724,6 +820,10 @@ struct RestoreSheet: View {
                 }
                 .frame(maxHeight: 80)
             }
+            if let m = r.missing, !m.isEmpty {
+                Text("Not in this version: \(m.joined(separator: ", "))")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if !r.problems.isEmpty {
                 Text("Could not restore:").font(.headline)
                 ScrollView {
@@ -755,7 +855,7 @@ struct RestoreSheet: View {
                 let v = try await backups.versions(key: key, target: target,
                                                    passphrase: passphrase.isEmpty ? nil : passphrase)
                 versions = v
-                chosen = v.versions.first { $0.problem == nil }?.version
+                chosen = v.preselected
             } catch {
                 let m = error.localizedDescription
                 if m.contains("passphrase") && passphrase.isEmpty {

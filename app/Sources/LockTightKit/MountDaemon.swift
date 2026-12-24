@@ -34,6 +34,8 @@ public enum MountEvent: Equatable, Sendable {
     case unmountRetry(String)
     case error(String)
     case unmounted(reason: String, stagedItems: Int)
+    /// The vault is closed and its process ends, but macOS still lists the empty volume.
+    case volumeLeft(mountpoint: String, why: String)
     /// The process ended. `message` is its error, if it failed.
     case exited(status: Int32, message: String?)
 
@@ -54,6 +56,7 @@ public enum MountEvent: Equatable, Sendable {
             return .mounted(mountpoint: s("mountpoint"), socket: s("socket"), pid: Int32(n("pid")))
         case "unmount_retry": return .unmountRetry(s("error"))
         case "error": return .error(s("error"))
+        case "volume_left": return .volumeLeft(mountpoint: s("mountpoint"), why: s("error"))
         case "unmounted": return .unmounted(reason: s("reason"), stagedItems: n("staged_items"))
         default: return nil
         }
@@ -165,8 +168,8 @@ public final class MountDaemon: @unchecked Sendable {
     public static let endedToLockStatus: Int32 = 6
 
     /// Lock whatever the daemon is doing, and wait until its process has ended, at most `limit`
-    /// seconds. For the moment before the Mac sleeps. False if it still runs. `socketPath` is nil
-    /// while the vault is still being unlocked.
+    /// seconds. For the moment before the Mac sleeps. False if it still runs. Says nothing about
+    /// the volume (see `VaultVolume`). `socketPath` is nil while the vault is still being unlocked.
     public func lockAtOnce(socketPath: String?, within limit: TimeInterval) -> Bool {
         let asked = socketPath.flatMap { ControlClient(socketPath: $0).ask(.unmount(now: true)) }
         if asked == nil { closeStdin() }

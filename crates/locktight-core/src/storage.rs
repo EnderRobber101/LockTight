@@ -9,7 +9,7 @@ use crate::catalog::BlobState;
 use crate::error::{Error, Result};
 use crate::format::Geometry;
 use crate::names::{ObjectName, config_name};
-use crate::preflight::fmt_bytes;
+use crate::preflight::{ChangeSet, fmt_bytes};
 use crate::progress::JobControl;
 use crate::vault::Vault;
 
@@ -284,6 +284,23 @@ impl Vault {
             needed,
         )
         .await
+    }
+
+    /// Say in the preview of an upload if [`Vault::check_room`] will not be able to check it,
+    /// because the storage does not tell how much room it has. (An account without a limit does.)
+    pub async fn note_unknown_room(&self, changes: &mut ChangeSet, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let policy = self.settings.retry.interactive();
+        let known = ask_space(&self.backend, &policy, &self.progress.control).await;
+        if !matches!(known, Ok(Some(_))) {
+            changes.notes.push(format!(
+                "{} does not say how much room is left, so LockTight cannot check that this \
+                 upload fits",
+                self.backend.describe()
+            ));
+        }
     }
 
     /// The storage overview. Lists the LockTight folder once and asks the provider for the room

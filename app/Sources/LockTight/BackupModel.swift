@@ -33,6 +33,8 @@ final class BackupModel {
     @ObservationIgnored private var noteSignedOut: () -> Void = {}
     /// The last backup ended because Google had signed LockTight out.
     @ObservationIgnored private var lostSignIn = false
+    /// That backup was to compare every file's contents.
+    @ObservationIgnored private var comparedContents = false
     @ObservationIgnored private var runTask: CLIStream?
     @ObservationIgnored private var restoreTask: CLIStream?
     @ObservationIgnored private var schedulerTask: Task<Void, Never>?
@@ -54,7 +56,9 @@ final class BackupModel {
     var currentSet: String? { sets.contains("main") ? "main" : sets.first }
 
     var nextRun: Date? {
-        guard let s = status, !s.needsKeyCheck else { return nil }
+        // A disk that is not connected is an ordinary wait; the others need the person.
+        guard let s = status, !s.needsKeyCheck, s.placeProblem == .missing || s.cannotRunReason == nil
+        else { return nil }
         if BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date()) {
             return Date()
         }
@@ -70,6 +74,7 @@ final class BackupModel {
             return what
         }
         if s.needsKeyCheck { return "Backup waits for its key file to be checked" }
+        if s.placeProblem != .missing, let why = s.cannotRunReason { return "Backup waits: \(why)" }
         if let r = s.lastRun, !r.ok { return r.stopped == true ? "Last backup was stopped" : "Last backup failed" }
         if let t = s.lastSuccessAt {
             let d = Date(timeIntervalSince1970: TimeInterval(t))
@@ -171,9 +176,10 @@ final class BackupModel {
                                                keyPassphrase: passphrase)
             await refresh()
             newKeyFile = nil
-            if let c = r.keyCopyInDownloads {
-                offerToTrashDownloadsCopy(c)
-            } else {
+            if let c = r.keyCopyInDownloads { offerToTrashDownloadsCopy(c) }
+            if let w = r.warnings, !w.isEmpty {
+                show("The key file matches this backup, but \(w.joined(separator: ". Also, ")).", error: true)
+            } else if r.keyCopyInDownloads == nil {
                 show("Key file checked: it matches this backup (\(r.backupId)). Backups can run.")
             }
         } catch {
@@ -224,8 +230,10 @@ final class BackupModel {
 
     // MARK: Running
 
-    func backUpNow(scheduled: Bool = false) async {
+    /// `compareContents`: read every file instead of only those that seem to have changed.
+    func backUpNow(scheduled: Bool = false, compareContents: Bool = false) async {
         guard let client, !running, hasBackup else { return }
+        comparedContents = compareContents
         running = true
         runIsScheduled = scheduled
         progress = nil
@@ -237,7 +245,7 @@ final class BackupModel {
             progress = nil
         }
         do {
-            let t = try client.runTask(set: currentSet)
+            let t = try client.runTask(set: currentSet, compareContents: compareContents)
             runTask = t
             let r = try await t.run { [weak self] line in
                 if let p = BackupProgress.parse(line) {
@@ -284,7 +292,7 @@ final class BackupModel {
     func retryAfterSignIn() async {
         guard !running else { return }
         if lostSignIn {
-            await backUpNow(scheduled: runIsScheduled)
+            await backUpNow(scheduled: runIsScheduled, compareContents: comparedContents)
         } else {
             await maybeRunScheduled()
         }
@@ -322,6 +330,10 @@ final class BackupModel {
             waitingReason = nil
             return
         }
+        if let why = s.cannotRunReason {
+            waitingReason = "The scheduled backup waits: \(why)."
+            return
+        }
         if s.isDriveTarget && signedOut() {
             waitingReason = "The scheduled backup waits: sign in with Google again first."
             return
@@ -348,6 +360,29 @@ final class BackupModel {
             status = try await client.config(set: currentSet, addFolders: addFolders,
                                              removeFolders: removeFolders, addExcludes: addExcludes,
                                              removeExcludes: removeExcludes, schedule: schedule)
+        } catch {
+            show(error)
+        }
+    }
+
+    /// Say where the backup's files are now, or begin a new backup in an empty place.
+    func setTarget(_ target: String, startAgain: Bool) async {
+        guard let client else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let r = try await client.setTarget(set: currentSet, target: target, startAgain: startAgain)
+            lastReport = nil
+            await refresh()
+            let place = status?.targetLabel ?? r.target
+            if r.startedAgain {
+                show("A new backup begins in \(place), with the same key. The next backup uploads everything. The old place stays as it is.")
+            } else if r.versionsMissing.isEmpty {
+                show("This backup is now kept in \(place).")
+            } else {
+                let list = r.versionsMissing.map(String.init).joined(separator: ", ")
+                show("This backup is now kept in \(place). Version \(list) is not there; the next backup uploads again what is missing.")
+            }
         } catch {
             show(error)
         }
@@ -382,8 +417,12 @@ final class BackupModel {
             lastReport = nil
             await refresh()
             let size = ByteCountFormatter.string(fromByteCount: Int64(r.bytes), countStyle: .file)
-            show("Moved the backup's \(r.files) files (\(size)) to the trash. Google Drive keeps them for 30 days.")
+            var text = "Moved the backup's \(r.files) files (\(size)) to the trash. Google Drive keeps them for 30 days."
+            if r.filesOfEarlierKeys > 0 { text += " \(r.filesOfEarlierKeys) of them were made with an earlier key." }
+            if let n = r.notes, !n.isEmpty { text += " " + n.joined(separator: " ") }
+            show(text)
         } catch {
+            await refresh()
             show(error)
         }
     }

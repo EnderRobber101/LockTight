@@ -24,14 +24,35 @@ final class ModelTests: XCTestCase {
                        #"{"cmd":"check_start","max_rate":1000000,"restart":false,"sample":0.05}"#)
         XCTAssertEqual(try s(.cache(ssdCap: 1 << 30)), #"{"clear":false,"cmd":"cache","ssd_cap":1073741824}"#)
         XCTAssertEqual(try s(.commit(token: 7)), #"{"background":true,"cmd":"commit","token":7}"#)
-        XCTAssertEqual(try s(.commit(token: 7, maxReplacedOrDeleted: 50)),
-                       #"{"background":true,"cmd":"commit","max_replaced_or_deleted":50,"token":7}"#)
+        XCTAssertEqual(try s(.changes), #"{"cmd":"changes"}"#)
+        XCTAssertEqual(try s(.scheduledChanges), #"{"cmd":"changes","scheduled":true}"#)
+        XCTAssertEqual(try s(.scheduledCommit(maxReplacedOrDeleted: 50)),
+                       #"{"background":true,"cmd":"commit","max_replaced_or_deleted":50,"scheduled":true}"#)
+        XCTAssertEqual(try s(.scheduledCommit(maxReplacedOrDeleted: nil)),
+                       #"{"background":true,"cmd":"commit","scheduled":true}"#)
         XCTAssertEqual(try s(.takeOver(token: 9, otherMacStopped: true)),
                        #"{"cmd":"take_over","other_mac_stopped":true,"token":9}"#)
         XCTAssertEqual(try s(.resume(token: 3)), #"{"cmd":"resume","token":3}"#)
         XCTAssertEqual(try s(.resumePlan), #"{"cmd":"resume_plan"}"#)
         XCTAssertEqual(try s(.catalogRecovery(token: 4)), #"{"cmd":"catalog_recovery","token":4}"#)
         XCTAssertEqual(try s(.discard()), #"{"cmd":"discard"}"#)
+    }
+
+    func testLeftForLaterAndUnsentDecode() throws {
+        let job = #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"version":3,"being_saved":1,"waiting":[{"path":"/a","reason":"it is still being saved"},{"path":"/b","reason":"it would become empty"}]}}"#
+        let j = try LT.decoder.decode(JobResult.self, from: Data(job.utf8))
+        XCTAssertEqual(j.leftForLater.beingSaved, 1)
+        XCTAssertEqual(j.leftForLater.waiting?.count, 2)
+        XCTAssertEqual(j.leftForLater.needsPerson.map(\.path), ["/b"])
+        // An upload that a person started says nothing about it.
+        let old = #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"version":3}}"#
+        XCTAssertEqual(try LT.decoder.decode(JobResult.self, from: Data(old.utf8)).leftForLater, LeftForLater())
+        let unsent = #"{"items":[{"path":"/a","what":"new","size":3,"text":"/a (new file, 3 B)"}],"bytes":3,"unfinished_upload":true,"saved":false}"#
+        let u = try LT.decoder.decode(UnsentReply.self, from: Data(unsent.utf8))
+        XCTAssertTrue(u.unfinishedUpload && u.items.count == 1)
+        let held = LeftOut(path: "/a", reason: "the vault has a different version of it than the one this was made from")
+        XCTAssertTrue(held.isWhole && held.replacesAnother)
+        XCTAssertFalse(LeftOut(path: "/a", reason: "part of it is missing").isWhole)
     }
 
     func testStatusAndJobResultDecode() throws {
@@ -106,6 +127,88 @@ final class ModelTests: XCTestCase {
         let left = try LT.decoder.decode(ChangeSet.self, from: Data(#"{"left_out":[{"path":"/a","reason":"r"}]}"#.utf8))
         XCTAssertTrue(left.isEmpty)
         XCTAssertEqual(left.leftOut.count, 1)
+    }
+
+    /// Folders and metadata are changes of their own. What is passed over is listed, no more.
+    func testFoldersAndMetadataCount() throws {
+        func set(_ json: String) throws -> ChangeSet {
+            try LT.decoder.decode(ChangeSet.self, from: Data(json.utf8))
+        }
+        for one in [#"{"dirs_deleted":["/a"]}"#, #"{"dirs_purged":["/a"]}"#, #"{"dirs_restored":["/a"]}"#,
+                    #"{"restored":[{"path":"/a","size":1,"sha512":"x"}]}"#,
+                    #"{"meta_changed":[{"path":"/a","folder":false,"old_mode":420,"new_mode":493,"old_mtime":1600000000,"new_mtime":1600000000}]}"#]
+        {
+            let c = try set(one)
+            XCTAssertFalse(c.isEmpty, one)
+            XCTAssertEqual(c.destructiveCount, 0, one)
+        }
+        let m = try set(#"{"meta_changed":[{"path":"/a","folder":true,"old_mode":420,"new_mode":493,"old_mtime":1600000000,"new_mtime":1700000000}]}"#).metaChanged[0]
+        XCTAssertTrue(m.detail.hasPrefix("permissions 644 → 755, date "), m.detail)
+        let s = try set(#"{"skipped":[{"path":"/x/._d","folder":true,"reason":"r"},{"path":"/x/._f","folder":false,"reason":"r"}]}"#)
+        XCTAssertTrue(s.isEmpty)
+        XCTAssertEqual(s.skipped.map(\.detail), ["whole folder: r", "r"])
+        // An older mount sends none of these.
+        XCTAssertTrue(try set("{}").isEmpty)
+    }
+
+    /// Two deletions at one path are two rows, and each request names its own.
+    func testEachDeletedItemIsNamedExactly() throws {
+        let r = try LT.decoder.decode(DeletedReply.self, from: Data(
+            #"{"items":[{"path":"/w/a","folder":false,"files":1,"bytes":3,"deleted_at":1600000001,"uid":-9223372036854775807,"restore_first":{"path":"/w","uid":9007199254740993,"deleted_at":1600000002}},{"path":"/w/a","folder":false,"files":1,"bytes":3,"deleted_at":1600000001,"uid":9223372036854775807,"restore_first":null}]}"#.utf8))
+        XCTAssertEqual(r.items.map(\.uid), [-9223372036854775807, 9223372036854775807])
+        XCTAssertNotEqual(r.items[0].id, r.items[1].id)
+        // No digit is lost on the way, though these do not fit into a Double.
+        XCTAssertEqual(r.items[0].restoreFirst?.uid, 9007199254740993)
+        XCTAssertNil(r.items[1].restoreFirst)
+        let sent = String(decoding: try ControlRequest.restore(r.items[1]).json(), as: UTF8.self)
+        XCTAssertTrue(sent.contains(#""uid":9223372036854775807"#), sent)
+        XCTAssertTrue(sent.contains(#""deleted_at":1600000001"#), sent)
+        XCTAssertFalse(sent.contains("to_top"), sent)
+        let top = String(decoding: try ControlRequest.restore(r.items[0], toTop: true).json(), as: UTF8.self)
+        XCTAssertTrue(top.contains(#""to_top":true"#), top)
+
+        // An older mount gives no identity: then it is the most recent one at the path.
+        let old = try LT.decoder.decode(DeletedReply.self, from: Data(
+            #"{"items":[{"path":"/a","folder":false,"files":1,"bytes":3,"deleted_at":5}]}"#.utf8)).items[0]
+        let plain = ControlRequest.restore(old)
+        XCTAssertNil(plain.uid)
+        XCTAssertNil(plain.deletedAt)
+        XCTAssertEqual(plain.path, "/a")
+    }
+
+    func testWhatIsSaidAboutARestoredItem() throws {
+        let item = try LT.decoder.decode(DeletedReply.self, from: Data(
+            #"{"items":[{"path":"/w/a","folder":false,"files":1,"bytes":3,"deleted_at":5,"uid":7}]}"#.utf8)).items[0]
+        XCTAssertEqual(item.said(restoredAt: "/w/a", toTop: false), "Restored a.")
+        XCTAssertEqual(item.said(restoredAt: "/a", toTop: true), "Restored a into the top folder.")
+        XCTAssertEqual(item.said(restoredAt: "/a (restored 5)", toTop: true),
+                       "Restored as /a (restored 5): something else now has the old name.")
+    }
+
+    /// Nobody is told that earlier words stopped working if that is not known.
+    func testWhatIsSaidAboutEarlierWords() throws {
+        func answer(_ json: String) throws -> KitConfirmation {
+            try LT.decoder.decode(KitConfirmation.self, from: Data(json.utf8))
+        }
+        let none = try answer(#"{"confirmed":true,"earlier_words":"none"}"#)
+        XCTAssertNil(none.aboutEarlierWords)
+        XCTAssertTrue(none.onlyTheseWords)
+        let stopped = try answer(#"{"confirmed":true,"earlier_words":"stopped"}"#)
+        XCTAssertEqual(stopped.aboutEarlierWords, "Earlier recovery words no longer open this vault.")
+        XCTAssertTrue(stopped.onlyTheseWords)
+        for unsure in [#"{"confirmed":true,"earlier_words":"unconfirmed"}"#, #"{"confirmed":true}"#,
+                       #"{"confirmed":true,"earlier_words":"something new"}"#]
+        {
+            let r = try answer(unsure)
+            XCTAssertFalse(r.onlyTheseWords, unsure)
+            XCTAssertTrue(r.aboutEarlierWords?.contains("cannot confirm") ?? false, unsure)
+        }
+    }
+
+    func testCleanUpSaysThatTheRepackingWasLeftOut() throws {
+        let j = #"{"purged":1,"blobs_deleted":0,"blobs_written":0,"bytes_moved":0,"files_verified":0"#
+        XCTAssertEqual(try LT.decoder.decode(CleanupJobData.self, from: Data((j + #","repack_left_out":true}"#).utf8)).repackLeftOut, true)
+        XCTAssertNil(try LT.decoder.decode(CleanupJobData.self, from: Data((j + "}").utf8)).repackLeftOut)
     }
 
     func testInternetModes() throws {
@@ -293,12 +396,51 @@ final class PolicyTests: XCTestCase {
         p.arguments = ["30"]
         try p.run()
         let known = try XCTUnwrap(VaultProcess(pid: p.processIdentifier))
-        XCTAssertTrue(known.isRunning)
+        XCTAssertEqual(known.state, .running)
         XCTAssertFalse(known.waitForEnd(0.1))
         p.terminate()
         XCTAssertTrue(known.waitForEnd(5))
         XCTAssertNil(VaultProcess(pid: p.processIdentifier))
         XCTAssertNil(VaultProcess(pid: 0))
+    }
+
+    /// "macOS did not say" is not "it has ended": the vault's keys may still be in memory.
+    func testUnknownIsNotLocked() throws {
+        let start = VaultProcess.Start(seconds: 7, microseconds: 1)
+        let answer = Answers()
+        let look: @Sendable (Int32) -> VaultProcess.Lookup = { _ in answer.next }
+
+        answer.next = .found(start)
+        let known = try XCTUnwrap(VaultProcess(pid: 4711, look: look))
+        XCTAssertEqual(known.state, .running)
+        answer.next = .failed
+        XCTAssertEqual(known.state, .unknown)
+        XCTAssertFalse(known.waitForEnd(0.1))
+        XCTAssertFalse(VaultLock.atOnce(socketPath: nil, process: known, within: 0.1))
+        // Its number went to another process, or to none.
+        answer.next = .found(.init(seconds: 8, microseconds: 1))
+        XCTAssertEqual(known.state, .ended)
+        answer.next = .none
+        XCTAssertTrue(known.waitForEnd(0.1))
+
+        // Asked first while macOS did not say: it counts as there until nothing has its number.
+        answer.next = .failed
+        let unsure = try XCTUnwrap(VaultProcess(pid: 4711, look: look))
+        XCTAssertEqual(unsure.state, .unknown)
+        answer.next = .found(start)
+        XCTAssertEqual(unsure.state, .unknown)
+        XCTAssertFalse(VaultLock.atOnce(socketPath: nil, process: unsure, within: 0.1))
+        answer.next = .none
+        XCTAssertEqual(unsure.state, .ended)
+    }
+
+    private final class Answers: @unchecked Sendable { var next = VaultProcess.Lookup.none }
+
+    func testVolumeListed() {
+        XCTAssertEqual(VaultVolume.isListed(at: "/"), false, "the start volume is not LockTight's")
+        XCTAssertEqual(VaultVolume.isListed(at: "/tmp/no such folder"), false)
+        XCTAssertEqual(MountEvent.parse(#"{"event":"volume_left","mountpoint":"/a","error":"busy"}"#),
+                       .volumeLeft(mountpoint: "/a", why: "busy"))
     }
 
     func testRecoveryWordsState() throws {

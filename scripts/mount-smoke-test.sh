@@ -27,10 +27,35 @@ export LOCKTIGHT_PASSPHRASE="Smoke-Test-Passphrase!"
 export LOCKTIGHT_NEW_PASSPHRASE="Smoke-Test-Passphrase!"
 MOUNT_PID=""
 
+listed() { /sbin/mount | grep -q " on $MNT "; }
+
+# Whatever waits for the volume (the command that runs now) must not wait forever: after this many
+# seconds the vault's process is ended, macOS reports an error to the command, and the test fails.
+LIMIT=240
+WATCH=""
+watch_mount() {
+    (
+        trap 'exit 0' TERM
+        for _ in $(seq 1 "$LIMIT"); do sleep 1; done
+        echo "FAIL: no result after $LIMIT seconds. If this was the first listing, macOS may be keeping" >&2
+        echo "this terminal app from the volume: System Settings → Privacy & Security → Files & Folders." >&2
+        kill -9 "$MOUNT_PID" 2>/dev/null
+    ) &
+    WATCH=$!
+}
+
 cleanup() {
+    [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
     if [ -n "$MOUNT_PID" ] && kill -0 "$MOUNT_PID" 2>/dev/null; then
-        "$LT" unmount >/dev/null 2>&1 || diskutil unmount force "$MNT" >/dev/null 2>&1 || true
+        "$LT" unmount --now >/dev/null 2>&1 || true
+        for _ in $(seq 1 60); do kill -0 "$MOUNT_PID" 2>/dev/null || break; sleep 0.25; done
+        kill -9 "$MOUNT_PID" 2>/dev/null || true
         wait "$MOUNT_PID" 2>/dev/null || true
+    fi
+    if listed; then diskutil unmount force "$MNT" >/dev/null 2>&1 || true; fi
+    if listed; then
+        echo "macOS still lists the empty test volume at $MNT. Remove it with: diskutil unmount force \"$MNT\"" >&2
+        return
     fi
     rm -rf "$W"
 }
@@ -57,6 +82,7 @@ head -c 3000000 /dev/urandom >"$SRC/photos/pic.raw"
 step "Mount (nobrowse) at $MNT"
 "$LT" mount --at "$MNT" --nobrowse >"$W/mount.log" 2>&1 &
 MOUNT_PID=$!
+watch_mount
 for _ in $(seq 1 60); do
     "$LT" status 2>/dev/null | grep -q "^Mounted at" && break
     kill -0 "$MOUNT_PID" 2>/dev/null || fail "mount exited"
@@ -122,6 +148,17 @@ TAGHEX=$(python3 -I -c 'import plistlib;print(plistlib.dumps(["Red\n6"],fmt=plis
 xattr -wx "$TAG" "$TAGHEX" "$MNT/new/new.bin" || fail "could not set a Finder tag"
 echo "ok: a Finder tag can be set"
 
+step "What an automatic upload would take"
+# These files are complete and closed, so once nothing is written for a while none is left out.
+for _ in $(seq 1 45); do
+    "$LT" changes --automatic >"$W/auto.out"
+    grep -q "leaves these out" "$W/auto.out" || break
+    sleep 1
+done
+grep -q "leaves these out" "$W/auto.out" && fail "a saved file is left out: $(tail -5 "$W/auto.out")"
+grep -q "new.bin" "$W/auto.out" || fail "the new file is not in the automatic upload"
+echo "ok: files that were saved and closed are uploaded automatically"
+
 step "Pre-Flight Diff and commit"
 "$LT" changes
 "$LT" commit -y | tail -1
@@ -134,7 +171,9 @@ step "Unmount"
 "$LT" unmount
 wait "$MOUNT_PID" || true
 MOUNT_PID=""
-mount | grep -q " on $MNT " && fail "still mounted"
+kill "$WATCH" 2>/dev/null || true
+WATCH=""
+listed && fail "still mounted"
 
 step "Read back from the vault and verify"
 [ "$("$LT" ls / | tr '\n' ' ')" = "bundle.zip docs/ new/ " ] || fail "vault root: $("$LT" ls / | tr '\n' ' ')"

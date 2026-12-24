@@ -21,7 +21,7 @@ use crate::lease::LockCodec;
 use crate::local_blob::{LocalBlob, read_local};
 use crate::names::{ObjectName, config_name, object_name};
 use crate::packer::{PackItem, PackOutput, PackSource, Packer, PackerConfig};
-use crate::preflight::{ChangeSet, FileChange, LeftOut, Overwrite, Rename};
+use crate::preflight::{ChangeSet, FileChange, LeftOut, MetaChange, Overwrite, Rename, Skipped};
 use crate::progress::Progress;
 use crate::reader::{BlobLoc, FileSink, FileTarget, ReadCtx, ReadFile, read_files};
 use crate::restore_names::RestoreNames;
@@ -100,7 +100,8 @@ pub(crate) struct LocalState {
     #[serde(default)]
     pub(crate) kit_pending: bool,
     /// Names of the settings files of recovery kits that are being replaced, noted before the
-    /// replacement starts. They go to the trash once a kit is confirmed.
+    /// replacement starts. They go to the trash once a kit is confirmed. The catalog has a list
+    /// of its own (`kit::KitRecord`), for when this file is lost.
     #[serde(default)]
     pub(crate) old_configs: Vec<String>,
 }
@@ -167,8 +168,8 @@ pub enum PutAction {
     Overwrite {
         old_node: i64,
     },
-    /// The contents are the same; only Finder tags or other attributes differ.
-    UpdateAttrs {
+    /// The contents are the same; Finder tags, other attributes, permissions or the date differ.
+    UpdateMeta {
         node: i64,
     },
     Unchanged,
@@ -238,6 +239,34 @@ pub struct RmPlan {
     pub changes: ChangeSet,
 }
 
+/// A change to the file list alone (a new folder, a move, something restored), to be reviewed
+/// before it is made.
+#[derive(Clone, Debug)]
+pub struct EditPlan {
+    pub version: u64,
+    pub changes: ChangeSet,
+    edit: Edit,
+}
+
+#[derive(Clone, Debug)]
+enum Edit {
+    Mkdir {
+        path: String,
+    },
+    Move {
+        node: i64,
+        parent: i64,
+        name: String,
+    },
+    /// Everything that was deleted together with `node` comes back with it.
+    Restore {
+        node: i64,
+        deleted_at: i64,
+        parent: i64,
+        name: String,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GetReport {
     pub files: u64,
@@ -300,20 +329,54 @@ pub struct StatusReport {
     pub garbage_bytes: u64,
 }
 
+/// Which deleted item this is: its lasting identity, and the deletion that it went with. Another
+/// item with the same path has another one, and an item that is gone for good never gets its
+/// identity back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeletedId {
+    pub uid: i64,
+    pub deleted_at: i64,
+}
+
+/// A deleted folder that has to come back before something inside it can.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RestoreFirst {
+    pub path: String,
+    #[serde(flatten)]
+    pub id: DeletedId,
+}
+
 /// One deleted file or folder that can still be restored.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeletedItem {
+    /// Together with `deleted_at` its exact identity (see [`DeletedId`]).
+    pub uid: i64,
     pub path: String,
     pub folder: bool,
     /// Files deleted with it (1 for a file).
     pub files: u64,
     pub bytes: u64,
     pub deleted_at: i64,
+    /// Its folder is deleted too, so this one comes first. Without it the item can only go into
+    /// the top folder.
+    pub restore_first: Option<RestoreFirst>,
+}
+
+impl DeletedItem {
+    pub fn id(&self) -> DeletedId {
+        DeletedId {
+            uid: self.uid,
+            deleted_at: self.deleted_at,
+        }
+    }
 }
 
 pub fn new_vault_id() -> [u8; 16] {
     random_array()
 }
+
+/// The permission bits of a mode, without the kind of file.
+const MODE_BITS: u32 = 0o7777;
 
 fn mtime_of(md: &std::fs::Metadata) -> i64 {
     md.mtime()
@@ -386,6 +449,7 @@ impl Vault {
         v.acquire_lease().await?;
         v.claim_writer = true;
         v.txn_begin()?;
+        v.note_first_kit()?;
         v.txn_commit()?;
         v.upload_snapshot().await?;
         v.release().await?;
@@ -1121,12 +1185,13 @@ impl Vault {
     /// file lists, 1: settings, 2: the lease).
     async fn own_objects(&self) -> Result<Vec<(u8, ObjectInfo)>> {
         let cfg = config_name(&self.config.recovery_public);
+        let kits = self.known_kits()?;
         let names = self.keys.names();
         let listed = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
         let mut ours: Vec<(u8, ObjectInfo)> = listed
             .into_iter()
             .filter_map(|o| {
-                let rank = if o.name == cfg || self.state.old_configs.contains(&o.name) {
+                let rank = if o.name == cfg || kits.contains(&o.name) {
                     1
                 } else {
                     match names.decode(&o.name)? {
@@ -1753,20 +1818,7 @@ impl Vault {
             )));
         }
         let mut scan = Scan::default();
-        for src in sources {
-            let md = std::fs::symlink_metadata(src).map_err(|e| {
-                Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", src.display()),
-                ))
-            })?;
-            let name = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| Error::Invalid(format!("cannot copy {}", src.display())))?
-                .to_string();
-            scan.walk(src, &md, &join_path(dest_dir, &name));
-        }
+        let once = scan.add_sources(sources, dest_dir)?;
         // Parent folders of dest_dir that do not exist yet.
         let mut missing = Vec::new();
         let mut p = dest_dir.to_string();
@@ -1775,14 +1827,22 @@ impl Vault {
             p = parent_of(&p).0;
         }
         missing.reverse();
-        resolve_put(
+        let mut plan = resolve_put(
             &self.catalog,
             self.version(),
             scan,
             format!("copy into {dest_dir}"),
             missing,
             false,
-        )
+        )?;
+        if !once.is_empty() {
+            let shown: Vec<String> = once.iter().map(|p| p.display().to_string()).collect();
+            plan.changes.notes.push(format!(
+                "Chosen twice, or inside a folder that is chosen too, so uploaded once: {}",
+                crate::preflight::some_of(&shown, 10)
+            ));
+        }
+        Ok(plan)
     }
 
     /// Build the Pre-Flight Diff for copying individual local files (or symlinks, or empty
@@ -1937,7 +1997,7 @@ impl Vault {
             }
         }
         let other_changes = plan.entries.iter().any(|e| match (&e.action, &e.kind) {
-            (PutAction::UpdateAttrs { .. }, _) => true,
+            (PutAction::UpdateMeta { .. }, _) => true,
             (PutAction::Unchanged | PutAction::ExistingDir, _) => false,
             (_, kind) => !matches!(kind, EntryKind::File),
         });
@@ -2075,8 +2135,14 @@ impl Vault {
                 (PutAction::CreateDir, _) => {
                     let node = self.catalog.mkdirs(&e.vault_path, e.mtime)?;
                     self.catalog.set_attrs(node, &e.attrs)?;
+                    self.catalog
+                        .set_meta(node, Some(e.mode & MODE_BITS), Some(e.mtime))?;
                 }
-                (PutAction::UpdateAttrs { node }, _) => self.catalog.set_attrs(*node, &e.attrs)?,
+                (PutAction::UpdateMeta { node }, _) => {
+                    self.catalog.set_attrs(*node, &e.attrs)?;
+                    self.catalog
+                        .set_meta(*node, Some(e.mode & MODE_BITS), Some(e.mtime))?;
+                }
                 // Left out: the vault keeps the copy it has, if any.
                 (_, EntryKind::File)
                     if !matches!(e.action, PutAction::Unchanged)
@@ -2140,9 +2206,12 @@ impl Vault {
 
     // ================================================================ delete / restore / rename
 
+    /// Plan to delete `paths` with everything inside them. What is shown and what is deleted come
+    /// from one list, in which every file and folder stands once.
     pub fn plan_rm(&self, paths: &[String], recursive: bool) -> Result<RmPlan> {
         let mut changes = ChangeSet::new("delete");
         let mut nodes = Vec::new();
+        let mut seen = HashSet::new();
         for p in paths {
             let n = self.catalog.resolve_required(p)?;
             if n.parent_id.is_none() {
@@ -2154,16 +2223,19 @@ impl Vault {
                 )));
             }
             for (path, node) in self.catalog.subtree(n.node_id, false)? {
-                if node.node_type != NodeType::Dir {
+                if !seen.insert(node.node_id) {
+                    continue; // already in a folder that is deleted, or named twice
+                }
+                nodes.push(node.node_id);
+                if node.is_dir() {
+                    changes.dirs_deleted.push(path);
+                } else {
                     changes.deleted.push(FileChange {
                         path,
                         size: node.size_bytes,
                         sha512: hex_sha(&node.sha512),
                     });
-                } else if node.node_id == n.node_id && changes.deleted.is_empty() {
-                    changes.notes.push(format!("folder {path} will be removed"));
                 }
-                nodes.push(node.node_id);
             }
         }
         Ok(RmPlan {
@@ -2203,7 +2275,6 @@ impl Vault {
         Ok(v)
     }
 
-    /// Restore the most recently soft-deleted item at `path`. Returns the restored path.
     /// Deleted items that can still be restored (until `gc` removes them for good), newest first:
     /// each deleted file or folder once, not everything inside a deleted folder.
     pub fn deleted_items(&self, limit: usize) -> Result<Vec<DeletedItem>> {
@@ -2236,12 +2307,24 @@ impl Vault {
             } else {
                 (1, size)
             };
+            let restore_first = match self.catalog.deleted_folder_above(node_id)? {
+                Some(f) => Some(RestoreFirst {
+                    path: self.catalog.path_of(f.node_id)?,
+                    id: DeletedId {
+                        uid: self.lasting_id(f.node_id)?,
+                        deleted_at: f.deleted_at.unwrap_or_default(),
+                    },
+                }),
+                None => None,
+            };
             out.push(DeletedItem {
+                uid: self.lasting_id(node_id)?,
                 path: self.catalog.path_of(node_id)?,
                 folder,
                 files,
                 bytes,
                 deleted_at: at,
+                restore_first,
             });
         }
         Ok(out)
@@ -2261,47 +2344,203 @@ impl Vault {
         self.change_passphrase(new.as_bytes(), kf.kdf)
     }
 
+    fn lasting_id(&self, node_id: i64) -> Result<i64> {
+        self.catalog.uid_of(node_id)?.ok_or_else(|| {
+            Error::Integrity(format!("item {node_id} of the catalog has no identity"))
+        })
+    }
+
+    /// Restore the most recently deleted item at `path`. Returns the restored path.
     pub async fn undelete(&mut self, path: &str) -> Result<String> {
+        self.edit_now(|v| v.plan_undelete(path)).await
+    }
+
+    /// Restore exactly this deleted item, whatever else was deleted at the same path. If its
+    /// folder is deleted too, that folder comes first, unless the item goes into the top folder
+    /// (`to_top`). Returns the restored path.
+    pub async fn restore(&mut self, id: DeletedId, to_top: bool) -> Result<String> {
+        self.edit_now(|v| v.plan_restore(id, to_top)).await
+    }
+
+    pub async fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.edit_now(|v| v.plan_mkdir(path)).await.map(|_| ())
+    }
+
+    /// Preview a new folder, with the folders above it that do not exist yet.
+    pub fn plan_mkdir(&self, path: &str) -> Result<EditPlan> {
+        if self.catalog.resolve(path)?.is_some() {
+            return Err(Error::Exists(path.to_string()));
+        }
+        let path = format!("/{}", split_path(path)?.join("/"));
+        let mut changes = ChangeSet::new("new folder");
+        let mut p = path.clone();
+        let there = loop {
+            match self.catalog.resolve(&p)? {
+                Some(n) => break n,
+                None => changes.dirs_created.push(p.clone()),
+            }
+            p = parent_of(&p).0;
+        };
+        if !there.is_dir() {
+            return Err(Error::Exists(format!(
+                "{path}: a file is in the way at {p}"
+            )));
+        }
+        changes.dirs_created.reverse();
+        Ok(self.edit_plan(changes, Edit::Mkdir { path }))
+    }
+
+    /// Preview renaming or moving a file or folder.
+    pub fn plan_mv(&self, src: &str, dst: &str) -> Result<EditPlan> {
+        let (node, parent, name) = Self::mv_target(&self.catalog, src, dst)?;
+        let mut changes = ChangeSet::new("rename or move");
+        changes.renamed.push(Rename {
+            from: self.catalog.path_of(node)?,
+            to: join_path(&self.catalog.path_of(parent)?, &name),
+        });
+        Ok(self.edit_plan(changes, Edit::Move { node, parent, name }))
+    }
+
+    /// Preview restoring the most recently deleted item at `path`.
+    pub fn plan_undelete(&self, path: &str) -> Result<EditPlan> {
         let (parent_path, name) = parent_of(path);
-        self.begin_write().await?;
-        let r = async {
-            let parent = self.catalog.resolve_required(&parent_path)?;
-            let cand: Option<(i64, i64)> = self
-                .catalog
-                .conn()
-                .query_row(
-                    "SELECT node_id, deleted_at FROM nodes WHERE parent_id = ?1 AND name = ?2 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, node_id DESC LIMIT 1",
-                    rusqlite::params![parent.node_id, name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map(Some)
-                .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })?;
-            let Some((node_id, ts)) = cand else {
-                return Err(Error::NotFound(format!("no deleted item at {path} (it may have been purged by GC)")));
+        let parent = self
+            .catalog
+            .resolve(&parent_path)?
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "the folder {parent_path}. If it was deleted too, restore it first"
+                ))
+            })?;
+        let mut found = self.catalog.conn().prepare(
+            "SELECT node_id FROM nodes WHERE parent_id = ?1 AND name = ?2
+             AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, node_id DESC LIMIT 1",
+        )?;
+        let node = found
+            .query_map(rusqlite::params![parent.node_id, name], |r| r.get(0))?
+            .next()
+            .transpose()?
+            .map_or(Ok(None), |id: i64| self.catalog.node(id))?;
+        let Some(node) = node else {
+            return Err(Error::NotFound(format!(
+                "no deleted item at {path} (it may have been purged by GC)"
+            )));
+        };
+        self.plan_bring_back(&node, parent.node_id)
+    }
+
+    /// Preview restoring exactly this deleted item (see [`Vault::restore`]).
+    pub fn plan_restore(&self, id: DeletedId, to_top: bool) -> Result<EditPlan> {
+        let node = self
+            .catalog
+            .node_by_uid(id.uid)?
+            .filter(|n| n.deleted_at == Some(id.deleted_at));
+        let Some(node) = node else {
+            return Err(Error::Stale(
+                "This item is no longer in Recently Deleted. It was restored or removed for good \
+                 meanwhile. Nothing was restored."
+                    .into(),
+            ));
+        };
+        let parent = match (to_top, node.parent_id) {
+            (true, _) | (_, None) => ROOT_ID,
+            (false, Some(p)) => {
+                if let Some(f) = self.catalog.deleted_folder_above(node.node_id)? {
+                    return Err(Error::Refused(format!(
+                        "The folder {} is deleted too. Restore that folder first, or restore {} \
+                         into the top folder.",
+                        self.catalog.path_of(f.node_id)?,
+                        node.name
+                    )));
+                }
+                p
+            }
+        };
+        self.plan_bring_back(&node, parent)
+    }
+
+    fn plan_bring_back(&self, node: &NodeRow, parent: i64) -> Result<EditPlan> {
+        let stamp = node.deleted_at.unwrap_or_default();
+        // Never in the place of something that is there now.
+        let mut name = node.name.clone();
+        let mut n = 1;
+        while self.catalog.child(parent, &name)?.is_some() {
+            name = match n {
+                1 => format!("{} (restored {stamp})", node.name),
+                n => format!("{} (restored {stamp}) {n}", node.name),
             };
+            n += 1;
+        }
+        let old = self.catalog.path_of(node.node_id)?;
+        let new = join_path(&self.catalog.path_of(parent)?, &name);
+        let mut changes = ChangeSet::new("restore");
+        for (path, x) in self.catalog.subtree(node.node_id, true)? {
+            if x.deleted_at != Some(stamp) {
+                continue;
+            }
+            let path = format!("{new}{}", path.strip_prefix(&old).unwrap_or_default());
+            if x.is_dir() {
+                changes.dirs_restored.push(path);
+            } else {
+                changes.restored.push(FileChange {
+                    path,
+                    size: x.size_bytes,
+                    sha512: hex_sha(&x.sha512),
+                });
+            }
+        }
+        Ok(self.edit_plan(
+            changes,
+            Edit::Restore {
+                node: node.node_id,
+                deleted_at: stamp,
+                parent,
+                name,
+            },
+        ))
+    }
+
+    fn edit_plan(&self, changes: ChangeSet, edit: Edit) -> EditPlan {
+        EditPlan {
+            version: self.version(),
+            changes,
+            edit,
+        }
+    }
+
+    /// Make a reviewed change to the file list. Returns the path of the new, moved or restored
+    /// item.
+    pub async fn execute_edit(&mut self, plan: EditPlan) -> Result<String> {
+        self.edit_now(|v| {
+            v.check_plan_version(plan.version)?;
+            Ok(plan)
+        })
+        .await
+    }
+
+    /// Plan a change to the file list once the newest one has arrived and no other Mac can change
+    /// it, and make it.
+    async fn edit_now(&mut self, plan: impl FnOnce(&Vault) -> Result<EditPlan>) -> Result<String> {
+        if let Err(e) = self.begin_write().await {
+            let _ = self.release().await;
+            return Err(e);
+        }
+        let r = async {
+            let plan = plan(self)?;
             self.txn_begin()?;
-            let res = (|| -> Result<String> {
-                let mut final_name = name.clone();
-                if self.catalog.child(parent.node_id, &name)?.is_some() {
-                    final_name = format!("{name} (restored {ts})");
-                    self.catalog.rename(node_id, parent.node_id, &final_name)?;
+            let done = Self::apply_edit(&self.catalog, &plan.edit)
+                .and_then(|p| self.txn_commit().map(|_| p));
+            match done {
+                Ok(p) => {
+                    self.upload_snapshot().await?;
+                    Ok(p)
                 }
-                for (_, n) in self.catalog.subtree(node_id, true)? {
-                    if n.deleted_at == Some(ts) {
-                        self.catalog.undelete(n.node_id)?;
-                    }
-                }
-                Ok(join_path(&parent_path, &final_name))
-            })();
-            let restored = match res.and_then(|p| self.txn_commit().map(|_| p)) {
-                Ok(p) => p,
                 Err(e) => {
                     self.txn_rollback();
-                    return Err(e);
+                    Err(e)
                 }
-            };
-            self.upload_snapshot().await?;
-            Ok(restored)
+            }
         }
         .await;
         let rel = self.release().await;
@@ -2310,14 +2549,29 @@ impl Vault {
         Ok(p)
     }
 
-    pub async fn mkdir(&mut self, path: &str) -> Result<()> {
-        self.simple_mutation(|c| {
-            if c.resolve(path)?.is_some() {
-                return Err(Error::Exists(path.to_string()));
+    fn apply_edit(c: &Catalog, edit: &Edit) -> Result<String> {
+        let node = match edit {
+            Edit::Mkdir { path } => c.mkdirs(path, now_unix())?,
+            Edit::Move { node, parent, name } => {
+                c.rename(*node, *parent, name)?;
+                *node
             }
-            c.mkdirs(path, now_unix()).map(|_| ())
-        })
-        .await
+            Edit::Restore {
+                node,
+                deleted_at,
+                parent,
+                name,
+            } => {
+                c.rename(*node, *parent, name)?;
+                for (_, n) in c.subtree(*node, true)? {
+                    if n.deleted_at == Some(*deleted_at) {
+                        c.undelete(n.node_id)?;
+                    }
+                }
+                *node
+            }
+        };
+        c.path_of(node)
     }
 
     /// Apply catalog-only operations (folders, moves, soft deletes) in order, in one commit.
@@ -2340,10 +2594,10 @@ impl Vault {
     /// no other Mac can change it. If the same words now mean another file or folder than before,
     /// nothing moves.
     pub async fn mv(&mut self, src: &str, dst: &str) -> Result<String> {
-        let meant = Self::plan_mv(&self.catalog, src, dst).ok();
+        let meant = Self::mv_target(&self.catalog, src, dst).ok();
         let mut moved = None;
         self.simple_mutation(|c| {
-            let now = Self::plan_mv(c, src, dst)?;
+            let now = Self::mv_target(c, src, dst)?;
             if meant.is_some_and(|m| m != now) {
                 return Err(Error::Invalid(format!(
                     "the vault changed on another Mac, and {src} or {dst} is something else now. \
@@ -2360,7 +2614,7 @@ impl Vault {
     }
 
     /// What `mv` means in this file list: the item, its new folder and its new name.
-    fn plan_mv(c: &Catalog, src: &str, dst: &str) -> Result<(i64, i64, String)> {
+    fn mv_target(c: &Catalog, src: &str, dst: &str) -> Result<(i64, i64, String)> {
         let n = c.resolve_required(src)?;
         if n.parent_id.is_none() {
             return Err(Error::Invalid("cannot move the root".into()));
@@ -2471,6 +2725,7 @@ impl Vault {
         let mut targets = HashMap::new();
         let mut files = Vec::new();
         let mut links = Vec::new();
+        let mut dirs = Vec::new();
         let catalog_base = self.catalog.path_of(node.node_id)?;
         let tree = self.catalog.subtree(node.node_id, false)?;
         let rel_of = |path: &str| -> String {
@@ -2490,6 +2745,10 @@ impl Vault {
                 NodeType::Dir => {
                     if !dest.as_os_str().is_empty() && root.mkdirs(&dest)? {
                         root.set_dir_attrs(&dest, &attrs)?;
+                        // The vault itself is not a folder that someone put there.
+                        if n.parent_id.is_some() {
+                            dirs.push((dest, n.mode, n.mtime));
+                        }
                     }
                     report.dirs += 1;
                 }
@@ -2543,11 +2802,19 @@ impl Vault {
             .total_files
             .store(report.files, std::sync::atomic::Ordering::Relaxed);
         let ctx = self.read_ctx(None)?;
+        let mut folders = root.try_clone()?;
         let sink = read_files(&ctx, files, FileSink::new(root, targets, overwrite)).await?;
         drop(sink);
-        let mut root = DestRoot::open(&base)?;
         for (dest, target) in links {
-            root.symlink(&dest, std::ffi::OsStr::new(&target), overwrite)?;
+            folders.symlink(&dest, std::ffi::OsStr::new(&target), overwrite)?;
+        }
+        // Permissions and dates of the new folders last, the innermost first: whatever is written
+        // into a folder changes its date. Folders that were there before keep theirs.
+        for (dest, mode, mtime) in dirs.into_iter().rev() {
+            let t = std::time::UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
+            if let Err(e) = folders.set_dir_meta(&dest, mode, t) {
+                tracing::warn!("{}: {e}", base.join(&dest).display());
+            }
         }
         Ok(report)
     }
@@ -2739,16 +3006,16 @@ pub fn plan_put_files_in(
     let mut missing: Vec<String> = Vec::new();
     for (local, vault_path) in items {
         let name = parent_of(vault_path).1;
-        if is_macos_clutter(&name) {
-            scan.skipped += 1;
-            continue;
-        }
         let md = std::fs::symlink_metadata(local).map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
                 format!("{}: {e}", local.display()),
             ))
         })?;
+        if is_macos_clutter(&name) {
+            scan.skip(vault_path.clone(), md.is_dir(), HELPER);
+            continue;
+        }
         if !scan.add_item(local, &md, vault_path)? {
             continue;
         }
@@ -2775,16 +3042,36 @@ fn resolve_put(
     let mut changes = ChangeSet::new(label);
     changes.dirs_created.extend(missing_dirs);
     changes.left_out = scan.left_out;
-    let mut entries = Vec::with_capacity(scan.entries.len());
-    let attrs_differ =
-        |e: &PutEntry, node: i64| -> Result<bool> { Ok(catalog.attrs_of(node)? != e.attrs) };
-    for mut e in scan.entries {
+    changes.skipped = scan.skipped;
+    let found = one_place_each(scan.entries, strict)?;
+    let mut entries = Vec::with_capacity(found.len());
+    // Same contents: note what else differs, if anything.
+    let details = |e: &PutEntry, n: &NodeRow, changes: &mut ChangeSet| -> Result<bool> {
+        let attrs = catalog.attrs_of(n.node_id)? != e.attrs;
+        if attrs {
+            changes.attrs_changed.push(e.vault_path.clone());
+        }
+        let (old_mode, new_mode) = (n.mode & MODE_BITS, e.mode & MODE_BITS);
+        let meta = (old_mode, n.mtime) != (new_mode, e.mtime);
+        if meta {
+            changes.meta_changed.push(MetaChange {
+                path: e.vault_path.clone(),
+                folder: n.is_dir(),
+                old_mode,
+                new_mode,
+                old_mtime: n.mtime,
+                new_mtime: e.mtime,
+            });
+        }
+        Ok(attrs || meta)
+    };
+    for mut e in found {
         let existing = catalog.resolve(&e.vault_path)?;
         e.action = match (&e.kind, existing) {
             (EntryKind::Dir, None) => PutAction::CreateDir,
             (EntryKind::Dir, Some(n)) if n.is_dir() => {
-                if attrs_differ(&e, n.node_id)? {
-                    PutAction::UpdateAttrs { node: n.node_id }
+                if details(&e, &n, &mut changes)? {
+                    PutAction::UpdateMeta { node: n.node_id }
                 } else {
                     PutAction::ExistingDir
                 }
@@ -2825,8 +3112,8 @@ fn resolve_put(
                     r.sha512 = Some(new_sha);
                 }
                 if n.size_bytes == e.size && n.sha512.as_deref() == Some(&new_sha[..]) {
-                    if attrs_differ(&e, n.node_id)? {
-                        PutAction::UpdateAttrs { node: n.node_id }
+                    if details(&e, &n, &mut changes)? {
+                        PutAction::UpdateMeta { node: n.node_id }
                     } else {
                         PutAction::Unchanged
                     }
@@ -2862,16 +3149,9 @@ fn resolve_put(
                 });
             }
             (PutAction::Unchanged, _) => changes.unchanged.push(e.vault_path.clone()),
-            (PutAction::UpdateAttrs { .. }, _) => changes.attrs_changed.push(e.vault_path.clone()),
             _ => {}
         }
         entries.push(e);
-    }
-    if scan.skipped > 0 {
-        changes.notes.push(format!(
-            "{} macOS metadata files (.DS_Store, ._*) and special files skipped",
-            scan.skipped
-        ));
     }
     if scan.large_attrs > 0 {
         changes.notes.push(format!(
@@ -2890,12 +3170,163 @@ fn resolve_put(
     })
 }
 
+/// Refuse an upload in which two different things would get one place in the vault, before any of
+/// it is sent. Folders with one name become one folder, as `cp -R` does it.
+///
+/// Names that differ only in capital letters stay apart, as everywhere in a vault. Names that
+/// differ only in how their accents are written look the same, and a Mac keeps only one of them in
+/// a folder, so they count as one, unless they lie side by side on a disk that tells them apart.
+/// The files of a Finder change (`strict`) have the names that the mount gave them.
+fn one_place_each(entries: Vec<PutEntry>, strict: bool) -> Result<Vec<PutEntry>> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut out: Vec<PutEntry> = Vec::with_capacity(entries.len());
+    let mut places: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut clashes: Vec<(usize, Vec<PathBuf>)> = Vec::new();
+    'next: for e in entries {
+        let (folder, name) = parent_of(&e.vault_path);
+        let name = if strict { name } else { name.nfc().collect() };
+        let taken = places.entry((folder, name)).or_default();
+        for &i in taken.iter() {
+            let first = &out[i];
+            let one_place = first.vault_path == e.vault_path;
+            let both_folders = matches!((&first.kind, &e.kind), (EntryKind::Dir, EntryKind::Dir));
+            if one_place && (both_folders || first.local == e.local) {
+                continue 'next;
+            }
+            if one_place || first.local.parent() != e.local.parent() {
+                match clashes.iter_mut().find(|(f, _)| *f == i) {
+                    Some((_, others)) => others.push(e.local),
+                    None => clashes.push((i, vec![e.local])),
+                }
+                continue 'next;
+            }
+        }
+        taken.push(out.len());
+        out.push(e);
+    }
+    if clashes.is_empty() {
+        return Ok(out);
+    }
+    let lines: Vec<String> = clashes
+        .iter()
+        .map(|(i, others)| {
+            let locals: Vec<String> = std::iter::once(&out[*i].local)
+                .chain(others)
+                .map(|p| p.display().to_string())
+                .collect();
+            format!("{} from {}", out[*i].vault_path, locals.join(" and "))
+        })
+        .collect();
+    let more = match lines.len() {
+        n if n > 10 => format!("\nand {} more", n - 10),
+        _ => String::new(),
+    };
+    Err(Error::Refused(format!(
+        "Nothing was uploaded, because different files or folders would get the same place in the \
+         vault. Rename them, or upload them into different folders:\n{}{more}",
+        lines[..lines.len().min(10)].join("\n")
+    )))
+}
+
+/// Something chosen for an upload, and where it is on the disk.
+struct Source<'a> {
+    path: &'a Path,
+    name: String,
+    md: std::fs::Metadata,
+    /// Its own path without links on the way, and the folders that it lies in, the closest first.
+    real: PathBuf,
+    within: Vec<(PathBuf, FileId)>,
+}
+
+/// Device and number of a file: the same for one file however its path is written.
+type FileId = (u64, u64);
+
+fn file_id(md: &std::fs::Metadata) -> FileId {
+    (md.dev(), md.ino())
+}
+
+impl<'a> Source<'a> {
+    fn new(path: &'a Path) -> Result<Source<'a>> {
+        let md = std::fs::symlink_metadata(path).map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::Invalid(format!("cannot copy {}", path.display())))?
+            .to_string();
+        // A link is uploaded as a link, so it is not followed here either.
+        let real = if md.is_symlink() {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+            std::fs::canonicalize(parent.unwrap_or(Path::new("."))).map(|p| p.join(&name))
+        } else {
+            std::fs::canonicalize(path)
+        }
+        .unwrap_or_default();
+        let within = real
+            .ancestors()
+            .skip(1)
+            .filter_map(|a| {
+                let md = std::fs::symlink_metadata(a).ok()?;
+                Some((a.to_path_buf(), file_id(&md)))
+            })
+            .collect();
+        Ok(Source {
+            path,
+            name,
+            md,
+            real,
+            within,
+        })
+    }
+
+    /// Whether both are one file or folder. Two hard links to one file are two files.
+    fn same(&self, other: &Source) -> bool {
+        let folder = |s: &Source| s.within.first().map(|(_, id)| *id);
+        if file_id(&self.md) != file_id(&other.md) {
+            return false;
+        }
+        if self.md.is_dir() || self.real == other.real {
+            return true;
+        }
+        if folder(self).is_none() || folder(self) != folder(other) {
+            return false;
+        }
+        // One folder, two spellings: one file on a disk that ignores capital letters.
+        let names = std::fs::read_dir(&self.within[0].0).map(|rd| {
+            use std::os::unix::fs::DirEntryExt;
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.ino() == self.md.ino())
+                .count()
+        });
+        names.is_ok_and(|n| n < 2)
+    }
+
+    /// Where a walk through the folder `other` comes across this one.
+    fn path_inside(&self, other: &Source) -> Option<PathBuf> {
+        if !other.md.is_dir() {
+            return None;
+        }
+        let id = file_id(&other.md);
+        let (above, _) = self.within.iter().find(|(_, i)| *i == id)?;
+        Some(other.path.join(self.real.strip_prefix(above).ok()?))
+    }
+}
+
+/// Why an upload passes something over.
+const HELPER: &str = "macOS keeps its own notes under names like this";
+const NO_FILE: &str = "it is not a file, a folder or a link";
+const NO_NAME: &str = "its name is not readable text";
+
 /// What an upload found on this Mac.
 #[derive(Default)]
 struct Scan {
     entries: Vec<PutEntry>,
-    /// macOS metadata files and special files.
-    skipped: u64,
+    /// Passed over because of their name or kind.
+    skipped: Vec<Skipped>,
     /// Files and folders that cannot be read.
     left_out: Vec<LeftOut>,
     /// Items with attributes too large to keep.
@@ -2910,6 +3341,63 @@ fn left_out(local: &Path, e: &dyn std::fmt::Display) -> LeftOut {
 }
 
 impl Scan {
+    fn skip(&mut self, path: String, folder: bool, reason: &str) {
+        self.skipped.push(Skipped {
+            path,
+            folder,
+            reason: reason.into(),
+        });
+    }
+
+    /// Add everything that was chosen. What is chosen twice, by itself or with a folder around it,
+    /// is added once; returns those paths.
+    fn add_sources(&mut self, chosen: &[PathBuf], dest_dir: &str) -> Result<Vec<PathBuf>> {
+        let mut sources: Vec<Source> = Vec::with_capacity(chosen.len());
+        let mut once = Vec::new();
+        for path in chosen {
+            let s = Source::new(path)?;
+            if sources.iter().any(|o| o.same(&s)) {
+                once.push(path.clone());
+            } else {
+                sources.push(s);
+            }
+        }
+        // Folders before what lies inside them.
+        let (inner, outer): (Vec<&Source>, Vec<&Source>) = sources
+            .iter()
+            .partition(|s| sources.iter().any(|o| s.path_inside(o).is_some()));
+        for s in &outer {
+            self.walk(s.path, &s.md, &join_path(dest_dir, &s.name));
+        }
+        for s in inner {
+            // It may lie in a folder that was passed over or that cannot be read.
+            let reached = outer.iter().any(|o| {
+                s.path_inside(o)
+                    .is_some_and(|p| self.has(&p, &file_id(&s.md)))
+            });
+            if reached {
+                once.push(s.path.to_path_buf());
+            } else {
+                self.walk(s.path, &s.md, &join_path(dest_dir, &s.name));
+            }
+        }
+        Ok(once)
+    }
+
+    /// Whether the walk came across this item, whatever became of it.
+    fn has(&self, local: &Path, id: &FileId) -> bool {
+        let shown = local.display().to_string();
+        self.entries.iter().any(|e| e.local == local)
+            || self.left_out.iter().any(|l| l.path == shown)
+            || self.skipped.iter().any(|s| s.path == shown)
+            // The disk may spell the path in another way.
+            || self.entries.iter().any(|e| {
+                e.local.file_name().map(|n| n.to_ascii_lowercase())
+                    == local.file_name().map(|n| n.to_ascii_lowercase())
+                    && std::fs::symlink_metadata(&e.local).is_ok_and(|m| file_id(&m) == *id)
+            })
+    }
+
     /// Add one file, link or folder (not what is inside it). False if it is a special file.
     fn add_item(&mut self, src: &Path, md: &std::fs::Metadata, vault_path: &str) -> Result<bool> {
         let ft = md.file_type();
@@ -2920,7 +3408,7 @@ impl Scan {
         } else if ft.is_dir() {
             EntryKind::Dir
         } else {
-            self.skipped += 1;
+            self.skip(src.display().to_string(), false, NO_FILE);
             return Ok(false);
         };
         let found = if ft.is_symlink() {
@@ -2950,7 +3438,7 @@ impl Scan {
     fn walk(&mut self, src: &Path, md: &std::fs::Metadata, vault_path: &str) {
         let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if is_macos_clutter(name) {
-            self.skipped += 1;
+            self.skip(src.display().to_string(), md.is_dir(), HELPER);
             return;
         }
         let mut kids = Vec::new();
@@ -2975,7 +3463,8 @@ impl Scan {
         for k in kids {
             let kname = k.file_name();
             let Some(kname) = kname.to_str() else {
-                self.skipped += 1;
+                let folder = k.file_type().is_ok_and(|t| t.is_dir());
+                self.skip(k.path().display().to_string(), folder, NO_NAME);
                 continue;
             };
             match std::fs::symlink_metadata(k.path()) {

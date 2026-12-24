@@ -8,7 +8,7 @@
 
 use crate::data::{PageId, Store};
 use crate::ino::{Ino, OVERLAY_BASE, ZIP_BASE};
-use crate::stage::{HELD_UPGRADE, Kind, LOST_SHORT, Overlay, Row};
+use crate::stage::{Gone, HELD_CONFLICT, HELD_PLACE, HELD_UPGRADE, Kind, LOST_SHORT, Overlay, Row};
 use crate::zip::{self, Directory, Inflater, ZipIndex};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, NodeRow, NodeType, ROOT_ID};
@@ -684,8 +684,11 @@ impl State {
     /// After the catalog changed underneath (another Mac's commit), fix rows whose catalog node
     /// is gone: staged contents and folders become new items, deletes and moves are dropped,
     /// and rows left without a parent move to the top folder.
+    ///
+    /// Whatever would now replace something that it was not made from is held back.
     pub fn reconcile(&mut self) -> Result<Vec<String>> {
         let mut notes = Vec::new();
+        let mut changed = Vec::new();
         let gone: Vec<u64> = self
             .ov
             .referenced()
@@ -710,11 +713,10 @@ impl State {
                 self.ov.remove(r.key, false)?;
             } else {
                 let k = self.ov.new_key()?;
-                notes.push(format!(
-                    "{} was changed on another Mac; your version is kept as a new item",
-                    r.name
-                ));
                 self.ov.rekey(r.key, k)?;
+                if r.kind != Kind::Dir {
+                    changed.push((k, r.name));
+                }
             }
         }
         // A folder changed here got a new number above, and what is in it went along. For the rest,
@@ -740,7 +742,133 @@ impl State {
             self.put(r)?;
         }
         self.note_uids()?;
+        self.hold_conflicts()?;
+        for (key, name) in changed {
+            notes.push(if self.ov.conflict(key).is_some() {
+                format!(
+                    "The vault got another version of {name} after you changed it. Yours is held \
+                     back until you decide"
+                )
+            } else {
+                format!(
+                    "{name} was removed from the vault after you changed it. Your version is kept \
+                     as a new item"
+                )
+            });
+        }
         Ok(notes)
+    }
+
+    /// The folder in the vault that things in folder `dir` go into. A new folder with the name of
+    /// one that is there becomes one with it.
+    fn vault_dir_of(&self, dir: u64) -> Option<i64> {
+        let mut names = Vec::new();
+        let mut d = dir;
+        let mut at = loop {
+            if let Some(b) = self.base_dir_of(d) {
+                break b;
+            }
+            let r = self.ov.get(d).filter(|r| !r.deleted)?;
+            names.push(r.name.clone());
+            d = r.parent;
+        };
+        for name in names.iter().rev() {
+            let n = self.cat.child(at, name).ok().flatten()?;
+            if !n.is_dir() || self.ov.get(n.node_id as u64).is_some() {
+                return None;
+            }
+            at = n.node_id;
+        }
+        Some(at)
+    }
+
+    /// The live item that the vault has where row `r` goes, other than `r` itself.
+    pub fn vault_item_at(&self, r: &Row) -> Result<Option<NodeRow>> {
+        if r.is_base() {
+            // Where it is in the vault nothing else can be.
+            let n = self.cat.node(r.key as i64)?;
+            if n.is_some_and(|n| n.parent_id == Some(r.parent as i64) && n.name == r.name) {
+                return Ok(None);
+            }
+        }
+        let Some(d) = self.vault_dir_of(r.parent) else {
+            return Ok(None);
+        };
+        let n = self.cat.child(d, &r.name)?;
+        Ok(n.filter(|n| n.node_id as u64 != r.key))
+    }
+
+    /// The item in the vault that `r` would replace although nobody said so: it came there after
+    /// `r` was made. (One that Finder replaced has a row that says so.) With its lasting identity.
+    fn in_the_way(&self, r: &Row) -> Result<Option<(NodeRow, i64)>> {
+        if r.deleted || self.local_only(r.key) {
+            return Ok(None);
+        }
+        let Some(n) = self.vault_item_at(r)? else {
+            return Ok(None);
+        };
+        // Two folders become one.
+        let both = !r.is_base() && r.kind == Kind::Dir && n.is_dir();
+        if both || self.ov.get(n.node_id as u64).is_some() {
+            return Ok(None);
+        }
+        let uid = self.cat.uid_of(n.node_id)?.unwrap_or(n.node_id);
+        Ok(Some((n, uid)))
+    }
+
+    /// [`State::in_the_way`], unless the person chose to replace exactly that one.
+    pub fn conflicts_with(&self, r: &Row) -> Result<Option<NodeRow>> {
+        Ok(self
+            .in_the_way(r)?
+            .filter(|(_, uid)| self.ov.conflict(r.key) != Some((*uid, true)))
+            .map(|(n, _)| n))
+    }
+
+    /// Hold row `key` back if it would replace something it was not made from, and let it go
+    /// when it does not any more.
+    fn check_conflict(&mut self, key: u64) -> Result<()> {
+        let Some(r) = self.ov.get(key).cloned() else {
+            return Ok(());
+        };
+        let why = if r.is_base() && !r.staged {
+            HELD_PLACE
+        } else {
+            HELD_CONFLICT
+        };
+        let held = self.ov.incomplete().get(&key).cloned();
+        let ours = held
+            .as_deref()
+            .is_some_and(|h| h == HELD_PLACE || h == HELD_CONFLICT);
+        match self.in_the_way(&r)? {
+            None => {
+                self.ov.set_conflict(key, None)?;
+                if ours {
+                    self.ov.clear_incomplete(key)?;
+                }
+            }
+            Some((_, uid)) if self.ov.conflict(key) == Some((uid, true)) => {}
+            Some((_, uid)) => {
+                self.ov.set_conflict(key, Some((uid, false)))?;
+                if held.is_none() || (ours && held.as_deref() != Some(why)) {
+                    self.ov.set_incomplete(key, why.into())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`State::check_conflict`] for everything that is staged.
+    pub fn hold_conflicts(&mut self) -> Result<()> {
+        let keys: Vec<u64> = self
+            .ov
+            .rows()
+            .filter(|r| !r.deleted)
+            .map(|r| r.key)
+            .collect();
+        for k in keys {
+            self.check_conflict(k)?;
+        }
+        Ok(())
     }
 
     fn note_uids(&mut self) -> Result<()> {
@@ -1613,16 +1741,13 @@ impl MountFs {
         }
     }
 
-    /// Remove `key` from the merged view (folders must be empty).
-    fn remove_key(&self, st: &mut State, key: u64) -> std::result::Result<(), nfsstat3> {
+    /// What happens when `key` is removed from the merged view (folders must be empty). Changes
+    /// nothing yet.
+    fn giving_way(st: &State, key: u64) -> std::result::Result<Gone, nfsstat3> {
         let v = st.view(key).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         if v.kind() == Kind::Dir && !st.children(key).is_empty() {
             return Err(nfsstat3::NFS3ERR_NOTEMPTY);
         }
-        if let Some(p) = v.parent() {
-            st.touch_dir(p);
-        }
-        self.drop_fd(key);
         if key >= OVERLAY_BASE {
             // macOS deletes the companion file when the last tag is removed.
             let untagged = st
@@ -1630,22 +1755,51 @@ impl MountFs {
                 .get(key)
                 .and_then(|r| st.described_by(r))
                 .filter(|x| !st.vault_tags(*x).is_empty());
-            st.ov.remove(key, false).map_err(|e| nfs_err(&e))?;
-            if let Some(x) = untagged {
-                st.ov.set_cleared(x, true).map_err(|e| nfs_err(&e))?;
-                st.note_uid(x).map_err(|e| nfs_err(&e))?;
-            }
-            return Ok(());
+            return Ok(Gone {
+                key,
+                deleted: None,
+                untagged,
+            });
         }
         let mut r = st.row_of(key).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-        if r.staged {
-            let _ = std::fs::remove_file(st.ov.data_path(key));
-        }
         r.staged = false;
         r.deleted = true;
-        st.ov.clear_incomplete(key).map_err(|e| nfs_err(&e))?;
-        st.put(r).map_err(|e| nfs_err(&e))?;
+        Ok(Gone {
+            key,
+            deleted: Some(r),
+            untagged: None,
+        })
+    }
+
+    /// Remove `gone` (if any) and put `row` (if any) where it says, as one step.
+    fn change_place(&self, st: &mut State, gone: Option<Gone>, row: Option<Row>) -> Result<()> {
+        let mut keys = Vec::new();
+        for r in gone.iter().filter_map(|g| g.deleted.as_ref()).chain(&row) {
+            keys.extend([r.key, r.parent]);
+        }
+        keys.extend(gone.as_ref().and_then(|g| g.untagged));
+        keys.retain(|k| *k < OVERLAY_BASE);
+        let uids = keys
+            .into_iter()
+            .map(|k| Ok((k, st.cat.uid_of(k as i64)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let removed = gone.as_ref().map(|g| g.key);
+        let from = removed.and_then(|k| st.view(k)).and_then(|v| v.parent());
+        st.ov.replace(gone, row, &uids)?;
+        if let Some(k) = removed {
+            self.drop_fd(k);
+        }
+        if let Some(p) = from {
+            st.touch_dir(p);
+        }
         Ok(())
+    }
+
+    /// Remove `key` from the merged view (folders must be empty).
+    fn remove_key(&self, st: &mut State, key: u64) -> std::result::Result<(), nfsstat3> {
+        let gone = Self::giving_way(st, key)?;
+        self.change_place(st, Some(gone), None)
+            .map_err(|e| nfs_err(&e))
     }
 
     /// Called with writes held and the state locked.
@@ -1680,8 +1834,10 @@ impl MountFs {
                 .map_err(|e| disk_err("truncate", e))?;
         }
         if size == 0 {
-            // The app saves the whole file again, here and now.
+            // The app saves the whole file again, here and now. That says what is in it, but not
+            // that it may replace something in the vault.
             st.ov.clear_incomplete(r.key).map_err(|e| nfs_err(&e))?;
+            st.check_conflict(r.key).map_err(|e| nfs_err(&e))?;
         }
         r.size = size;
         r.mtime = now();
@@ -1984,13 +2140,27 @@ impl MountFs {
     /// that ask for it). Only after this does the mount call them stable.
     pub async fn op_commit(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
         loop {
-            let key = self.st.lock().unwrap().key(id)?;
+            let (key, no) = {
+                let st = self.st.lock().unwrap();
+                let key = st.key(id)?;
+                (key, st.ov.write_no(key))
+            };
             self.settle(&[key]).map_err(|e| match e {
                 Error::Io(e) => disk_err("save staged file", e),
                 e => nfs_err(&e),
             })?;
+            let same = {
+                // A write that is half-way is not part of what the client is done with.
+                let _still = self.hold_writes();
+                let mut st = self.st.lock().unwrap();
+                let same = st.key(id)? == key;
+                if same {
+                    st.ov.finished(key, no).map_err(|e| nfs_err(&e))?;
+                }
+                same
+            };
             // When an upload ended meanwhile, what was written since is under another key.
-            if self.st.lock().unwrap().key(id)? == key {
+            if same {
                 return self.op_getattr(id).await;
             }
         }
@@ -2059,6 +2229,16 @@ impl MountFs {
             .collect();
         *last = now;
         self.settle(&idle)
+    }
+
+    /// Settle the files that their apps are done with.
+    pub fn settle_finished(&self) -> Result<()> {
+        let keys: Vec<u64> = {
+            let st = self.st.lock().unwrap();
+            let marked = st.ov.unsynced().iter().copied();
+            marked.filter(|k| !st.ov.unfinished(*k)).collect()
+        };
+        self.settle(&keys)
     }
 
     /// Settle everything (before the mount ends).
@@ -2268,6 +2448,7 @@ impl MountFs {
         if sv.kind() == Kind::Dir && st.is_within(td, src) {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
+        let mut gone = None;
         if let Some(dst) = st.lookup(td, &to_name) {
             if dst == src {
                 return Ok(());
@@ -2278,7 +2459,7 @@ impl MountFs {
                 (false, true) => return Err(nfsstat3::NFS3ERR_ISDIR),
                 _ => {}
             }
-            self.remove_key(&mut st, dst)?;
+            gone = Some(Self::giving_way(&st, dst)?);
         }
         // A held folder is not in the vault, so nothing that is can go into it.
         if st.is_held(td) && st.has_vault_items(src) {
@@ -2288,10 +2469,12 @@ impl MountFs {
         r.parent = td;
         r.name = to_name.clone();
         r.local_only = is_macos_clutter(&to_name);
-        st.put(r).map_err(|e| nfs_err(&e))?;
+        // All of it was checked above: from here on it happens as a whole, or not at all.
+        self.change_place(&mut st, gone, Some(r))
+            .map_err(|e| nfs_err(&e))?;
         st.touch_dir(fd);
         st.touch_dir(td);
-        Ok(())
+        st.check_conflict(src).map_err(|e| nfs_err(&e))
     }
 
     // ------------------------------------------------------------------- staging & pins
@@ -2338,7 +2521,21 @@ impl MountFs {
                 keys
             }
         };
-        for k in &keys {
+        // What a discarded item had replaced comes back with it.
+        let places: HashSet<(u64, &str)> = keys
+            .iter()
+            .filter_map(|k| st.ov.get(*k))
+            .filter(|r| !r.deleted)
+            .map(|r| (r.parent, r.name.as_str()))
+            .collect();
+        let replaced: Vec<u64> = st
+            .ov
+            .rows()
+            .filter(|r| r.deleted && places.contains(&(r.parent, r.name.as_str())))
+            .map(|r| r.key)
+            .filter(|k| !keys.contains(k))
+            .collect();
+        for k in keys.iter().chain(&replaced) {
             st.ov.remove(*k, false)?;
         }
         // Drop rows left without a visible parent (inside a discarded new folder).
@@ -2356,6 +2553,8 @@ impl MountFs {
                 st.ov.remove(k, false)?;
             }
         }
+        // Something else may have come to where an item goes back to.
+        st.hold_conflicts()?;
         st.bump_epoch();
         drop(st);
         self.drop_all_fds();
@@ -2378,7 +2577,7 @@ impl MountFs {
         let mut r = st
             .row_of(key)
             .ok_or_else(|| Error::NotFound(path.clone()))?;
-        if r.kind == Kind::File {
+        if r.staged && r.kind == Kind::File {
             r.size = std::fs::symlink_metadata(st.ov.data_path(key))
                 .map_err(|_| {
                     Error::NotFound(format!(
@@ -2389,11 +2588,30 @@ impl MountFs {
                 .len();
         }
         let size = r.size;
+        let why = st.ov.incomplete().get(&key).cloned();
+        if why.as_deref().is_some_and(|w| w == HELD_UPGRADE) {
+            st.check_conflict(key)?;
+        }
+        // The choice is for what the person was told about: another version is asked about again,
+        // and so is one that a broken file would replace.
+        if let Some((uid, false)) = st.ov.conflict(key)
+            && why.is_some_and(|w| [HELD_UPGRADE, HELD_CONFLICT, HELD_PLACE].contains(&w.as_str()))
+        {
+            st.ov.set_conflict(key, Some((uid, true)))?;
+        }
         st.ov.clear_incomplete(key)?;
+        let staged = r.staged;
         st.put(r)?;
+        if staged {
+            st.ov.accept_contents(key)?;
+        }
+        st.check_conflict(key)?;
         st.bump_epoch();
         drop(st);
         self.drop_fd(key);
+        drop(_alone);
+        // The choice, and what it is about, survive whatever happens next.
+        self.settle(&[key])?;
         Ok(size)
     }
 

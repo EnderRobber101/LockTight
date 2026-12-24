@@ -178,7 +178,7 @@ def clean_up(m, base, created):
             check("the folder can be listed", False, type(e).__name__)
         if m:
             m.close()
-        r = lt(HOME1, "destroy", "-y")
+        r = lt(HOME1, "destroy", "-y", "--discard-unsent")  # a test that failed can leave changes
         moved = next((l for l in r.stdout.splitlines() if l.startswith("Moved")), why(r))
         check(f"exactly the vault's own {mine} files moved to the trash",
               r.returncode == 0 and moved.startswith(f"Moved {mine} files"), moved)

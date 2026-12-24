@@ -37,7 +37,7 @@ struct KitCard: View {
                 }
             }
         } message: {
-            Text("LockTight shows you 24 new words and asks for three of them. The earlier words stop working when you have confirmed the new ones. Your files stay as they are.")
+            Text("LockTight shows you 24 new words and asks for three of them. The earlier words go on working until you have confirmed the new ones. Then LockTight makes them stop, and tells you if it cannot confirm that. Your files stay as they are.")
         }
     }
 }
@@ -100,9 +100,9 @@ struct KitCheckSheet: View {
         defer { working = false }
         failed = nil
         do {
-            try await model.confirmWords(words.joined(separator: " "))
+            let r = try await model.confirmWords(words.joined(separator: " "))
             shown = false
-            model.show("Your recovery words open this vault. It takes files now.")
+            model.show(r, "Your recovery words open this vault. It takes files now.")
         } catch {
             failed = error.localizedDescription
         }

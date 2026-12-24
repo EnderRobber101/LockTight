@@ -13,6 +13,7 @@ pub mod fs;
 pub mod ino;
 pub mod mount;
 mod nfs_args;
+pub mod pending;
 mod place;
 pub mod speed;
 pub mod stage;

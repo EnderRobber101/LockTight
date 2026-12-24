@@ -61,6 +61,13 @@ fn try_lock(path: &Path) -> Result<Option<std::fs::File>> {
     }
 }
 
+/// Take the vault in `vault_dir` alone: nothing can mount it while the file is open.
+pub(crate) fn lock_vault(vault_dir: &Path) -> Result<std::fs::File> {
+    try_lock(&vault_dir.join("mount.lock"))?.ok_or_else(|| {
+        Error::Invalid("this vault is already mounted, or is being mounted right now".into())
+    })
+}
+
 /// Take the folder `at` (its parent already resolved) for the vault in `vault_dir`, or say what
 /// has it.
 pub(crate) fn take(at: &Path, vault_dir: &Path) -> Result<Place> {
@@ -71,9 +78,7 @@ pub(crate) fn take(at: &Path, vault_dir: &Path) -> Result<Place> {
         .create(&dir)?;
     // Two spellings of one folder are the same folder on an ordinary Mac disk.
     let key = Sha256::digest(at.to_string_lossy().to_lowercase().as_bytes());
-    let vault = try_lock(&vault_dir.join("mount.lock"))?.ok_or_else(|| {
-        Error::Invalid("this vault is already mounted, or is being mounted right now".into())
-    })?;
+    let vault = lock_vault(vault_dir)?;
     let folder = try_lock(&dir.join(format!("{}.lock", hex::encode(key))))?.ok_or_else(|| {
         Error::Invalid(format!(
             "another vault is open at {}. Lock it first, or choose another folder",

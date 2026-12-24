@@ -87,7 +87,8 @@ async fn put_get_rm_undelete_recover() {
 
     let plan = v.plan_put(std::slice::from_ref(&src), "/").unwrap();
     assert_eq!(plan.changes.added.len(), 5, "{}", plan.changes.render(50));
-    assert!(plan.changes.notes.iter().any(|n| n.contains("skipped")));
+    let skipped: Vec<_> = plan.changes.skipped.iter().map(|s| &s.path).collect();
+    assert_eq!(skipped, [&src.join(".DS_Store").display().to_string()]);
     let rep = v.execute_put(plan).await.unwrap();
     assert!(rep.bytes_stored < rep.bytes_in, "log file should compress");
     assert!(rep.blobs_written >= 3);
@@ -95,7 +96,13 @@ async fn put_get_rm_undelete_recover() {
     let out = tmp.path().join("out");
     std::fs::create_dir_all(&out).unwrap();
     v.get("/Project", &out, false).await.unwrap();
+    // Without it the folder is as it was, and that includes its date.
+    let date = std::fs::metadata(&src).unwrap().modified().unwrap();
     std::fs::remove_file(src.join(".DS_Store")).unwrap();
+    std::fs::File::open(&src)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(date))
+        .unwrap();
     tree_eq(&src, &out.join("Project"));
     assert_eq!(
         std::fs::read_link(out.join("Project/link"))

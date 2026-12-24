@@ -363,8 +363,23 @@ struct DiffView: View {
                 group("Deleted (restorable until Clean Up)", "minus.circle.fill", Tint.rose.base, changes.deleted) {
                     row($0.path, Fmt.bytes($0.size))
                 }
+                group("Folders deleted (restorable until Clean Up)", "folder.badge.minus", Tint.rose.base,
+                      changes.dirsDeleted.map { IdentifiedString(value: $0) }) {
+                    row($0.value, "")
+                }
                 group("Removed for good", "trash.fill", Tint.rose.base, changes.purged) {
                     row($0.path, Fmt.bytes($0.size))
+                }
+                group("Folders removed for good", "trash.fill", Tint.rose.base,
+                      changes.dirsPurged.map { IdentifiedString(value: $0) }) {
+                    row($0.value, "")
+                }
+                group("Restored", "arrow.uturn.backward.circle.fill", Tint.mint.base, changes.restored) {
+                    row($0.path, Fmt.bytes($0.size))
+                }
+                group("Folders restored", "arrow.uturn.backward.circle.fill", Tint.mint.base,
+                      changes.dirsRestored.map { IdentifiedString(value: $0) }) {
+                    row($0.value, "")
                 }
                 group("Folders created", "folder.badge.plus", .secondary,
                       changes.dirsCreated.map { IdentifiedString(value: $0) }) {
@@ -373,6 +388,14 @@ struct DiffView: View {
                 group("Finder tags and other details changed", "tag.fill", Tint.lavender.base,
                       changes.attrsChanged.map { IdentifiedString(value: $0) }) {
                     row($0.value, "")
+                }
+                group("Permissions or date changed (same contents)", "calendar", Tint.lavender.base,
+                      changes.metaChanged) {
+                    row($0.path, $0.detail)
+                }
+                group("Not uploaded because of the name or kind", "eye.slash", .secondary,
+                      changes.skipped) {
+                    row($0.path, $0.detail)
                 }
                 group("Notes", "info.circle", .secondary,
                       changes.notes.map { IdentifiedString(value: $0) }) {

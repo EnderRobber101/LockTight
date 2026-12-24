@@ -10,8 +10,8 @@ item says who has to do it.
   repository. Build output (`target/`, `build/`, `app/.build/`) is excluded from git.
 - **Tests:** every suite passes (DESIGN.md §17 has the numbers).
 - **Security:** audited by the developer on 2026-12-23, with 12 fixes, and reviewed a second time by a
-  second developer on the same day, with 11 findings, all changed since (DESIGN.md §19). The reviewer has
-  not checked the changes yet. An outside review of the encryption is still to come.
+  second developer on the same day, with 11 findings. A third review had 8 findings and a fourth 21. All
+  are changed (DESIGN.md §19). The reviewer has not checked the changes of the fourth review yet. An outside review of the encryption is still to come.
 - **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc. It
   uses exactly the library versions in `Cargo.lock`, and stops if a test command is in the app.
   `scripts/build-dmg.sh` makes the installer from it. Other people can use it as a beta, after they
@@ -87,7 +87,7 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
 - Touch ID with a real fingerprint.
 
 The mount smoke test passed on 2026-12-23 with the fixes of the second review, and again with those of the
-third (owner's runs). The dropped-connection
+third (owner's runs). It has to be run again with those of the fourth. The dropped-connection
 test on the real Google Drive passed on the same day with the build before that review. A Mac that
 really falls asleep during an upload has not been tried.
 

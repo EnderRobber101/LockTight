@@ -121,7 +121,9 @@ After that:
   the app crashes, the mount locks itself.
 - **Recovery words, once:** a vault takes no files from a Mac before someone has shown there that they
   have its 24 words. A new vault asks for three of them. A vault from an older version of LockTight opens
-  as usual and asks for all 24 once. If you do not have them, you can get new ones there.
+  as usual and asks for all 24 once. If you do not have them, you can get new ones there. The earlier
+  words work until you have confirmed the new ones. Then LockTight makes them stop, and says so if it
+  cannot confirm that.
 
 Everything the CLI does for day-to-day use is in the main window. Its sidebar has three groups:
 
@@ -138,13 +140,18 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
   minutes, 1–12 hours, or 1–14 days, and the time it starts from: "every 6 hours from 12:00 PM"
   means 12 AM, 6 AM, 12 PM and 6 PM. It waits on phone hotspots and in Low Data Mode unless you
   allow those, and if a batch would delete or replace more than 50 files (adjustable) it waits
-  for you to review instead. LockTight must be unlocked; a time missed while it was locked, asleep
-  or offline is made up at the next chance. **Pause Automatic Uploads** holds them for an hour,
+  for you to review instead. It takes only files that are surely complete: one that is still being
+  saved, or that would become empty, waits, and the app names it. LockTight must be unlocked; a time
+  missed while it was locked, asleep or offline is made up at the next chance. **Pause Automatic Uploads** holds them for an hour,
   until tomorrow morning, or until you resume them. Scheduled backups wait too.
 - **Room on Drive:** an upload starts only if Google Drive has room for it plus 1 GiB. Otherwise
-  nothing is sent, and LockTight says how much to free.
-- **Upload:** takes files dropped on it straight from where they are. Nothing is copied to the
-  Mac first.
+  nothing is sent, and LockTight says how much to free. If the storage does not say how much room it has,
+  the preview tells you that this cannot be checked.
+- **Upload:** takes files dropped on it straight from where they are. No second copy fills the Mac: for
+  large files LockTight makes an APFS clone for a moment, which shares the file's space. Two files that
+  would get the same place in the vault are refused before anything is sent. Anything passed over because
+  of its name or kind (such as `.DS_Store` or `._` names) is listed with its path. A folder with such a
+  name is passed over with everything in it.
 - **Pause, Resume and Stop** are under the progress bar of every upload and backup, in the window
   and in the menu bar. Pause keeps what was sent and continues from there; LockTight stays
   unlocked meanwhile. Stop removes what was sent, and the next upload starts over. Your files and
@@ -155,14 +162,17 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
   lists it under **Finder Changes**, where you keep what is left or discard the edit.
 - **Offline Files:** keeps chosen files in the encrypted SSD cache.
 - **Recently Deleted:** files and folders you deleted, newest first, each with **Restore**, until
-  Clean Up removes them for good.
+  Clean Up removes them for good. **Restore** brings back exactly the version in that row. If its folder
+  is deleted too, restore the folder first, or use **Restore into Top Folder**.
 
 **Health**
 - **Check & Repair:** the Full Check (with a data-use notice, pause and continue) and parity
   repair.
 - **Clean Up:** frees Drive space (what `gc` and `defrag` do). Pick which deleted files to remove
   (all, or older than 7 or 30 days) and whether to repack mostly empty blobs, see a preview, then
-  confirm. Removing deleted files for good asks once more. It also clears **stray files**: blobs
+  confirm. The preview shows the repacking as it is after the removal. If it would be other work by the
+  time it runs, it is left out and LockTight says so. Removing deleted files for good asks once more. It
+  also clears **stray files**: blobs
   left by an interrupted upload are deleted, and other leftovers (a second copy under one name,
   an upload of an odd size, file lists older than the two kept) go to the Drive trash. It only
   ever touches this vault's own files in `My Drive/LockTight`, recognized by names made with its
@@ -173,7 +183,9 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
 - **Account & Security:** where the vault is stored and **Sign In Again…** for Google, **Change
   Passphrase…**, Touch ID, the **Parity** setting (Off, 40+1, 40+2 or 20+2; it applies to blobs
   uploaded from then on), the recovery kit, and **Delete Vault…** (moves every vault file to the
-  Drive trash after you type the vault's short ID and your passphrase).
+  Drive trash after you type the vault's short ID and your passphrase). Changes that were never
+  uploaded do not go to the trash. If there are any, LockTight lists them first and offers to save
+  copies in a folder.
 - **What Google Sees:** every file in `My Drive/LockTight` as Google sees it (a random name and
   a size), with what each one is, worked out on this Mac: data blob, newest small files, parity,
   file list, write lock, recovery seal, leftover, or not this vault's. Select one to see what it's
@@ -225,26 +237,35 @@ On another Mac: `locktight drive login` with the **same** client file, then `loc
 
 ## Commands
 
-Every command that changes the vault first prints a **Pre-Flight Diff** and asks before doing
-anything. `--yes` skips the question (the diff is still printed); `--dry-run` only shows it.
+Every command that changes files or folders in the vault first prints a **Pre-Flight Diff** and asks
+before doing anything. `--yes` skips the question (the diff is still printed); `--dry-run` only shows it.
+Without an answer, for example in a script without `--yes`, nothing changes and the exit status is 1.
+
+Some commands work in another way:
+- `destroy`, `writer take-over` and `backup delete` say in words what they will do, and ask. They have no
+  `--dry-run`.
+- `name NEW`, `parity K+M`, `drive old-folders --trash` and `backup config` act at once.
+- `init`, `recover`, `kit`, `passwd` and `drive login` ask for what they need and have no preview.
+- `keep-incomplete`, `pin`, `unpin`, `mode`, `cache` and `unmount` change only this Mac, at once. `discard`
+  also changes only this Mac, and asks.
 
 | Command | What it does |
 |---|---|
 | `init [--backend drive\|local:PATH] [--parity 40+2] [--save-kit FILE]` | Create a vault and print the 24-word recovery kit (`--save-kit` also writes it to a text file) |
-| `kit confirm [--kit-file FILE]` / `kit new [--save-kit FILE]` | A new vault takes no files until you show that you have its 24 words. `init` asks for three of them; `kit confirm` does it later, and `kit new` makes new words if the setup was cut off |
+| `kit confirm [--kit-file FILE]` / `kit new [--save-kit FILE]` | A new vault takes no files until you show that you have its 24 words. `init` asks for three of them; `kit confirm` does it later, and `kit new` makes new words if the setup was cut off. A confirmation says whether earlier words stopped working |
 | `recover [--backend …] [--kit-file FILE]` | Set up this Mac from the recovery kit: typed, or read from the kit's text file (the 24 words find the vault) |
 | `storage` | Room left on Google Drive, the vault's size, wasted space, the last Full Check, and a warning when Drive is filling up |
 | `name [NEW]` | Show or change the vault's name (`init --name` sets it from the start). It is encrypted on Drive |
 | `inspect` | Show exactly what Google sees in the `LockTight` folder, and what each file is |
-| `destroy [-y]` | Move all of this vault's files to the Drive trash (restorable for 30 days, then `recover`) and remove it from this Mac |
+| `destroy [-y] [--save-unsent-to FOLDER \| --discard-unsent]` | Move all of this vault's files to the Drive trash (restorable for 30 days, then `recover`) and remove it from this Mac. Changes that were never uploaded do not go to the trash. If there are any, they are listed, nothing is deleted, and the exit status is 7. `--save-unsent-to` copies them first, `--discard-unsent` deletes them too |
 | `drive login \| status \| space` | Connect your own Google OAuth client; `space` shows the Google account's storage (free, used, in the trash) |
 | `drive old-folders [--trash]` | Find folders an earlier LockTight version left in `My Drive/LockTight`, and move them to the Drive trash |
 | `vaults` / `status` | Vaults on this Mac / statistics for one |
 | `ls [PATH] [-l] [--deleted]` | List a folder |
-| `put SRC… [--to DIR]` | Copy files/folders in (unchanged files are skipped, changed ones overwritten) |
-| `get PATH DEST [--force]` | Copy out, verifying the SHA-512 of every file |
-| `rm PATH… [-r]` / `undelete PATH` | Soft delete / restore (until `gc`) |
-| `mkdir PATH` / `mv SRC DST` | Folders and renames (catalog only, instant) |
+| `put SRC… [--to DIR]` | Copy files/folders in (unchanged files are skipped, changed ones overwritten). If only the permissions, the date or the tags changed, only the file list is updated |
+| `get PATH DEST [--force]` | Copy out, verifying the SHA-512 of every file. New folders get their saved permissions and dates |
+| `rm PATH… [-r]` / `undelete PATH` | Soft delete / restore the most recently deleted item at that path (until `gc`) |
+| `mkdir PATH` / `mv SRC DST` | Folders and renames (catalog only, no contents are sent) |
 | `gc [--older-than 30d]` | Purge deleted files and free Drive space |
 | `defrag [--threshold 0.2] [--path DIR]` | Repack fragmented blobs, verified before commit |
 | `verify [--full]` | Check every blob and parity object exists (`--full`: download every file from storage and hash it) |
@@ -262,9 +283,9 @@ to run. You make changes in the folder instead and upload them with `commit`.
 |---|---|
 | `mount [--at DIR] [--mode slow\|normal\|fast] [--ssd-cache 10GiB] [--ram-cache 1GiB] [--no-zip-folders]` | Show the vault as a folder (default `~/LockTight`). Runs until Ctrl-C or `unmount` |
 | `unmount [--now]` | Unmount it, which locks the vault. Changes not yet uploaded are kept on this Mac for the next mount. `--now` also stops a running job, and the vault's process ends within 12 seconds |
-| `changes` | The Pre-Flight Diff of everything changed in the folder and not uploaded yet |
+| `changes [--automatic]` | The Pre-Flight Diff of everything changed in the folder and not uploaded yet. `--automatic` shows what a scheduled upload would do now, and what it would leave out |
 | `commit [-y] [--dry-run]` | Show that diff and upload the changes |
-| `keep-incomplete PATH` | Keep an edit that LockTight holds back, so that `commit` uploads it: one that was cut off, or one that an older version made (`changes` lists them, with the reason) |
+| `keep-incomplete PATH` | Keep an edit that LockTight holds back, so that `commit` uploads it: one that was cut off, one that an older version made, or one that would replace a newer version in the vault (`changes` lists them, with the reason) |
 | `discard [PATH] [-y]` | Throw away changes not yet uploaded (everything, or one item and what is below it) |
 | `pin PATH` / `unpin PATH` / `pins` | Keep a file or folder on this Mac for offline use (downloads it now), stop keeping it, list what is kept |
 | `mode slow\|normal\|fast` | Change the internet speed while mounted (`--slow` and `standard` still work) |
@@ -298,23 +319,28 @@ locktight backup restore --key-file "/Volumes/USB/LockTight Backup Key.txt" --to
 |---|---|
 | `backup init --folder DIR… [--target drive\|local:DIR] [--key-folder DIR] [--with-passphrase]` | Set up a backup and save its key file |
 | `backup verify-key FILE [--trash-downloads-copy]` | Check the key file; runs refuse until this has worked once |
-| `backup run` / `status` / `list` | Back up now / show the backup / list backups on this Mac |
+| `backup run [--compare-contents]` | Back up now. `--compare-contents` reads every file again, instead of trusting its size, dates and identity on the disk |
+| `backup status` / `list` | Show the backup / list backups on this Mac |
+| `backup set-target PLACE [--start-again] [-y]` | Say where the backup's files are now, if its folder was moved. `--start-again` begins a new backup in an empty place, with the same key and folders |
 | `backup config [--add-folder] [--remove-folder] [--add-exclude] [--remove-exclude] [--schedule weekly\|daily]` | Change what is backed up and when |
 | `backup pin VERSION` / `unpin` | Keep one version beyond the usual two |
 | `backup versions --key-file FILE` | List the versions the key file opens |
-| `backup restore --key-file FILE [--version latest\|previous\|N] [--to DIR] [--overwrite] [PATHS…]` | Restore files, checking each one's SHA-512 |
+| `backup restore --key-file FILE [--version latest\|previous\|N] [--to DIR] [--overwrite] [--partial] [PATHS…]` | Restore files, checking each one's SHA-512. `latest` and `previous` never fall back to another version: if that one cannot be opened, the command says so. If a path is not in the version, nothing is restored, unless `--partial` is given |
 | `backup new-key [--key-folder DIR]` | Make a new key file; the next run uploads everything again under it |
-| `backup delete [-y]` | Move every file of the backup to the trash (Google Drive keeps them 30 days) and stop backing up. Vaults, other backups and your own files are not touched |
+| `backup delete [-y]` | Move every file of the backup to the trash (Google Drive keeps them 30 days) and stop backing up. Vaults, other backups and your own files are not touched. If a file could not be found or removed, the backup stays on record and `delete` can be run again |
 | `backup forget [-y]` | Remove this Mac's record of the backup (nothing on the target is touched; the key file still restores it) |
 
 `--key-file -` reads the key (words or characters) from the `BACKUP_KEY` environment variable.
+A backup into a folder on a disk never contains its own `LockTight` folder. If that folder is not there,
+or does not hold this backup, a run stops and says so. It never starts a second backup by itself.
+
 In the app: the **Backups** page. Its **More** menu has **Stop Backing Up This Mac…** (keeps the
 backups) and **Delete This Backup…** (moves them to the trash).
 
 ## Tests
 
 ```bash
-cargo test --workspace                                      # everything, ~25 s
+cargo test --workspace                                      # everything, some minutes
 CHAOS_OPS=500 cargo test -p locktight-core --test chaos     # longer chaos run
 CHAOS_SEED=1234 CHAOS_OPS=300 cargo test -p locktight-core --test chaos -- --nocapture
 cargo test --release -p locktight-core --test large -- --ignored --nocapture   # 650 MB, 256 MiB blobs

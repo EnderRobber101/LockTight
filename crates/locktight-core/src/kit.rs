@@ -9,21 +9,23 @@
 //! little as a missing one. The words are only ever shown or saved, never kept: if the setup is
 //! cut off, it continues with new ones.
 
+use std::collections::BTreeSet;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use crate::backend::{ObjectKind, retry};
+use crate::backend::{ObjectInfo, ObjectKind, retry};
 use crate::backup::key::local_date;
+use crate::consts::SMALL_OBJECT_SIZE;
 use crate::crypto::{RecoverySeed, sha512};
 use crate::error::{Error, Result};
-use crate::names::config_name;
-use crate::vault::{LocalState, Vault};
+use crate::names::{config_name, parse_object_name};
+use crate::safe_write::DestRoot;
+use crate::vault::{LocalState, SyncOutcome, Vault};
 use crate::vaultfile::VaultConfig;
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The suggested file name, without `.txt`.
 pub const KIT_FILE_NAME: &str = "LockTight Recovery Kit";
@@ -137,37 +139,46 @@ pub fn words_from_text(text: &str) -> Result<Zeroizing<String>> {
 }
 
 /// Write a private text file that never replaces an existing one: readable only by this user
-/// and left out of Time Machine (the mark travels with the file when it is moved). It is read
-/// back before this returns. If anything fails, no part of it stays.
+/// and left out of Time Machine (the mark travels with the file when it is moved).
+///
+/// It is written under a temporary name, read back, and only then gets its own name. So a file
+/// with this name is whole, whenever this is cut off, and if anything fails there is none.
 pub fn write_private_file(path: &Path, text: &str) -> Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => {
-                Error::Exists(format!("{} already exists", path.display()))
-            }
-            _ => e.into(),
-        })?;
-    let written = (|| -> Result<()> {
-        crate::home::keep_out_of_time_machine(path);
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        let back = Zeroizing::new(std::fs::read(path)?);
-        if back.as_slice() != text.as_bytes() {
-            return Err(Error::Integrity(format!(
-                "{} does not read back as written",
-                path.display()
-            )));
-        }
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(path);
+    let taken = || Error::Exists(format!("{} already exists", path.display()));
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::Invalid(format!("{} is not a file name", path.display())))?;
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if path.symlink_metadata().is_ok() {
+        return Err(taken());
     }
-    written
+    // A folder that is not there is a mistake in the path. It is not made here.
+    let folder_file = std::fs::File::open(folder).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", folder.display()),
+        ))
+    })?;
+    let temp = DestRoot::open(folder)?.create_temp(Path::new(name))?;
+    crate::home::keep_out_of_time_machine(&temp.path());
+    temp.file().write_all(text.as_bytes())?;
+    temp.publish(
+        Some(&sha512(text.as_bytes())),
+        0o600,
+        std::time::SystemTime::now(),
+        &Default::default(),
+        false,
+    )
+    .map_err(|e| match e {
+        Error::Exists(_) => taken(),
+        e => e,
+    })?;
+    // The name has to outlast a power cut too. Not every disk can be asked for that.
+    let _ = folder_file.sync_all();
+    Ok(())
 }
 
 /// What this Mac knows about the vault's recovery kit.
@@ -181,6 +192,35 @@ pub enum KitState {
     /// There is no record here: it was lost or damaged, or a version of LockTight that wrote none
     /// made it. The words may well be in a drawer.
     Unknown,
+}
+
+/// What became of the vault's earlier recovery words when a kit was confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EarlierWords {
+    /// There were none.
+    None,
+    /// They no longer open the vault: their settings files are gone from the LockTight folder.
+    Stopped,
+    /// There may be earlier words that still open it. LockTight cannot tell.
+    Unconfirmed,
+}
+
+/// The list of all recovery kits that were made for a vault, by the names of their settings files
+/// (not secret). It is an entry of the encrypted catalog, so it outlasts the loss of this Mac's
+/// own record. Versions of LockTight that do not know it leave it alone.
+const KIT_RECORD: &str = "recovery_kits";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct KitRecord {
+    names: Vec<String>,
+    /// The list was started together with the vault. Otherwise an earlier version of LockTight
+    /// may have made kits that are not in it.
+    #[serde(default)]
+    complete: bool,
+    /// The version of the catalog that was made for the last entry, and for nothing else.
+    #[serde(default)]
+    version: u64,
 }
 
 /// The vault and the kit that a confirmation is for. (The name is the one that the settings file
@@ -225,8 +265,9 @@ impl Vault {
     /// Someone shows that they have the recovery words, and the words are proven to open the
     /// vault from what is on storage, as a new Mac would. From then on the vault takes files.
     ///
-    /// While a kit is being replaced, the words of either one will do. The other one is given up.
-    pub async fn confirm_recovery_kit(&mut self, words: &str) -> Result<()> {
+    /// While a kit is being replaced, the words of either one will do. The other one is given up:
+    /// its settings file goes to the trash. The answer says whether that is known of all of them.
+    pub async fn confirm_recovery_kit(&mut self, words: &str) -> Result<EarlierWords> {
         let seed = RecoverySeed::from_words(words)?;
         let public = seed.kem_secret().public();
         let name = config_name(&public);
@@ -262,10 +303,12 @@ impl Vault {
             self.config = config;
         }
         self.state.config_sha512 = Some(sum);
-        self.trash_old_configs().await?;
+        // These words work. Only now may the others stop working.
+        let earlier = self.retire_earlier_kits().await?;
         self.state.kit_confirmed = Some(kit_of(&self.config));
         self.state.kit_pending = false;
-        self.save_state()
+        self.save_state()?;
+        Ok(earlier)
     }
 
     /// New recovery words for a vault that takes no files yet. The words are never stored, so
@@ -295,6 +338,7 @@ impl Vault {
             return Err(e);
         }
         let r = async {
+            let listed = self.catalog_takes_kits().await?;
             let seed = RecoverySeed::generate();
             let config = VaultConfig::new(
                 &self.keys,
@@ -304,11 +348,15 @@ impl Vault {
             )?;
             let sealed = Bytes::from(config.seal_for_drive()?);
             let name = config_name(&config.recovery_public);
-            // Both names are noted first. Wherever this is cut off, it is known which files to
-            // remove once a kit is confirmed: every one of these but that kit's.
+            // Both names are noted first, on this Mac and in the vault. Wherever this is cut off,
+            // it is known which files to remove once a kit is confirmed: every one of these but
+            // that kit's.
             let old = config_name(&self.config.recovery_public);
             self.state.old_configs.extend([old, name.clone()]);
             self.save_state()?;
+            if listed {
+                self.note_kits().await?;
+            }
             self.add_copy(ObjectKind::VaultConfig, &name, sealed.clone())
                 .await?;
             crate::home::write_atomic(
@@ -327,20 +375,145 @@ impl Vault {
         Ok(seed)
     }
 
-    async fn trash_old_configs(&mut self) -> Result<()> {
-        if self.state.old_configs.is_empty() {
-            return Ok(());
+    /// Bring the catalog up to date, so that a kit can be noted in it. False if an unfinished
+    /// upload waits in it for a review: publishing that along with the kit would skip the review,
+    /// and the review waits for the kit. Then only this Mac's own record names the kits.
+    async fn catalog_takes_kits(&mut self) -> Result<bool> {
+        let ahead = self.sync_down(false).await?;
+        self.check_writer()?;
+        if let SyncOutcome::LocalAheadReadOnly(v) = ahead {
+            let newest = self.remote_versions().await?.last().copied().unwrap_or(0);
+            // What an earlier attempt was cut off from publishing holds its entry, nothing else.
+            if newest + 1 != v || self.kit_record()?.is_none_or(|r| r.version != v) {
+                return Ok(false);
+            }
+            self.upload_snapshot().await?;
         }
-        let current = config_name(&self.config.recovery_public);
-        let policy = self.settings.retry;
-        let listed = retry(&policy, "list folder", || self.backend.list()).await?;
-        for o in listed {
-            if o.name != current && self.state.old_configs.contains(&o.name) {
-                retry(&policy, "move to trash", || self.backend.trash(&o.id)).await?;
+        Ok(true)
+    }
+
+    /// The vault's list of its kits. One that cannot be read says as little as none.
+    fn kit_record(&self) -> Result<Option<KitRecord>> {
+        let text = self.catalog.meta_get(KIT_RECORD)?;
+        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+    }
+
+    /// Start the list, in the transaction that makes the vault.
+    pub(crate) fn note_first_kit(&self) -> Result<()> {
+        let record = KitRecord {
+            names: vec![config_name(&self.config.recovery_public)],
+            complete: true,
+            version: self.version() + 1,
+        };
+        self.catalog
+            .meta_set(KIT_RECORD, &serde_json::to_string(&record)?)
+    }
+
+    /// Add every kit that this Mac knows of to the vault's list, and publish it.
+    async fn note_kits(&mut self) -> Result<()> {
+        let mut record = self.kit_record()?.unwrap_or_default();
+        record.complete &= record
+            .names
+            .contains(&config_name(&self.config.recovery_public));
+        for n in &self.state.old_configs {
+            if !record.names.contains(n) {
+                record.names.push(n.clone());
             }
         }
+        record.version = self.version() + 1;
+        let text = serde_json::to_string(&record)?;
+        self.txn_begin()?;
+        if let Err(e) = self.catalog.meta_set(KIT_RECORD, &text) {
+            self.txn_rollback();
+            return Err(e);
+        }
+        self.txn_commit()?;
+        self.upload_snapshot().await
+    }
+
+    /// The names of the settings files of all kits made for this vault, as far as it is known
+    /// here: from this Mac's record and from the vault's own.
+    pub(crate) fn known_kits(&self) -> Result<BTreeSet<String>> {
+        let mut names: BTreeSet<String> = self.state.old_configs.iter().cloned().collect();
+        names.extend(self.kit_record()?.unwrap_or_default().names);
+        Ok(names)
+    }
+
+    /// Move the settings files of the kits that are given up to the trash, and look whether they
+    /// are gone. Only files whose names are on record are touched. Whatever else could be one is
+    /// left alone, and the answer says so.
+    async fn retire_earlier_kits(&mut self) -> Result<EarlierWords> {
+        let current = config_name(&self.config.recovery_public);
+        let policy = self.settings.retry;
+        let earlier = |v: &Vault| -> Result<BTreeSet<String>> {
+            let mut names = v.known_kits()?;
+            names.remove(&current);
+            Ok(names)
+        };
+        let mut names = earlier(self)?;
+        let mut there = retry(&policy, "list folder", || self.backend.list()).await?;
+        if there.iter().any(|o| names.contains(&o.name)) {
+            if let Err(e) = self.acquire_lease().await {
+                let _ = self.release().await;
+                return Err(e);
+            }
+            let r: Result<()> = async {
+                // Another Mac may have become the writer, or have made a kit.
+                self.sync_down(false).await?;
+                match self.check_writer() {
+                    // This Mac may not remove anything, and says so.
+                    Err(Error::ReadOnly(_)) => return Ok(()),
+                    r => r?,
+                }
+                names = earlier(self)?;
+                there = retry(&policy, "list folder", || self.backend.list()).await?;
+                for o in there.iter().filter(|o| names.contains(&o.name)) {
+                    retry(&policy, "move to trash", || self.backend.trash(&o.id)).await?;
+                }
+                // A provider can take a moment to show it.
+                for wait in [0, 1, 2] {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    there = retry(&policy, "list folder", || self.backend.list()).await?;
+                    if !there.iter().any(|o| names.contains(&o.name)) {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            let rel = self.release().await;
+            r?;
+            rel?;
+        }
+        if there.iter().any(|o| names.contains(&o.name)) {
+            return Ok(EarlierWords::Unconfirmed); // still on record, for the next confirmation
+        }
         self.state.old_configs.clear();
-        self.save_state()
+        self.save_state()?;
+        let all_known = self
+            .kit_record()?
+            .is_some_and(|r| r.complete && r.names.contains(&current));
+        if !all_known && self.may_be_a_kit(&there, &current) {
+            return Ok(EarlierWords::Unconfirmed);
+        }
+        Ok(if names.is_empty() {
+            EarlierWords::None
+        } else {
+            EarlierWords::Stopped
+        })
+    }
+
+    /// Whether one of these files could be the settings file of a kit that nobody recorded: it has
+    /// the size and the kind of name, and it is not one of this vault's other files. It may just as
+    /// well belong to another vault or to a backup.
+    fn may_be_a_kit(&self, files: &[ObjectInfo], current: &str) -> bool {
+        let names = self.keys.names();
+        files.iter().any(|o| {
+            o.size == SMALL_OBJECT_SIZE
+                && o.name != current
+                && parse_object_name(&o.name).is_some()
+                && names.decode(&o.name).is_none()
+        })
     }
 }
 

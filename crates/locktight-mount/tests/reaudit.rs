@@ -95,10 +95,10 @@ impl Fx {
         build_fs(&mut self.v, &opts).await.unwrap()
     }
 
-    /// The scheduled upload: no preview token, at most 50 files replaced or deleted.
+    /// An upload without a preview, started by hand.
     async fn commit(&mut self, fs: &Arc<MountFs>) -> Result<CommitReport, Error> {
         let work = self.root().join("work");
-        commit_staged(&mut self.v, fs.clone(), work, None, Some(50)).await
+        commit_staged(&mut self.v, fs.clone(), work, None, None).await
     }
 
     async fn stored(&self) -> Vec<(String, u64)> {
@@ -222,10 +222,9 @@ async fn a_lost_edit_never_empties_the_file_in_the_vault() {
     assert_eq!(rep.changes.incomplete.len(), 3);
     assert_eq!(fx.vault_has("/a.txt").await.unwrap(), b"seven b");
     assert_eq!(fx.vault_has("/safe.txt").await.unwrap(), b"original");
-    assert_eq!(
-        fx.vault_has("/moved too.txt").await.unwrap(),
-        b"stays the same"
-    );
+    // Its move is held with it.
+    assert_eq!(fx.vault_has("/moved.txt").await.unwrap(), b"stays the same");
+    assert_eq!(fx.vault_has("/moved too.txt").await, None);
     assert_eq!(fx.vault_has("/b.txt").await.unwrap(), b"");
     assert_eq!(fx.vault_has("/new.txt").await.unwrap(), b"new");
     // They are still shown, and a second upload does not touch them either.
@@ -248,6 +247,7 @@ async fn a_lost_edit_never_empties_the_file_in_the_vault() {
     fx.commit(&fs).await.unwrap();
     assert_eq!(fx.vault_has("/a.txt").await.unwrap(), b"saved again");
     assert_eq!(fx.vault_has("/moved too.txt").await.unwrap(), b"and this");
+    assert_eq!(fx.vault_has("/moved.txt").await, None);
     assert_eq!(fx.vault_has("/safe.txt").await.unwrap(), b"original");
 }
 

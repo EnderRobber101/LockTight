@@ -196,7 +196,7 @@ struct IncompleteEditsCard: View {
                 Label(edits.count == 1 ? "One Finder edit is held back" : "\(edits.count) Finder edits are held back",
                       systemImage: "exclamationmark.triangle")
                     .font(.headline)
-                Text("LockTight does not upload these until you decide, and the vault keeps its last version. The reason is under each name. If part of a file is missing, you can also save it again from the app you made it in.")
+                Text("LockTight does not upload these until you decide, and the vault keeps its last version. The reason is under each name. If part of a file is missing, you can also save it again from the app you made it in. If the vault has another version, you can also give yours another name in Finder: then both stay.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 ForEach(edits.prefix(20), id: \.path) { e in
                     HStack(alignment: .firstTextBaseline) {
@@ -206,7 +206,7 @@ struct IncompleteEditsCard: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 12)
-                        Button(e.isWhole ? "Keep My Edit" : "Keep What Is Left") { keep(e.path) }
+                        Button(e.replacesAnother ? "Replace with Mine" : e.isWhole ? "Keep My Edit" : "Keep What Is Left") { keep(e.path) }
                         Button("Discard My Edit…") { discard(e.path) }
                     }
                 }

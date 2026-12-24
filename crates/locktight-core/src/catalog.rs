@@ -765,6 +765,35 @@ impl Catalog {
             .optional()?)
     }
 
+    /// The item with this lasting identity, deleted or not.
+    pub fn node_by_uid(&self, uid: i64) -> Result<Option<NodeRow>> {
+        let id: Option<i64> = self
+            .conn
+            .query_row("SELECT node_id FROM node_uid WHERE uid = ?1", [uid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        id.map_or(Ok(None), |id| self.node(id))
+    }
+
+    /// The outermost deleted folder that an item lies in. Nothing inside it can come back to its
+    /// place before that folder does.
+    pub fn deleted_folder_above(&self, node_id: i64) -> Result<Option<NodeRow>> {
+        let mut found = None;
+        let mut cur = self.node(node_id)?.and_then(|n| n.parent_id);
+        let mut steps = 0;
+        while let Some(id) = cur {
+            steps += 1;
+            if steps > MAX_DEPTH {
+                return Err(too_deep(node_id));
+            }
+            let n = self.node(id)?;
+            cur = n.as_ref().and_then(|n| n.parent_id);
+            found = n.filter(|n| n.deleted_at.is_some()).or(found);
+        }
+        Ok(found)
+    }
+
     /// Create missing directories along `path`, returning the final directory's node id.
     pub fn mkdirs(&self, path: &str, mtime: i64) -> Result<i64> {
         let mut cur = ROOT_ID;
@@ -847,21 +876,20 @@ impl Catalog {
                 }
                 CatalogOp::SetMeta { node, mode, mtime } => {
                     live(*node)?;
-                    if let Some(m) = mode {
-                        self.conn.execute(
-                            "UPDATE nodes SET mode = ?2 WHERE node_id = ?1",
-                            params![node, *m as i64],
-                        )?;
-                    }
-                    if let Some(t) = mtime {
-                        self.conn.execute(
-                            "UPDATE nodes SET mtime = ?2 WHERE node_id = ?1",
-                            params![node, t],
-                        )?;
-                    }
+                    self.set_meta(*node, *mode, *mtime)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Give an item other permission bits and/or another modification time.
+    pub fn set_meta(&self, node_id: i64, mode: Option<u32>, mtime: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE nodes SET mode = COALESCE(?2, mode), mtime = COALESCE(?3, mtime)
+             WHERE node_id = ?1",
+            params![node_id, mode.map(i64::from), mtime],
+        )?;
         Ok(())
     }
 

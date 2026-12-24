@@ -720,3 +720,9 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   edit that was cut off is held back in every case; a file that is left out leaves nothing in the
   encrypted blobs; a vault takes no files unless this Mac has a record that its recovery words were shown;
   and "locked" is shown only when the process with the keys has ended.
+- **2026-12-23:** fourth review, of commit `322c135`, with 21 findings. All are changed, each with a test
+  (DESIGN.md §19). The main ones: a refused move changes nothing; a waiting Finder edit never replaces a newer
+  version unasked; the automatic upload takes only complete files; Delete Vault asks about changes that were
+  never uploaded; replaced recovery words are reported as stopped only if that is known; Clean Up does what
+  its preview showed; a backup checks that its folder is the right one, and "latest" never means another
+  version.

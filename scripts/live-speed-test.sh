@@ -55,7 +55,7 @@ cleanup() {
     if [ "$CREATED" = 1 ]; then
         echo
         echo "Deleting the test vault (its files go to the Drive trash)..."
-        if lt destroy -y; then echo "Deleted."; else echo "Could not delete it:"; tail -5 "$OUT"; fi
+        if lt destroy -y --discard-unsent; then echo "Deleted."; else echo "Could not delete it:"; tail -5 "$OUT"; fi
     fi
     rm -rf "$W"
 }

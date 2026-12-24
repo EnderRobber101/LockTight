@@ -64,6 +64,33 @@ pub struct BlobRec {
     pub damaged: bool,
 }
 
+/// Which file on this Mac was read for the newest version, and when anything about it last changed.
+/// No program can set the change time, so a file that still has all three has the contents it had.
+/// Kept on this Mac only: it means nothing anywhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_ns: i64,
+}
+
+impl Seen {
+    pub fn of(m: &std::fs::Metadata) -> Seen {
+        use std::os::unix::fs::MetadataExt;
+        Seen {
+            dev: m.dev(),
+            ino: m.ino(),
+            ctime_ns: m.ctime() * 1_000_000_000 + m.ctime_nsec(),
+        }
+    }
+
+    /// Whether a later change must show in the change time. Some disks keep whole seconds only,
+    /// so what was changed just now can change again without a trace.
+    pub fn is_telling(&self, now_ns: i64) -> bool {
+        self.ctime_ns % 1_000_000 != 0 || now_ns - self.ctime_ns > 3_000_000_000
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct VersionRow {
     pub version: u64,
@@ -88,6 +115,8 @@ CREATE TABLE IF NOT EXISTS versions (version INTEGER PRIMARY KEY, created_at INT
     files INTEGER NOT NULL, bytes INTEGER NOT NULL, object_name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS files (version INTEGER NOT NULL, path TEXT NOT NULL, rec TEXT NOT NULL,
     PRIMARY KEY (version, path));
+CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, version INTEGER NOT NULL, dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL, ctime_ns INTEGER NOT NULL);
 ";
 
 /// Everything one successful run adds, committed in one transaction.
@@ -98,6 +127,8 @@ pub struct RunCommit {
     pub pieces: Vec<PieceRec>,
     pub version: VersionRow,
     pub files: Vec<FileRec>,
+    /// By path; only for files whose recorded contents were read from exactly that state.
+    pub seen: Vec<(String, Seen)>,
     pub damaged: Vec<String>,
 }
 
@@ -136,6 +167,24 @@ impl IndexDb {
             out.push(serde_json::from_str(&r?)?);
         }
         Ok(out)
+    }
+
+    /// What was noted about the files of `version`. Empty for a version made by an older LockTight.
+    pub fn seen(&self, version: u64) -> Result<HashMap<String, Seen>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path, dev, ino, ctime_ns FROM seen WHERE version = ?1")?;
+        let rows = st.query_map([version as i64], |r| {
+            Ok((
+                r.get(0)?,
+                Seen {
+                    dev: r.get::<_, i64>(1)? as u64,
+                    ino: r.get::<_, i64>(2)? as u64,
+                    ctime_ns: r.get(3)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn pieces(&self) -> Result<HashMap<i64, PieceRec>> {
@@ -246,6 +295,20 @@ impl IndexDb {
             for f in &c.files {
                 st.execute(params![v.version as i64, f.path, serde_json::to_string(f)?])?;
             }
+            // Only the newest version is compared with this Mac.
+            tx.execute("DELETE FROM seen", [])?;
+            let mut st = tx.prepare(
+                "INSERT INTO seen (path, version, dev, ino, ctime_ns) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (path, s) in &c.seen {
+                st.execute(params![
+                    path,
+                    v.version as i64,
+                    s.dev as i64,
+                    s.ino as i64,
+                    s.ctime_ns
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -289,10 +352,23 @@ impl IndexDb {
         Ok(())
     }
 
-    /// Start over (a new backup key): everything recorded belongs to the old key.
+    /// The objects' ids in the place where the backup is now.
+    pub fn set_object_ids(&mut self, ids: &HashMap<&str, &str>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (name, id) in ids {
+            tx.execute(
+                "UPDATE blobs SET object_id = ?2 WHERE name = ?1",
+                [name, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Start over (a new backup key, or an empty place): nothing recorded is there.
     pub fn reset(&mut self) -> Result<()> {
         self.conn.execute_batch(
-            "DELETE FROM files; DELETE FROM versions; DELETE FROM pieces; DELETE FROM blobs; DELETE FROM runs;",
+            "DELETE FROM files; DELETE FROM versions; DELETE FROM pieces; DELETE FROM blobs; DELETE FROM runs; DELETE FROM seen;",
         )?;
         Ok(())
     }

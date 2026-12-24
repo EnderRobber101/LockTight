@@ -56,6 +56,10 @@ pub enum Error {
     /// What was approved no longer matches the vault or the staged changes; nothing was written.
     #[error("{0}")]
     Stale(String),
+    /// It cannot be done as it was asked for. The text says why and what to do instead; nothing
+    /// was changed.
+    #[error("{0}")]
+    Refused(String),
     #[error("Google Drive authorization required: {0}")]
     Auth(String),
     /// Google no longer accepts this Mac's sign-in (it expired or was withdrawn). Uploads that
@@ -90,6 +94,34 @@ impl Error {
         matches!(self, Error::Transient(_) | Error::Network(_))
     }
 
+    /// The catalog refused an entry that breaks its rules, for example two items with one name in
+    /// one folder. It is whole, and nothing was recorded.
+    pub fn is_catalog_conflict(&self) -> bool {
+        matches!(self, Error::Sql(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation)
+    }
+
+    /// This Mac's copy of the catalog cannot be read as one, so building it again helps. A full
+    /// disk or a file that is in use is something else.
+    pub fn is_catalog_damage(&self) -> bool {
+        use rusqlite::{Error as Sql, ErrorCode};
+        match self {
+            // `Unknown` is SQLite's general error: a table or a column that is not there.
+            Error::Sql(Sql::SqliteFailure(e, _)) => matches!(
+                e.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::Unknown
+            ),
+            Error::Sql(
+                Sql::SqlInputError { .. }
+                | Sql::FromSqlConversionFailure(..)
+                | Sql::IntegralValueOutOfRange(..)
+                | Sql::InvalidColumnType(..)
+                | Sql::QueryReturnedNoRows,
+            ) => true,
+            _ => false,
+        }
+    }
+
     /// The connection failed, as opposed to the server answering with an error.
     pub fn is_network(&self) -> bool {
         matches!(self, Error::Network(_))
@@ -108,4 +140,40 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn crypto_err(e: impl std::fmt::Display) -> Error {
     Error::Crypto(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn sql(c: &Connection, q: &str) -> Error {
+        c.execute_batch(q).unwrap_err().into()
+    }
+
+    #[test]
+    fn a_conflict_is_not_damage() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t (a INTEGER UNIQUE); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let twice = sql(&c, "INSERT INTO t VALUES (1)");
+        assert!(twice.is_catalog_conflict() && !twice.is_catalog_damage());
+        let missing = sql(&c, "INSERT INTO gone VALUES (1)");
+        assert!(missing.is_catalog_damage() && !missing.is_catalog_conflict());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("catalog.db");
+        std::fs::write(&p, [7u8; 8192]).unwrap();
+        let bad = sql(&Connection::open(&p).unwrap(), "SELECT * FROM t");
+        assert!(bad.is_catalog_damage(), "{bad:?}");
+
+        // Nothing is wrong with a catalog that cannot be written just now.
+        let ro = Connection::open_with_flags(
+            tmp.path().join("no such folder/catalog.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap_err()
+        .into();
+        assert!(!Error::is_catalog_damage(&ro) && !Error::is_catalog_conflict(&ro));
+    }
 }

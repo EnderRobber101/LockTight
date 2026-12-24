@@ -250,6 +250,8 @@ final class AppModel {
     @ObservationIgnored private var ownsMount = false
     /// The process of a vault that Terminal opened.
     @ObservationIgnored private var attachedProcess: VaultProcess?
+    /// Where the vault's process said it had to leave the volume behind.
+    @ObservationIgnored private var volumeLeft: String?
     @ObservationIgnored private var retryingLock = false
     @ObservationIgnored private var kitAsked = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
@@ -360,6 +362,12 @@ final class AppModel {
             return
         }
         show(error.localizedDescription, error: true)
+    }
+
+    /// Say that recovery words are confirmed, and what became of earlier ones. If that is not
+    /// known, the banner stays until it is closed.
+    func show(_ r: KitConfirmation, _ text: String) {
+        show([text, r.aboutEarlierWords].compactMap { $0 }.joined(separator: " "), error: !r.onlyTheseWords)
     }
 
     // MARK: Google sign-in
@@ -490,8 +498,14 @@ final class AppModel {
     /// A mount started outside the app (`locktight mount` in Terminal): show it as unlocked and
     /// lock it through its control socket.
     private func attach(_ m: MountInfo) {
+        // It ended since the CLI looked. (While macOS does not say, it counts as running.)
+        guard let process = VaultProcess(pid: m.pid) else {
+            phase = .locked
+            noteVolumeLeft(m.mountpoint)
+            return
+        }
         ownsMount = false
-        attachedProcess = VaultProcess(pid: m.pid)
+        attachedProcess = process
         socketPath = m.socket
         mountpoint = m.mountpoint
         unlockedAt = Date()
@@ -587,14 +601,18 @@ final class AppModel {
             show("Finder or another app is still using files in the vault; closing them.")
         case .error(let e):
             show(e, error: true)
+        case .volumeLeft(let at, _):
+            volumeLeft = at
         case .unmounted(_, let staged):
             if staged > 0 {
                 show("\(staged) Finder change\(staged == 1 ? " is" : "s are") not uploaded yet. They stay on this Mac (not encrypted) and come back when you unlock.")
             }
         case .exited(let status, let message):
             let wasUnlocking = phase == .unlocking
+            let at = mountpoint ?? volumeLeft
             daemon = nil
             clearUnlocked()
+            defer { noteVolumeLeft(at) }
             if status == CLIResult.signedOutStatus {
                 noteSignedOut()
             } else if status == MountDaemon.endedToLockStatus {
@@ -608,6 +626,14 @@ final class AppModel {
             }
             Task { await refreshVaults() }
         }
+    }
+
+    /// Locked means that the process has ended. Whether macOS still lists the volume is another
+    /// question, and the answer is shown.
+    private func noteVolumeLeft(_ at: String?) {
+        defer { volumeLeft = nil }
+        guard let at, daemon == nil, phase != .unlocked, VaultVolume.isListed(at: at) != false else { return }
+        show("The vault is locked, and its keys are out of memory. macOS still lists its volume at \((at as NSString).abbreviatingWithTildeInPath), without a vault behind it. LockTight removes it the next time you unlock. If a window for it hangs, close the window.", error: true)
     }
 
     private func clearUnlocked() {
@@ -671,21 +697,22 @@ final class AppModel {
             }
             await withCheckedContinuation { lockWaiters.append($0) }
             watchdog.cancel()
-        } else if let p = attachedProcess, let c = control {
-            do {
-                try await c.send(.unmount(), timeout: 60)
-            } catch {
-                // Refused (a file is open there, or a job runs)? Then it still answers.
-                if p.isRunning, (try? await c.send(.status, timeout: 5)) != nil {
-                    phase = .unlocked
-                    show(error)
-                    return
+        } else if let p = attachedProcess {
+            if let c = control {
+                do {
+                    try await c.send(.unmount(), timeout: 60)
+                } catch {
+                    // Refused (a file is open there, or a job runs)? Then it still answers.
+                    if p.state != .ended, (try? await c.send(.status, timeout: 5)) != nil {
+                        phase = .unlocked
+                        show(error)
+                        return
+                    }
                 }
             }
             // The answer comes before the process ends, and the keys are gone only with it.
             if await Task.detached(operation: { p.waitForEnd(15) }).value {
-                clearUnlocked()
-                await refreshVaults()
+                await attachedEnded()
             } else {
                 lockProblem = AppModel.notConfirmed
             }
@@ -694,7 +721,15 @@ final class AppModel {
         }
     }
 
-    private static let notConfirmed = "LockTight asked the vault to lock, but its process is still running, so the vault's keys may still be in this Mac's memory. LockTight keeps trying. To be sure, restart this Mac."
+    /// The process of a vault that LockTight did not open itself has certainly ended.
+    private func attachedEnded() async {
+        let at = mountpoint
+        clearUnlocked()
+        await refreshVaults()
+        noteVolumeLeft(at)
+    }
+
+    private static let notConfirmed = "LockTight asked the vault to lock, but could not confirm that its process has ended, so the vault's keys may still be in this Mac's memory. LockTight keeps trying. To be sure, restart this Mac."
 
     /// Before quitting: whether a job would be stopped.
     var quitWouldStopJob: Bool { phase == .unlocked && ownsMount && jobRunning }
@@ -726,8 +761,7 @@ final class AppModel {
         } else if let p = attachedProcess, !VaultLock.atOnce(socketPath: socketPath, process: p, within: sleepLockLimit) {
             lockProblem = AppModel.notConfirmed
         } else {
-            clearUnlocked()
-            Task { await refreshVaults() }
+            Task { await attachedEnded() }
         }
     }
 
@@ -742,8 +776,7 @@ final class AppModel {
             return p.map { VaultLock.atOnce(socketPath: socket, process: $0, within: limit) } ?? true
         }.value
         guard gone, d == nil, phase == .locking else { return }
-        clearUnlocked()
-        await refreshVaults()
+        await attachedEnded()
     }
 
     /// Every 10 s, and after each status poll: the auto-lock timer, lock-when-idle and the
@@ -885,9 +918,9 @@ final class AppModel {
         defer { autoUploading = false }
         autoUploadAttempt = Date()
         do {
-            let plan = try await c.send(.changes, as: PlanReply.self, timeout: 120)
+            let plan = try await c.send(.scheduledChanges, as: PlanReply.self, timeout: 120)
             if plan.empty {
-                settings.autoUploadHandledThrough = Date()
+                autoUploadHandled(LeftForLater(beingSaved: plan.beingSaved, waiting: plan.waiting))
                 return
             }
             if AutoUploadPolicy.needsReview(plan.changes, askAbove: settings.autoUploadAskAbove) {
@@ -906,12 +939,33 @@ final class AppModel {
             autoCommitRunning = true
             settings.lastAutoTry = Date()
             settings.lastAutoProblem = nil
-            try await c.send(.commit(token: plan.token, maxReplacedOrDeleted: settings.autoUploadAskAbove))
+            try await c.send(.scheduledCommit(maxReplacedOrDeleted: settings.autoUploadAskAbove))
             await poll()
         } catch {
             autoCommitRunning = false
             autoUploadFailed(error.localizedDescription)
         }
+    }
+
+    /// The scheduled upload is done, but for what it left out. Files that were being saved are tried
+    /// again within 15 minutes; the others wait for the person.
+    private func autoUploadHandled(_ left: LeftForLater) {
+        if (left.beingSaved ?? 0) > 0 {
+            autoUploadAttempt = Date()
+            autoUploadFailure = "\(LeftOut.summary(left.waiting ?? []) ?? "a file is still being saved"). The next try is within 15 minutes"
+            autoUploadWaiting = autoUploadFailure
+            return
+        }
+        settings.autoUploadHandledThrough = Date()
+        autoUploadFailure = nil
+        autoUploadFailureNotified = nil
+        let mine = left.needsPerson
+        guard let what = LeftOut.summary(mine) else { return }
+        autoUploadHeld = true
+        autoUploadWaiting = "\(what). Look at it in Finder Changes, and upload it there"
+        Notifier.post("Auto upload left something out",
+                      "\(mine.count == 1 ? "One file waits" : "\(mine.count) files wait") for you in LockTight → Finder Changes: \(what).",
+                      force: true)
     }
 
     /// Tried again in 15 minutes (or at the next upload time).
@@ -932,7 +986,9 @@ final class AppModel {
         } else if j.stopped == true {
             settings.lastAutoProblem = "you stopped it"
         }
-        if j.ok || j.stopped == true {
+        if j.ok {
+            autoUploadHandled(j.leftForLater)
+        } else if j.stopped == true {
             settings.autoUploadHandledThrough = Date()
             autoUploadFailure = nil
             autoUploadFailureNotified = nil
@@ -1086,7 +1142,10 @@ final class AppModel {
                 if d.blobsDeleted > 0 { parts.append("freed \(d.blobsDeleted) blob\(d.blobsDeleted == 1 ? "" : "s")") }
                 if let s = d.straysTrashed, s > 0 { parts.append("moved \(s) stray file\(s == 1 ? "" : "s") to the Drive trash") }
                 if d.blobsWritten > 0 { parts.append("repacked \(Fmt.bytes(d.bytesMoved)) into \(d.blobsWritten) new blob\(d.blobsWritten == 1 ? "" : "s")") }
-                let text = parts.isEmpty ? "Clean Up finished: nothing needed removing." : "Clean Up finished: " + parts.joined(separator: ", ") + "."
+                var text = parts.isEmpty ? "Clean Up finished: nothing needed removing." : "Clean Up finished: " + parts.joined(separator: ", ") + "."
+                if d.repackLeftOut == true {
+                    text += " The repacking was left out, because it would have been other work than the preview showed. Preview Clean Up again to do it."
+                }
                 show(text)
                 Notifier.post("Clean Up finished", text)
             } else {
@@ -1263,14 +1322,55 @@ final class AppModel {
 
     /// Move this vault's files to the trash of its storage (Google Drive's trash keeps them for
     /// 30 days) and forget it on this Mac. Locks first; the passphrase unlocks it one last time.
-    func deleteVault(passphrase: String) async throws {
-        guard let cli, let v = vault else { return }
+    ///
+    /// Finder changes that were never uploaded do not go to the trash: they would be gone. If there
+    /// are any, nothing is deleted, and `deleteQuestion` asks what to do with them.
+    func deleteVault(_ v: VaultEntry, passphrase: String, unsent: UnsentChoice = .ask) async {
+        guard let cli else { return }
         await lockNow()
-        let r = try await cli.run(["destroy", "--yes"], vault: v.id, secrets: ["PASSPHRASE": passphrase])
-        if r.status != 0 { throw r.failure }
-        settings.selectedVault = nil
-        await refreshVaults()
+        var args = ["destroy", "--yes"]
+        switch unsent {
+        case .ask: break
+        // The person saw the list. What has no contents (such as a deletion) is given up.
+        case .save(let dir): args += ["--save-unsent-to", dir.path, "--discard-unsent"]
+        case .discard: args.append("--discard-unsent")
+        }
+        do {
+            let r = try await cli.run(args, vault: v.id, json: true, secrets: ["PASSPHRASE": passphrase])
+            if r.status == CLIResult.unsentStatus {
+                deleteQuestion = DeleteQuestion(vault: v, passphrase: passphrase,
+                                                unsent: try LT.decoder.decode(UnsentReply.self, from: r.stdout))
+                return
+            }
+            if r.status != 0 { throw r.failure }
+            settings.selectedVault = nil
+            await refreshVaults()
+            var text = v.backend == "drive"
+                ? "Vault deleted. Its files are in your Google Drive trash for 30 days."
+                : "Vault deleted. Its files are in the trash."
+            if case .save(let dir) = unsent { text += " The changes that were not uploaded are in \(dir.lastPathComponent)." }
+            show(text)
+        } catch {
+            show(error)
+            await refreshVaults()
+        }
     }
+
+    enum UnsentChoice: Equatable {
+        case ask
+        case save(URL)
+        case discard
+    }
+
+    /// Delete Vault stopped, because these changes are only on this Mac.
+    struct DeleteQuestion: Identifiable {
+        let id = UUID()
+        let vault: VaultEntry
+        let passphrase: String
+        let unsent: UnsentReply
+    }
+
+    var deleteQuestion: DeleteQuestion?
 
     /// Name the open vault, or take its name away with an empty one.
     func renameVault(_ name: String) async {
@@ -1314,11 +1414,13 @@ final class AppModel {
 
     /// The person has the 24 words of the open vault. LockTight checks that these words open it
     /// from Drive.
-    func confirmWords(_ words: String) async throws {
+    @discardableResult
+    func confirmWords(_ words: String) async throws -> KitConfirmation {
         guard let c = control else { throw LTError.notFound("LockTight is locked.") }
-        try await c.send(.confirmKit(words: words), timeout: 180)
+        let r = try await c.send(.confirmKit(words: words), as: KitConfirmation.self, timeout: 180)
         await poll()
         await refreshVaults()
+        return r
     }
 
     /// New words for the open vault, because nobody has the earlier ones. The earlier ones go on
@@ -1351,10 +1453,11 @@ final class AppModel {
 
     /// The person showed that they have the words. LockTight checks that these words open the
     /// vault from Drive; only then does it take files.
-    func confirmKit(_ kit: InitReply, passphrase: String) async throws {
+    @discardableResult
+    func confirmKit(_ kit: InitReply, passphrase: String) async throws -> KitConfirmation {
         guard let cli else { throw LTError.notFound("the locktight tool is missing") }
-        try await cli.check(["kit", "confirm"], vault: kit.vaultId,
-                            secrets: ["PASSPHRASE": passphrase, "RECOVERY_WORDS": kit.words])
+        return try await cli.json(KitConfirmation.self, ["kit", "confirm"], vault: kit.vaultId,
+                                  secrets: ["PASSPHRASE": passphrase, "RECOVERY_WORDS": kit.words])
     }
 
     func recoverVault(backend: String, words: [String], passphrase: String) async throws {
