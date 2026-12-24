@@ -56,11 +56,14 @@ fn text(n: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+mod one_key;
+
 struct Fx {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     home: Home,
     backend: DynBackend,
+    seen: Arc<one_key::Seen>,
     src: PathBuf,
     b: Backup,
     key_text: String,
@@ -92,6 +95,7 @@ impl Fx {
             .unwrap();
         let rep = src.restore(sel, &dest, paths, false).await.unwrap();
         assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+        self.seen.assert_one_content_per_key();
         (dest, rep)
     }
 }
@@ -141,7 +145,7 @@ async fn fixture() -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     let home = Home::new(root.join("home")).unwrap();
-    let backend: DynBackend = Arc::new(LocalBackend::new(&root.join("drive")));
+    let (backend, seen) = one_key::Watch::over(Arc::new(LocalBackend::new(&root.join("drive"))));
     let src = root.join("Documents");
     std::fs::create_dir_all(&src).unwrap();
     let fx_write = |rel: &str, data: &[u8]| {
@@ -196,6 +200,7 @@ async fn fixture() -> Fx {
         root,
         home,
         backend,
+        seen,
         src,
         b,
         key_text,

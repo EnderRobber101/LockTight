@@ -56,12 +56,16 @@ fn text(n: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+mod one_key;
+
 struct Fx {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     v: Vault,
     files: BTreeMap<String, Vec<u8>>,
     faulty: Arc<FaultyBackend>,
+    backend: DynBackend,
+    seen: Arc<one_key::Seen>,
     home: Home,
     id: [u8; 16],
 }
@@ -69,7 +73,7 @@ struct Fx {
 impl Fx {
     /// A restart: a fresh process opens the vault from disk.
     async fn reopen(&mut self) {
-        let v = Vault::unlock(&self.home, self.id, self.faulty.clone(), b"pw", settings())
+        let v = Vault::unlock(&self.home, self.id, self.backend.clone(), b"pw", settings())
             .await
             .unwrap();
         self.v = v;
@@ -124,6 +128,7 @@ impl Fx {
         let rep = self.v.verify(true).await.unwrap();
         assert!(rep.is_clean(), "verify: {rep:?}");
         self.read_all().await;
+        self.seen.assert_one_content_per_key();
     }
 }
 
@@ -137,14 +142,14 @@ async fn fixture(k: usize, m: usize) -> Fx {
         0.0,
         7,
     ));
-    let backend: DynBackend = faulty.clone();
+    let (backend, seen) = one_key::Watch::over(faulty.clone());
     let id = new_vault_id();
     let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
         },
-        backend,
+        backend.clone(),
         id,
         b"pw",
         Geometry::new(BLOB).unwrap(),
@@ -195,6 +200,8 @@ async fn fixture(k: usize, m: usize) -> Fx {
         v,
         files,
         faulty,
+        backend,
+        seen,
         home,
         id,
     }
@@ -320,6 +327,47 @@ async fn three_losses_in_one_stripe_are_reported_not_guessed() {
         .collect();
     for p in intact {
         let _ = fx.v.read_to_memory(&p).await;
+    }
+}
+
+/// The watch that the other tests rely on does notice a key that is used twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_that_is_used_twice_is_noticed() {
+    use locktight_core::backend::ObjectKind::Catalog;
+    use locktight_core::crypto::{SecretKey32, VaultKeys};
+    use locktight_core::format::BlobBuilder;
+    let tmp = tempfile::tempdir().unwrap();
+    let watch = || one_key::Watch::over(Arc::new(LocalBackend::new(&tmp.path().join("drive"))));
+    let noticed = |seen: &one_key::Seen| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seen.assert_one_content_per_key()
+        }))
+        .is_err()
+    };
+    let (b, seen) = watch();
+    b.prepare().await.unwrap();
+    b.put_named(Catalog, "a", rnd(100, 1).into()).await.unwrap();
+    b.put_named(Catalog, "b", rnd(100, 1).into()).await.unwrap();
+    b.put_named(Catalog, "c", rnd(100, 2).into()).await.unwrap();
+    assert!(!noticed(&seen));
+    let mut other = rnd(100, 2);
+    other[99] ^= 1;
+    b.put_named(Catalog, "d", other.into()).await.unwrap();
+    assert!(noticed(&seen));
+
+    let keys = VaultKeys::new(SecretKey32::random(), [7; 16]);
+    let geometry = Geometry::new(BLOB).unwrap();
+    let (b, seen) = watch();
+    let id = keys.names().new_blob_id();
+    for (text, twice) in [("one", false), ("one", false), ("two", true)] {
+        let mut blob = BlobBuilder::with_id(&keys, geometry, 256 * 1024, id);
+        blob.append(text.as_bytes());
+        let mut up = b.begin_blob(&id, BLOB).await.unwrap();
+        for c in blob.finish().0 {
+            up.put_chunk(&c).await.unwrap();
+        }
+        up.abort().await;
+        assert_eq!(noticed(&seen), twice, "{text}");
     }
 }
 

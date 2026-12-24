@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod one_key;
+
 /// Vault path of every live regular file -> expected content.
 type Model = BTreeMap<String, Vec<u8>>;
 
@@ -80,6 +82,7 @@ struct World {
     drive: PathBuf,
     id: [u8; 16],
     faulty: Arc<FaultyBackend>,
+    seen: Arc<one_key::Seen>,
     backend: DynBackend,
     words: String,
     vault: Option<Vault>,
@@ -111,7 +114,7 @@ impl World {
             0.0,
             seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
         ));
-        let backend: DynBackend = faulty.clone();
+        let (backend, seen) = one_key::Watch::over(faulty.clone());
         let (mut vault, words) = Vault::create(
             &home,
             BackendSpec::Local {
@@ -147,6 +150,7 @@ impl World {
             drive,
             id,
             faulty,
+            seen,
             backend,
             words: words.to_words().to_string(),
             vault: Some(vault),
@@ -425,12 +429,15 @@ impl World {
     }
 
     async fn reopen(&mut self) {
+        self.try_reopen().await.unwrap();
+    }
+
+    /// Fails while storage does.
+    async fn try_reopen(&mut self) -> locktight_core::Result<()> {
         self.vault = None;
-        self.vault = Some(
-            Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings())
-                .await
-                .unwrap(),
-        );
+        self.vault =
+            Some(Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings()).await?);
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------ checks
@@ -515,8 +522,10 @@ impl World {
                 audit.problems
             );
             assert_eq!(
-                audit.unprotected_sealed, 0,
-                "sealed blobs not covered by parity"
+                audit.unprotected_sealed,
+                0,
+                "{}",
+                self.describe_failure("sealed blobs not covered by parity")
             );
         }
     }
@@ -609,10 +618,7 @@ async fn run_chaos(seed: u64, ops: usize) {
             70..80 => w.op_mv().await,
             80..86 => w.op_gc().await,
             86..95 => w.op_defrag().await,
-            _ => {
-                w.reopen().await;
-                ("reopen".into(), None, Ok(()))
-            }
+            _ => ("reopen".into(), None, w.try_reopen().await),
         };
         let expected = expected.unwrap_or_else(|| before.clone());
         w.log.push(format!(
@@ -684,7 +690,9 @@ async fn run_chaos(seed: u64, ops: usize) {
         if desc == "gc" && result.is_ok() {
             w.may_have_orphans = false;
         }
-        w.check_invariants(step % 10 == 9).await;
+        // CHAOS_FULL=1 checks parity after every step, which names the step at fault.
+        let full = step % 10 == 9 || std::env::var_os("CHAOS_FULL").is_some();
+        w.check_invariants(full).await;
     }
 
     // Final: GC everything, then there must be no orphans and nothing pending.
@@ -774,6 +782,10 @@ async fn run_chaos(seed: u64, ops: usize) {
         audit.problems
     );
     assert_eq!(audit.unprotected_sealed, 0);
+    eprintln!(
+        "chaos seed {seed}: one content per key in {}",
+        w.seen.assert_one_content_per_key()
+    );
     eprintln!(
         "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {} transient faults absorbed",
         w.model.len(),
