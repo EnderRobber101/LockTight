@@ -3,7 +3,7 @@
 What is left before LockTight is published, as source code or as an app for other people. Each
 item says who has to do it.
 
-## Status (2026-12-23)
+## Status (2026-12-24)
 
 - **Code:** formatted with `rustfmt`, no warnings from the Rust code checker (`cargo clippy`,
   also with the test tools) or the Swift compiler. No secrets, tokens or personal paths in the
@@ -11,7 +11,8 @@ item says who has to do it.
 - **Tests:** every suite passes (DESIGN.md §17 has the numbers).
 - **Security:** audited by the developer on 2026-12-23, with 12 fixes, and reviewed a second time by a
   second developer on the same day, with 11 findings. A third review had 8 findings and a fourth 21. All
-  are changed (DESIGN.md §19). The reviewer has not checked the changes of the fourth review yet. An outside review of the encryption is still to come.
+  are changed (DESIGN.md §19). The release review of 2026-12-24 checked them and led to 4 more, which
+  the reviewer has not checked yet. An outside review of the encryption is still to come.
 - **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc. It
   uses exactly the library versions in `Cargo.lock`, and stops if a test command is in the app.
   `scripts/build-dmg.sh` makes the installer from it. Other people can use it as a beta, after they
@@ -28,8 +29,8 @@ item says who has to do it.
      Commons Clause bars selling.
 2. **Keep the vendored license.** `vendor/nfsserve` is BSD 3-Clause. Its `LICENSE` file and
    copyright lines must stay with the code, and its README lists LockTight's changes.
-3. **Commit the work: done (2026-12-23).** Everything is on the branch `main`.
-   It still has to be merged into `main`, and there is no copy outside this Mac yet.
+3. **Commit the work: done (2026-12-24).** Everything is on the branch `main`, and the
+   installer is built from a clean commit. Settings shows which one. It still has to be merged into `main`, and there is no copy outside this Mac yet.
 4. **Publish the installer** as a file of a GitHub release, with its SHA-256 (`build/*.sha256`). It is not
    in the repository.
 5. **Sign the release.** The commits so far are not signed. Make a signed git tag for each release, build
@@ -46,6 +47,7 @@ item says who has to do it.
    implement the standards but have not been independently audited. All calls are in
    `crates/locktight-core/src/crypto.rs`. Moving to `aws-lc-rs` needs care with the recovery kit
    (DESIGN.md §20). A security review of the whole design is also worth having.
+   [CRYPTO_REVIEW.md](CRYPTO_REVIEW.md) is a package for the reviewer.
 2. **Apple Developer ID** (owner). Skipped for now (2026-12-22): the app will not be in the App
    Store. Without it people can still open the app, after they allow it in System Settings. To add it, join the
    Apple Developer Program and create a Developer ID Application certificate. Then the build must:

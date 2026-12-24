@@ -76,6 +76,36 @@ cargo test --workspace
 This runs all Rust tests in some minutes, including the crash and fault-injection "chaos"
 tests. What each suite proves is in [ARCHITECTURE.md](ARCHITECTURE.md#tests).
 
+### Random histories, as many as you like
+
+The suite runs only a few random histories of each kind. A number chooses one, and the same number gives the same
+steps again. If one fails, the log names every step.
+
+```bash
+CHAOS_SEED=7 CHAOS_OPS=300 cargo test --release -p locktight-core --test chaos -- --nocapture
+```
+```bash
+CHAOS_SEED=7 CHAOS_OPS=40 cargo test --release -p locktight-core --test chaos_backup -- --nocapture
+```
+```bash
+CHAOS_SEED=7 CHAOS_OPS=300 cargo test --release -p locktight-mount --test chaos_mount -- --nocapture
+```
+
+They cover the vault, the backups and the Finder folder. `CHAOS_FULL=1` makes the first one check parity after every
+step. `CHAOS_LOG=1` makes the last one print the whole state.
+
+### Power cuts (about 2 minutes)
+
+```bash
+cargo build --release -p locktight-cli --features test-tools
+```
+```bash
+scripts/power-loss-test.py
+```
+
+LockTight works on small disk images. At random moments each image is copied with only what has reached the disk by
+then. Every copy is opened as after a restart of the Mac and checked. This uses only throwaway data.
+
 ## 4. The Mac app
 
 ### Automatic check (about 1 minute)
@@ -96,6 +126,29 @@ tests. What each suite proves is in [ARCHITECTURE.md](ARCHITECTURE.md#tests).
 
 The self-test runs the app's own unlock, status and lock logic against a throwaway vault in a
 temporary folder, with no window. It never touches your Drive or `~/LockTight`.
+
+### The app's own windows (about 3 minutes)
+
+```bash
+cargo build --release -p locktight-cli --features test-tools
+```
+```bash
+scripts/gui-test.sh
+```
+
+This opens the real windows of a debug build outside the visible screen, and uses them by the texts on them: a vault from
+the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, and uploads that
+are paused, stopped or cut off. Each of the five parts ends with `PASS` and its number of steps.
+
+### Touch ID (about 3 minutes, needs a person)
+
+No test can press a finger on the sensor. With at least one fingerprint in System Settings → Touch ID & Password:
+
+1. In LockTight, open Settings and turn on **Touch ID**. Enter the vault passphrase. The switch stays on.
+2. Lock the vault, and unlock it with Touch ID. The files are there.
+3. Lock it again, and cancel the Touch ID window. LockTight stays locked and offers the passphrase.
+4. Add or remove a fingerprint in System Settings. LockTight must now ask for the passphrase, because the stored
+   key works only with the fingerprints that were there before.
 
 ### Trying it yourself, without Google Drive (about 10 minutes)
 
@@ -224,6 +277,15 @@ goes to the Drive trash at the end.
 
 ```bash
 scripts/live-pause-test.py
+```
+
+The sleep test needs you to put the Mac to sleep. It starts a slow upload and a slow download, asks you to choose Apple
+menu → Sleep and to wake the Mac some minutes later, and then checks that both end well. If the Mac sleeps for more
+than 15 minutes, it also tests a write lock that ran out. It uploads about 350 MiB with a throwaway vault, which goes to the
+Drive trash at the end.
+
+```bash
+scripts/live-sleep-test.py
 ```
 
 To compare the accounts, the damage script reads your main sign-in once, so macOS may ask whether

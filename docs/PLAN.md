@@ -458,8 +458,8 @@ saves to `~/Downloads`; `--key-file <path>` picks another place.
 - **Optional passphrase on the key file (off by default):** with it, a found USB stick alone is
   not enough. The file is never on Drive, so nobody can guess at it without the stick itself.
 - **Lost key file while the Mac still works:** "Make a new backup key" saves and verifies a new
-  key file. The next run uploads everything again under the new key. When it finishes, the
-  versions under the old key are removed and the old key file becomes useless. The Mac cannot
+  key file. The next run uploads everything again under the new key. When the new backup has every file of the
+  versions under the old key, they go to the trash and the old key file becomes useless. The Mac cannot
   re-seal old versions, because it cannot open them.
 
 ### Restoring when the Mac is gone
@@ -726,3 +726,9 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   never uploaded; replaced recovery words are reported as stopped only if that is known; Clean Up does what
   its preview showed; a backup checks that its folder is the right one, and "latest" never means another
   version.
+- **2026-12-24:** release review, of the source with those 21 changes before it was committed, with 4 findings. All are
+  changed, each with a test (DESIGN.md §19). An incomplete backup never costs an older copy; a flush is not the end of a
+  save; a deleted folder never takes along what came into it later; "latest" is shown before it replaces files. The
+  review also asked for tests of power cuts, sleep and the app's windows. These and random histories of backups and of
+  the Finder folder found 22 more problems, which are changed too. A package for an outside cryptographer is in
+  [CRYPTO_REVIEW.md](CRYPTO_REVIEW.md).

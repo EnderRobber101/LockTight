@@ -45,11 +45,14 @@ documentation**. The owner of the project planned it, made the design decisions,
 tested the app on a real Mac and a real Google Drive.
 
 What that means for its security:
-- A second developer has reviewed the project three times. The first review reported four problems. The
+- A second developer has reviewed the project five times. The first review reported four problems. The
   second (2026-12-23, of commit `dc6ac3c`) found that three of the four fixes were incomplete, and
-  reported 11 findings. The third (2026-12-23, of commit `ec1b1a8`) checked those changes and reported
-  8 findings, four of them serious. All 8 have been changed since, and each has a test. The reviewer has
+  reported 11 findings. The third (of commit `ec1b1a8`) reported 8 findings, four of them serious, and the fourth
+  (of commit `322c135`) 21. The fifth, a release review of 2026-12-24, ran the changes for these and reported 4 more
+  problems, three of which could lose data. All have been changed since, and each has a test. The reviewer has
   not checked these last changes yet.
+- Tests with random histories, power cuts and sleep then found 22 more problems, which are changed too. That so many
+  were left after five reviews is a reason to keep another copy of anything that cannot be replaced.
 - The security audit of 2026-12-23 was done by the same AI that wrote the code. It found and fixed 12
   problems, but it does not count as an independent review.
 - The encryption uses published algorithms from existing libraries. The way LockTight combines them,
@@ -60,7 +63,8 @@ What that means for its security:
 - **Start with** the [threat model](docs/DESIGN.md#3-threat-model), the
   [cryptography](docs/DESIGN.md#5-cryptography), the
   [audit findings](docs/DESIGN.md#19-fixes-from-the-developer-review-and-the-security-audit) and the
-  [known limits](docs/DESIGN.md#20-known-limitations-and-open-items).
+  [known limits](docs/DESIGN.md#20-known-limitations-and-open-items). For the cryptography there is a
+  [package for reviewers](docs/CRYPTO_REVIEW.md).
 - **The code that matters most:** `crypto.rs`, `format.rs`, `names.rs`, `vault.rs`, `backend/drive.rs`
   and `backup/` in `crates/locktight-core/src`, the local file server in `crates/locktight-mount/src`,
   and LockTight's changes to `vendor/nfsserve` (listed in its README and marked in the source).
@@ -140,8 +144,8 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
   minutes, 1–12 hours, or 1–14 days, and the time it starts from: "every 6 hours from 12:00 PM"
   means 12 AM, 6 AM, 12 PM and 6 PM. It waits on phone hotspots and in Low Data Mode unless you
   allow those, and if a batch would delete or replace more than 50 files (adjustable) it waits
-  for you to review instead. It takes only files that are surely complete: one that is still being
-  saved, or that would become empty, waits, and the app names it. LockTight must be unlocked; a time
+  for you to review instead. It takes only files that are surely complete: one that an app still has
+  open for writing, or that would become empty, waits, and the app names it. LockTight must be unlocked; a time
   missed while it was locked, asleep or offline is made up at the next chance. **Pause Automatic Uploads** holds them for an hour,
   until tomorrow morning, or until you resume them. Scheduled backups wait too.
 - **Room on Drive:** an upload starts only if Google Drive has room for it plus 1 GiB. Otherwise
@@ -169,7 +173,7 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
 - **Check & Repair:** the Full Check (with a data-use notice, pause and continue) and parity
   repair.
 - **Clean Up:** frees Drive space (what `gc` and `defrag` do). Pick which deleted files to remove
-  (all, or older than 7 or 30 days) and whether to repack mostly empty blobs, see a preview, then
+  (all, or older than 7 or 30 days) and whether to repack blobs that are mostly empty or have no parity, see a preview, then
   confirm. The preview shows the repacking as it is after the removal. If it would be other work by the
   time it runs, it is left out and LockTight says so. Removing deleted files for good asks once more. It
   also clears **stray files**: blobs
@@ -198,9 +202,9 @@ downloads and 1 upload at a time, nothing fetched ahead), **Normal** (4 and 2, r
 the same choice without the explanations.
 
 **Offline Files** have no size limit of their own: they do not count toward the SSD cache.
-LockTight checks the Mac's free space first and always leaves 5 GB free. The same 5 GB stay free
-when you copy files into the LockTight folder: a copy that does not fit is refused, and the app
-shows what helps.
+LockTight checks the Mac's free space first, and keeps nothing offline that would leave less than 5 GB. The
+same limit holds when you copy files into the LockTight folder: a copy that does not fit is refused, and the
+app shows what helps. Only files up to 16 MB can still be saved below it, until 1 GB is left.
 
 **Settings** has the auto-lock time, the automatic upload schedule, Touch ID, the internet speed,
 and the SSD and memory cache sizes. The only CLI-only command left for normal use is `drive old-folders`, a one-off
@@ -326,7 +330,8 @@ locktight backup restore --key-file "/Volumes/USB/LockTight Backup Key.txt" --to
 | `backup pin VERSION` / `unpin` | Keep one version beyond the usual two |
 | `backup versions --key-file FILE` | List the versions the key file opens |
 | `backup restore --key-file FILE [--version latest\|previous\|N] [--to DIR] [--overwrite] [--partial] [PATHS…]` | Restore files, checking each one's SHA-512. `latest` and `previous` never fall back to another version: if that one cannot be opened, the command says so. If a path is not in the version, nothing is restored, unless `--partial` is given |
-| `backup new-key [--key-folder DIR]` | Make a new key file; the next run uploads everything again under it |
+| `backup new-key [--key-folder DIR]` | Make a new key file; the next run uploads everything again under it. The backup of the earlier key stays until the new one has every file of it |
+| `backup delete-old` | Move the backup of an earlier key to the trash now. It first lists what only that one has |
 | `backup delete [-y]` | Move every file of the backup to the trash (Google Drive keeps them 30 days) and stop backing up. Vaults, other backups and your own files are not touched. If a file could not be found or removed, the backup stays on record and `delete` can be run again |
 | `backup forget [-y]` | Remove this Mac's record of the backup (nothing on the target is touched; the key file still restores it) |
 

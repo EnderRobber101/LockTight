@@ -186,13 +186,18 @@ Every mutating command runs:
    designated writer recorded in the catalog may continue; a Mac set up from the recovery kit is
    read-only until `writer take-over` (see "Single writer" below).
 1. **Lease:** write the encrypted lease (holder = random install id, nonce, expiry), wait the settle
-   time, re-read and confirm it's still ours. A background task refreshes it every lease/3.
+   time, re-read and confirm it's still ours. A background task refreshes it every lease/3. A lease that
+   ran out, for example while the Mac slept, counts again only after it was renewed and read back.
 2. **Sync down:** reconcile with the newest snapshot on Drive (see below).
-3. **Upload data:** pack and upload new blobs. A crash here leaves only unreferenced blobs
+3. **Upload data:** pack and upload new blobs. Each one is compared with the size and the SHA-256 that
+   Google reports for the stored file; a copy that arrived wrong is removed and sent again. If there is no
+   checksum in Google's answer, only the size is compared. A crash here leaves only unreferenced blobs
    (removed by `gc`).
 4. **Local commit:** one SQLite transaction, `version + 1`, plus a fresh random `commit_id`.
 5. **Publish:** upload the encrypted, signed snapshot, refusing if Drive already has a version
-   ≥ ours that we didn't write.
+   ≥ ours that we didn't write. It is always sent as a file of its own, never over one that is there.
+   Before it is sent again, and once more after it arrived, LockTight looks at what storage has. If another
+   Mac published the same or a newer version meanwhile, ours is taken back (`tests/sleep.rs`).
 6. **Clean up:** delete `PENDING_GC` blobs and snapshots beyond the retention count.
 
 **Sync-down rules.** `l` is the local version, `r` the newest on Drive, `uploaded` the newest
@@ -293,7 +298,8 @@ The hash of Restore File List includes every missing object and every file it af
   folders that fit in the remaining space go first. Before committing, every affected file is
   read back through the new layout and its SHA-512 verified **inside the open transaction**. On
   any mismatch it rolls back and deletes the new blobs. Soft-deleted files count as live, so
-  `undelete` still works after a defrag.
+  `undelete` still works after a defrag. Blobs without parity are rewritten too. If the open stripe loses all its
+  old members, it stays with the new ones: the old parity is on this Mac, so taking them out downloads nothing.
 * Clean Up with repacking plans the repacking on the catalog as it will be after the removal
   (`plan_defrag_after`, in a transaction that is always rolled back). The token covers every piece that is
   moved, the bytes and the parity transfers. After the removal it is planned again, and left out if it is
@@ -395,15 +401,17 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
   (copy-on-write). Truncating a file to zero needs no download.
 * **Restarts:** staged changes survive unmounts, crashes of LockTight and restarts. `changes` shows them
   as a Pre-Flight Diff (added, overwritten, deleted, renamed or moved, folders created).
-* **On the disk:** a WRITE is answered as unstable. A COMMIT runs `fsync` on the file and records that
-  together with its row. A row is marked before its contents change, and the mark goes away once both are on
-  the disk. When the overlay opens, a row that still has the mark, or one whose contents are missing or
-  have another length, is *incomplete*: reads fail, `commit` leaves it out, and the vault's
+* **On the disk** (`unsynced`): a WRITE is answered as unstable. A COMMIT runs `fsync` on the file and
+  records that together with its row. A row is marked before its contents change, and the mark goes away once
+  both are on the disk. When the overlay opens, a row that still has the mark, or one whose contents are
+  missing or have another length, is *incomplete*: reads fail, `commit` leaves it out, and the vault's
   version stays. `keep-incomplete` and `discard` settle it. Closing the vault settles every edit first, so
-  a mark that is left always means that something stopped in the middle.
-* **Complete or not** (`unsaved`): macOS sends COMMIT when a written file is closed. Every row counts its
-  writes, and `op_commit` notes up to which write the client is done. A row with later writes, or without a
-  COMMIT, is unfinished. NFSv3 has no close, so a file that was cut to nothing gets no COMMIT at all.
+  a mark that is left always means that something stopped in the middle. New names, moves and deletions reach
+  the disk within two seconds.
+* **Complete or not** (`unsaved`): a COMMIT only says that bytes are durable. macOS also sends one in the
+  middle of a save, and NFSv3 has no close. So a file counts as finished only when macOS says that no app has
+  it open for writing any more, or when macOS let go of the volume. Until then it is unfinished, also after a
+  stop in the middle. Scheduled commits leave it out and name the app that has it open.
 * **The bytes on the disk** (`seals`): with a settled row goes what the disk says about its file (device,
   file number, size, dates). If that is different when the overlay opens, something other than LockTight
   changed the file, and the row is held (`HELD_CHANGED`).
@@ -412,6 +420,15 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
 * **Conflicts** (`hold_conflicts`): a row that would replace a vault item it was not made from is held
   (`HELD_CONFLICT`, `HELD_PLACE`). `keep-incomplete` notes which version the person agreed to replace. A
   later version is asked about again.
+* **Already uploaded** (`twins`): when LockTight was stopped after a version was published and before it noted
+  that, the waiting rows are the vault's own files. They are recognized by their contents. The place has to be
+  the same too, and that means the same folders and not only the same path (`same_folder`).
+* **An unfinished version** (`attached`): when an upload stops after step 4 and before step 5, the rows stay,
+  because they may have the only copies. Each now stands for the item that it became, so another edit, a move
+  or a deletion is one of that item. If another Mac's version takes the place of the unfinished one, each row
+  stands again for what it stood for before (`leave_gone`).
+* **Deleted folders:** something may have come into a folder since it was deleted here. Then the folder stays,
+  with only that in it, and the person is told.
 - **Which item an edit belongs to:** every row notes the lasting identity (`node_uid`) of the item it
   stands for and of its folder. The catalog gives an identity to every item of an older file list the first
   time it is opened, worked out from the vault, the commit and the item, so every copy gets the same ones.
@@ -429,11 +446,16 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
   more is added, so swaps and chains go as a whole or stay as a whole.
 * **Scheduled commits** (`prepare_for` with `QUIET`, 30 s) also leave out files that are being saved, are
   unfinished, or would become empty. A commit by hand takes them and names them in the preview.
+* **New folder, old name:** a new folder with the name of a deleted one becomes one with it if something in
+  there is left out of the upload. If the stored one was moved and that move waits, the new one waits too.
 * **Clutter:** `.DS_Store`, `._*` AppleDouble files and the other macOS clutter names stay on
-  this Mac and are never uploaded.
+  this Mac and are never uploaded. Some programs move the old version of a file among them while they save. An
+  upload at that moment leaves the file in the vault, unless something else has taken its place.
 * **After a commit:** each committed item becomes a plain catalog item. The file id the client
   already holds is kept through an alias table, so open files and Finder windows don't see
-  "stale file handle". Ids are translated only while the state is locked, and an operation starts over if
+  "stale file handle". An id that macOS has seen never becomes another item's. The catalog gives a number out
+  again after a purge, or when an unfinished version is dropped for another Mac's; such an item gets a new
+  file id (`State::renumber`). Ids are translated only while the state is locked, and an operation starts over if
   the catalog changed under it. While Clean Up or a repair moves data, a read that finds nothing is answered
   with "try again later" (`NFS3ERR_JUKEBOX`).
 
@@ -632,6 +654,9 @@ Backups of chosen Mac folders, separate from the vault (plan §12). Code:
   only an older version had, and that are gone from the Mac, are named in the run's notes.
 * **Versions:** two are kept (this week's and last week's), plus one pinned version if chosen. A
   new version must finish before the oldest is removed.
+* **Missing folders:** a folder that is not there, that is empty all at once or that cannot be read keeps its last copy
+  in every new version. The objects of an earlier key go to the trash only when the new backup has every file of
+  them and was checked in storage. `backup delete-old` does it earlier and first lists what only they have.
 * **Where it is** (`place.rs`): the target is stored as a full path. Before a run or a removal, the place
   has to hold what the Mac's index says is there. A folder that is missing, empty or holds something else
   stops the run. A folder on this Mac is created only when a backup is set up. `set-target` accepts a new
@@ -763,6 +788,15 @@ counts as due.
 | `reaudit` (core 13, mount 11) | The findings of the second developer review, one or more tests each (DESIGN.md §19 has the list): lost contents never empty a file, a lost file list put back by a new process, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage, control files replaced safely, a mixed batch as one version, and requests in the moment an upload ends. |
 | `third_review` (core 8, mount 9) | The findings of the third developer review (DESIGN.md §19 has the list), with a vault that version `dc6ac3c` made, kept in `tests/fixtures` |
 | `fourth_review_backup` (34), `fourth_review_vault` (29), `fourth_review_commands` (4), `fourth_review_delete` (5), and in the mount `fourth_review` (14), `fourth_review_pending` (5), `fourth_review_requests` (7) | The findings of the fourth developer review (DESIGN.md §19 has the list) |
+| `release_review` (core 18, CLI 3) and new cases in the mount's `fourth_review` | The findings of the release review: missing folders and earlier keys never cost the only copy of a file, "latest" never replaces newer files unasked, a flush is not the end of a save, a deleted folder never takes along what came later |
+| `sleep` (3) | A Mac sleeps at each point of an upload while another one takes over: it never replaces what the other one published, goes on if nobody did, and renews a lease that ran out before it counts |
+| `chaos_backup` | Random changes of files, damage and loss of stored blobs, and runs that are cut off. After every run the backup is restored with only the key file and compared. 4 histories by default, 160 in development |
+| `chaos_mount` | Random Finder changes with uploads by hand and by schedule, uploads that stop half-way, a second Mac that takes over, and restarts. The folder and the vault are compared with a model. 2 histories by default, 2,500 on the final code in development |
+| `chaos_found` (9) | One small test for each problem that `chaos_mount` found (DESIGN.md §19) |
+| `decoders` (5) | Damaged, cut, mixed and mistyped file lists, settings, blobs, key files and recovery kits are refused or give the right contents, and nothing crashes |
+| `one_key` (used by the chaos, parity and backup tests) | The storage records a hash of everything it is given. No key ever encrypts two contents |
+| `scripts/power-loss-test.py` with the mount's `power_loss` | Copies of a disk image taken at random moments, with only what reached the disk, open and are complete |
+| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 5 stories |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
 | `locked_memory` | Everything still works when macOS refuses to lock keys in memory, and nothing claims that they are locked. |
 | mount unit tests | File id layout, RAM LRU and SSD pins, read runs, zip directory parsing and DOS dates, overlay persistence, which mounts count as ours, the kernel mount-table lookup |
@@ -771,7 +805,7 @@ counts as due.
 | `hostile` (mount, 7) | Clients that vanish, a message that claims 2 GB, a list that claims more than it has, 64 silent connections, copies refused while the Mac still has room (small files and rewriting in place still work), positions past the end, crafted ZIP64 files. |
 | `overlay` (mount) | The mount's filesystem driven as the NFS server drives it, on a local mock Drive. Reads match the vault, and the SSD cache holds no plaintext. **Zip browsing:** stored and deflated entries, ranged reads, read-only. **Finder-style edits:** create, write, `.DS_Store`, nested mkdir, a move into a new folder, deleting a non-empty then an empty folder, a copy-on-write partial write, truncate and rewrite, a three-way name swap, symlink, `touch`, and refusing to move a folder into itself. The exact Pre-Flight Diff. A stale preview refused. After commit: every expected file reads back from the vault and deleted items are gone, `.DS_Store` stayed local, file ids held before the commit still read the new data, and a fresh mount shows the same tree. Staged changes survive a restart, and discarding one item or everything works. Slow mode downloads only the requested page where Normal mode reads ahead. Pinned data survives a full eviction, is read with zero downloads and does not count toward the cache limit. The cache unit tests also check that kept-offline pages stay outside the limit, and `speed` that the download limit holds and can change while downloads run. **Tampering:** every SSD cache page flipped → the next read downloads fresh copies and returns the right bytes, and the bad pages are replaced. A blob damaged on Drive while mounted → reads of the damaged range return an I/O error, never wrong bytes; other ranges read correctly; nothing damaged is cached. |
 | `scripts/feature-tests.sh` | The real CLI on a throwaway local vault (1 MiB blobs, 4+2 parity), 173 checks in about 3 minutes. Every everyday command, `check` pause and continue, passphrase change, and a second Mac recovering. **What Google could see:** names, sizes, no markers, entropy. **About 20 kinds of damage on Drive:** flipped bits, deleted, truncated, swapped and replaced blobs, damaged parity, more loss than parity covers, the Active Tail, catalog rollback, tampering and swaps, the settings file, the lease, stray files, an emptied folder. **On this Mac:** the tail copy, the catalog database, the key file. Each case checks that the damage is noticed, that no wrong bytes are ever returned, and that repair restores everything bit for bit. Steps in [TESTING.md](TESTING.md). |
-| app unit tests | `cd app && swift test` (69 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
+| app unit tests | `cd app && swift test` (72 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
 | app `IntegrationTests` | The real CLI and a real hidden mount, driven exactly as the app drives them: `init --json`, a wrong passphrase failing before mounting with the CLI's message, quick unlock enabled and the key sealed and unsealed, unlock with it, live status, an upload previewed and run (a stale token refused), pin and unpin, mode and cache changes, a Full Check, an empty repair plan, lock by closing stdin (unmounted event, clean exit, mount gone), `verify`, and after `quick-unlock disable` the old key refused. About 8 s. |
 | `scripts/app-plumbing-test.sh` | 110 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
 | `scripts/app-selftest.sh` | The built app binary (`LockTight --selftest`) runs its own model against a throwaway vault: starts locked, a wrong passphrase refused with a clear message, unlock, live status, the auto-lock timer, Slow mode applied live, lock, mount gone. |
@@ -832,7 +866,7 @@ Measured on the development Mac (M5 Pro, release build, local backend):
   until the next `defrag`.
 * Each commit that touches the Active Tail uploads 256 MiB (design trade-off, see above).
 * Mount: a power cut can lose the last seconds of what was being saved. The file is then marked
-  incomplete and held back. Staged files are unencrypted on the SSD, like any file the user saves.
+  incomplete and held back. An app that closes a file between the steps of one save looks finished after each step. Staged files are unencrypted on the SSD, like any file the user saves.
 * Mount: folder copies in Finder also copy the read-only `NAME.zip.contents` folders. Use
   `--no-zip-folders` if that matters.
 * Mount: the run through macOS's real NFS client is a script (`scripts/mount-smoke-test.sh`),
@@ -845,7 +879,8 @@ Measured on the development Mac (M5 Pro, release build, local backend):
 * App: its logic is tested end to end against the real CLI and in the built binary
   (`--selftest`), and its screens were checked from rendered snapshots. The Backups window was
   clicked through in the running app (set up, key check, three runs, skipped names, pinning,
-  schedule, restore); the vault screens have not been clicked through yet.
+  schedule, restore). `scripts/gui-test.sh` uses the vault, backup and Finder pages in the real windows. A person has not
+  tried every page yet.
 * Backups (Phase 5) passed on the live Google Drive before the two developer reviews
   (`scripts/live-repair-test.sh backup`, 26 checks). Since then they have only run against a local
   stand-in and a disk folder.

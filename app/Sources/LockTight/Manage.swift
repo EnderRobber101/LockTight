@@ -117,7 +117,7 @@ struct DeletedView: View {
 
 // MARK: - Clean Up
 
-/// Frees space: deleted files removed for good (`gc`) and mostly empty blobs repacked (`defrag`),
+/// Frees space: deleted files removed for good (`gc`) and blobs repacked that are mostly empty or have no parity (`defrag`),
 /// previewed first.
 struct CleanupView: View {
     @Environment(AppModel.self) private var model
@@ -133,7 +133,7 @@ struct CleanupView: View {
                                         ("Files deleted more than 30 days ago", 30)]
 
     var body: some View {
-        Page(.cleanup, subtitle: "Frees space on Drive: removes deleted files for good, unused and stray blobs, and repacks blobs that are mostly empty. Only this vault's files in My Drive/LockTight are touched, and you see exactly what goes first.") {
+        Page(.cleanup, subtitle: "Frees space on Drive: removes deleted files for good, unused and stray blobs, and repacks blobs that are mostly empty or have no parity. Only this vault's files in My Drive/LockTight are touched, and you see exactly what goes first.") {
             Group {
                 VStack(alignment: .leading, spacing: 14) {
                     if let j = model.job { Card { JobProgressView(job: j) } }
