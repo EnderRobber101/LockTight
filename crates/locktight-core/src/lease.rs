@@ -63,6 +63,8 @@ pub struct Lease {
     holder: String,
     nonce: String,
     retry: RetryPolicy,
+    lease_secs: u64,
+    settle: Duration,
     refresher: Option<tokio::task::JoinHandle<()>>,
     /// Set by the refresher when the record on the storage provider is no longer ours (another
     /// Mac took over, e.g. with `--force-unlock`). Publishing then refuses.
@@ -190,13 +192,17 @@ impl Lease {
             holder: holder.to_string(),
             nonce,
             retry: policy,
+            lease_secs,
+            settle,
             refresher: Some(refresher),
             lost,
         })
     }
 
     /// Confirm the lease is still ours before publishing: the refresher has not seen another
-    /// holder, and the record on the storage provider still carries our nonce.
+    /// holder, and the record on the storage provider still carries our nonce. One that ran out,
+    /// because this Mac slept or was offline, is renewed first: another Mac may be about to take
+    /// it at this very moment.
     pub async fn confirm(&self) -> Result<()> {
         if self.lost.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Error::Locked(
@@ -204,7 +210,23 @@ impl Lease {
             ));
         }
         match read_lock(&self.backend, &self.codec, &self.retry).await? {
-            Some(r) if r.holder == self.holder && r.nonce == self.nonce => Ok(()),
+            Some(mut r) if r.holder == self.holder && r.nonce == self.nonce => {
+                if r.expires_at > now_unix() {
+                    return Ok(());
+                }
+                r.expires_at = now_unix() + self.lease_secs as i64;
+                write_lock(&self.backend, &self.codec, &self.retry, &r).await?;
+                tokio::time::sleep(self.settle).await;
+                match read_lock(&self.backend, &self.codec, &self.retry).await? {
+                    Some(r) if r.holder == self.holder && r.nonce == self.nonce => Ok(()),
+                    _ => {
+                        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Err(Error::Locked(
+                            "the lease ran out, and another install took it".into(),
+                        ))
+                    }
+                }
+            }
             Some(r) => {
                 self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err(Error::Locked(format!(

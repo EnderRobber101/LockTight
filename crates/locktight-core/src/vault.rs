@@ -1336,12 +1336,18 @@ impl Vault {
     /// Download snapshot `r`: the signed file as it is, and the catalog in it. `Integrity` means
     /// that every copy of it was read and none verifies.
     pub(crate) async fn fetch_snapshot(&self, r: u64) -> Result<(Bytes, Vec<u8>)> {
+        self.valid_copies(r).await.map(|mut l| l.swap_remove(0))
+    }
+
+    /// Every valid copy of snapshot `r`, at least one, as in [`Vault::fetch_snapshot`]. More than
+    /// one is there only when a Mac was cut off right after it found that another was faster.
+    async fn valid_copies(&self, r: u64) -> Result<Vec<(Bytes, Vec<u8>)>> {
         let snap_name = self.keys.names().snapshot(r);
         let copies = retry(&self.settings.retry, "download catalog", || {
             self.backend.get_copies(ObjectKind::Catalog, &snap_name)
         })
         .await?;
-        let mut why = None;
+        let (mut valid, mut why) = (Vec::new(), None);
         for (_, data) in copies {
             let keys = self.keys.clone();
             let (data, decoded) = tokio::task::spawn_blocking(move || {
@@ -1351,11 +1357,17 @@ impl Vault {
             .await
             .map_err(|e| Error::Backend(e.to_string()))?;
             why = Some(match decoded {
-                Ok((info, sqlite)) if info.version == r => return Ok((data, sqlite)),
+                Ok((info, sqlite)) if info.version == r => {
+                    valid.push((data, sqlite));
+                    continue;
+                }
                 Ok((info, _)) => format!("the file contains version {}", info.version),
                 Err(e @ Error::NewerVersion(_)) => return Err(e),
                 Err(e) => e.to_string(),
             });
+        }
+        if !valid.is_empty() {
+            return Ok(valid);
         }
         let Some(why) = why else {
             return Err(Error::NotFound(format!("catalog snapshot v{r}")));
@@ -1374,9 +1386,14 @@ impl Vault {
         if r == l && r > 0 && self.state.uploaded_version < l {
             // Our commit v{l} was never confirmed as uploaded (crash between upload and state
             // save, or before the upload). Drive's v{l} is either ours or another Mac's.
-            let (signed, sqlite) = self.fetch_snapshot(r).await?;
-            let theirs = Catalog::meta_from_bytes(&sqlite, "commit_id")?;
-            if theirs.is_some() && theirs == self.catalog.meta_get("commit_id")? {
+            let ours = self.catalog.meta_get("commit_id")?;
+            let mut lists = self.valid_copies(r).await?;
+            // Both: this Mac was cut off before it could take its own back. The other one counts.
+            let other = lists.iter().position(|(_, c)| {
+                Catalog::meta_from_bytes(c, "commit_id").is_ok_and(|id| id.is_some() && id != ours)
+            });
+            let (signed, sqlite) = lists.swap_remove(other.unwrap_or(0));
+            if other.is_none() && ours.is_some() {
                 self.keep_signed(r, &signed);
                 self.state.uploaded_version = l;
                 self.state.high_water = self.state.high_water.max(l);
@@ -1554,12 +1571,7 @@ impl Vault {
             )));
         }
         let (data, sig) = self.sign_catalog(version).await?;
-        let name = self.keys.names().snapshot(version);
-        let id = retry(&self.settings.retry, "upload catalog", || {
-            self.backend
-                .put_named(ObjectKind::Catalog, &name, data.clone())
-        })
-        .await?;
+        let id = self.publish(version, &data).await?;
         self.catalog.set_snapshot_uploaded(version, &sig, &id)?;
         self.keep_signed(version, &data);
         self.state.uploaded_version = version;
@@ -1577,6 +1589,95 @@ impl Vault {
             }
         }
         Ok(())
+    }
+
+    /// Put the signed file list of `version` into storage, and make sure that it is the only one.
+    ///
+    /// Between any two steps here the Mac may have slept for days, with the lease long gone and
+    /// the vault in the hands of another Mac. So nothing is ever written in the place of a file
+    /// that is there, and whoever finds another Mac's list of the same or a newer version next to
+    /// their own takes their own back.
+    async fn publish(&self, version: u64, data: &Bytes) -> Result<String> {
+        let name = self.keys.names().snapshot(version);
+        let policy = &self.settings.retry;
+        let mut backoff = crate::backend::Backoff::default();
+        let mut sent_before = false;
+        let id = loop {
+            let r = async {
+                if sent_before {
+                    // It may have arrived although the answer was lost, or be out of date by now.
+                    let ours = self.backend.get_copies(ObjectKind::Catalog, &name).await?;
+                    if let Some((id, _)) = ours.into_iter().find(|(_, d)| d == data) {
+                        return Ok(id);
+                    }
+                    self.not_overtaken(version, None).await?;
+                    if let Some(l) = &self.lease {
+                        l.confirm().await?;
+                    }
+                }
+                self.backend
+                    .create_named(ObjectKind::Catalog, &name, data.clone())
+                    .await
+            }
+            .await;
+            match r {
+                Ok(id) => break id,
+                Err(e) => match backoff.next(policy, &e) {
+                    Some(d) => {
+                        tracing::debug!("upload catalog: will retry in {d:?}: {e}");
+                        tokio::time::sleep(d).await;
+                        sent_before = true;
+                    }
+                    None => return Err(e),
+                },
+            }
+        };
+        crate::backend::mark_online();
+        if let Err(e) = retry(policy, "check catalog", || {
+            self.not_overtaken(version, Some(&id))
+        })
+        .await
+        {
+            if matches!(e, Error::Locked(_)) {
+                retry(policy, "delete catalog", || self.backend.delete(&id)).await?;
+            }
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    /// `Locked` if storage has a newer file list than `version`, or another one of the same
+    /// version than ours, which is `id`.
+    async fn not_overtaken(&self, version: u64, id: Option<&str>) -> Result<()> {
+        let all = self.remote_snapshots().await?;
+        let newest = all.last().map_or(0, |(v, _)| *v);
+        let mut overtaken = newest > version;
+        let others = all
+            .iter()
+            .any(|(v, o)| *v == version && Some(o.id.as_str()) != id);
+        if !overtaken && others {
+            let ours = self.catalog.meta_get("commit_id")?;
+            // One that is damaged is nobody's list.
+            let lists = match self.valid_copies(version).await {
+                Err(Error::Integrity(_) | Error::NotFound(_)) => Vec::new(),
+                l => l?,
+            };
+            overtaken = lists
+                .iter()
+                .any(|(_, c)| Catalog::meta_from_bytes(c, "commit_id").ok() != Some(ours.clone()));
+        }
+        if overtaken {
+            return Err(Error::Locked(format!(
+                "another Mac published catalog v{newest} while this one was asleep or offline"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Is this Mac's newest version of the vault the one in storage, or an older one of those?
+    /// If not, it can still be dropped in favor of another Mac's.
+    pub fn is_published(&self) -> bool {
+        self.state.uploaded_version >= self.version()
     }
 
     /// Delete blobs queued for deletion once the snapshot that dropped them is on the backend.
