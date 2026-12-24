@@ -28,6 +28,59 @@ impl LocalBackend {
         }
         Ok(self.root.join(id))
     }
+
+    /// The oldest file that stands for an object called `name`.
+    fn existing(&self, name: &str) -> Result<Option<String>> {
+        if self.abs(name)?.exists() {
+            return Ok(Some(name.to_string()));
+        }
+        Ok(self
+            .files()?
+            .into_iter()
+            .find(|o| o.name == name)
+            .map(|o| o.id))
+    }
+
+    /// A file name for one more object called `name`.
+    fn free_id(dir: &Path, name: &str) -> String {
+        let mut id = name.to_string();
+        let mut n = 2;
+        while dir.join(&id).exists() {
+            id = format!("{name}~{n}");
+            n += 1;
+        }
+        id
+    }
+
+    fn files(&self) -> Result<Vec<ObjectInfo>> {
+        let mut out = Vec::new();
+        if !self.root.exists() {
+            return Ok(out);
+        }
+        for e in std::fs::read_dir(&self.root)? {
+            let e = e?;
+            let id = e.file_name().to_string_lossy().to_string();
+            if id.starts_with('.') || !e.file_type()?.is_file() {
+                continue;
+            }
+            out.push(ObjectInfo {
+                name: name_of(&id).to_string(),
+                id,
+                size: e.metadata()?.len(),
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+}
+
+/// A folder on a disk cannot hold two files with one name, as Drive can. `name~2` is the second
+/// one called `name`.
+fn name_of(id: &str) -> &str {
+    match id.rsplit_once('~') {
+        Some((name, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => id,
+    }
 }
 
 fn io_to_backend(e: std::io::Error) -> Error {
@@ -50,16 +103,29 @@ impl Backend for LocalBackend {
     }
 
     async fn put_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
-        let path = self.abs(name)?;
+        let id = self.existing(name)?.unwrap_or_else(|| name.to_string());
         std::fs::create_dir_all(&self.root)?;
         let tmp = self.root.join(format!(".{name}.tmp"));
         std::fs::write(&tmp, &data)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(name.to_string())
+        std::fs::rename(&tmp, self.root.join(&id))?;
+        Ok(id)
+    }
+
+    async fn create_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        self.abs(name)?;
+        std::fs::create_dir_all(&self.root)?;
+        let tmp = self.root.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, &data)?;
+        let id = Self::free_id(&self.root, name);
+        std::fs::rename(&tmp, self.root.join(&id))?;
+        Ok(id)
     }
 
     async fn get_named(&self, _kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
-        match std::fs::read(self.abs(name)?) {
+        let Some(id) = self.existing(name)? else {
+            return Ok(None);
+        };
+        match std::fs::read(self.root.join(id)) {
             Ok(b) => Ok(Some(Bytes::from(b))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -67,23 +133,7 @@ impl Backend for LocalBackend {
     }
 
     async fn list(&self) -> Result<Vec<ObjectInfo>> {
-        let mut out = Vec::new();
-        if !self.root.exists() {
-            return Ok(out);
-        }
-        for e in std::fs::read_dir(&self.root)? {
-            let e = e?;
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || !e.file_type()?.is_file() {
-                continue;
-            }
-            out.push(ObjectInfo {
-                id: name.clone(),
-                name,
-                size: e.metadata()?.len(),
-            });
-        }
-        Ok(out)
+        self.files()
     }
 
     async fn begin_blob(&self, blob_id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
@@ -129,7 +179,7 @@ impl Backend for LocalBackend {
         let from = self.abs(id)?;
         let dir = self.root.join(".trash");
         std::fs::create_dir_all(&dir)?;
-        match std::fs::rename(&from, dir.join(id)) {
+        match std::fs::rename(&from, dir.join(Self::free_id(&dir, id))) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -212,7 +262,8 @@ impl BlobUpload for LocalUpload {
         {
             let trash = root.join(".trash");
             std::fs::create_dir_all(&trash)?;
-            std::fs::rename(&self.final_path, trash.join(&self.name))?;
+            let to = LocalBackend::free_id(&trash, &self.name);
+            std::fs::rename(&self.final_path, trash.join(to))?;
         }
         std::fs::rename(&self.partial, &self.final_path)?;
         self.done = Some(self.name.clone());

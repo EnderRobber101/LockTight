@@ -72,6 +72,7 @@ PYEOF
 python3 -I "$T/google.py" "$T/port" &
 SRV=$!
 for _ in $(seq 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+[ -s "$T/port" ] || { echo "FAIL: the stand-in for Google did not start"; exit 1; }
 PORT=$(cat "$T/port")
 export LOCKTIGHT_DRIVE_TOKEN_URL="http://127.0.0.1:$PORT/token" LOCKTIGHT_DRIVE_API_BASE="http://127.0.0.1:$PORT"
 export LOCKTIGHT_TOKEN_FILE="$T/token" LOCKTIGHT_SELFTEST_ACCOUNT="$T/account" LOCKTIGHT_SELFTEST_STORAGE="$T/drive/LockTight"
@@ -95,7 +96,7 @@ export LOCKTIGHT_CLI="$T/bin/locktight"
 
 echo "== Throwaway vault with a Finder change that waits"
 printf 'NEW_PASSPHRASE=Selftest-Passphrase!\n\n' | "$LT" --stdin-secrets --json init \
-    --backend "local:$T/drive" --blob-size 4MiB --kdf-memory-mib 8 --parity 4+1 >/dev/null 2>"$T/log" \
+    --backend "local:$T/drive" --blob-size 4MiB --kdf-memory-mib 8 --parity 4+1 --no-kit-check >/dev/null 2>"$T/log" \
     || { cat "$T/log"; exit 1; }
 printf 'PASSPHRASE=Selftest-Passphrase!\n\n' | "$LT" --stdin-secrets test-stage waiting.bin --size 1MiB >"$T/log" 2>&1 \
     || { cat "$T/log"; exit 1; }
@@ -110,6 +111,25 @@ json.dump({"client_id": "test.apps.googleusercontent.com", "client_secret": "tes
 json.dump({"app_root": "folder-1"}, open(h + "/drive/folder.json", "w"))
 PYEOF
 echo "expired" >"$T/token"
+
+echo "== The locktight command after Google signed it out"
+says() { # says WHAT STATUS TEXT ARGS...: run locktight and compare
+    local what="$1" want="$2" text="$3" st
+    shift 3
+    "$LT" "$@" >"$T/log" 2>&1
+    st=$?
+    if [ "$st" = "$want" ] && grep -qF -- "$text" "$T/log"; then
+        echo "ok: $what"
+    else
+        echo "FAIL: $what (status $st)"
+        tail -3 "$T/log"
+        exit 1
+    fi
+}
+says "a refused sign-in ends with status 3 and says what to do" 3 "Sign in with Google again" drive space
+says "the app's own check reports it" 0 '"signed_in":false' --json drive status --verify
+rm "$T/token"
+says "no sign-in at all ends with status 3 too" 3 "" drive space
 
 echo "== A Google Cloud project without the Drive API"
 echo "token-apioff" >"$T/token"

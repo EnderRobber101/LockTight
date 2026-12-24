@@ -709,3 +709,9 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   [SETUP.md](SETUP.md), based on Google's personal mode; the window opens by itself on the first start;
   a clear message when the Drive API is off; license notices; an installer (`scripts/build-dmg.sh`);
   and a README that says the project was built with AI (DESIGN.md §12 and §14).
+- **2026-12-23:** second review by a second developer, of commit `dc6ac3c`, with 11 findings. All are
+  changed, each with a test (DESIGN.md §19). The main ones: a lost Finder edit can no longer empty a file
+  in the vault; a file list that Drive lost can be put back after a restart; a new vault takes no files
+  until its recovery kit is confirmed; an upload sends exactly the version that was reviewed;
+  `verify --full` reads only from storage; a batch of Finder changes is one version or none. Testing the
+  changes found one more problem, in the moment an upload ends, which is fixed too.

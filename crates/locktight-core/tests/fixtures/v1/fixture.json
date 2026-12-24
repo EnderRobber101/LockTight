@@ -1,0 +1,21 @@
+{
+  "backup": {
+    "id": "6A5M-CC67",
+    "index_file": "372747c4-0223-3080-1a41-6250ea0564c9",
+    "key_file": "LockTight Backup Key\nCreated 2026-12-23 · Backup ID 6A5M-CC67 (not secret: tells key files apart)\n\nAnyone with this file and access to your Google account can open your backups.\nKeep it on a USB drive or on paper, not on your Mac and not in Google Drive or iCloud.\n\nThe key as 24 words:\n    1. ball         2. install      3. stick        4. sniff\n    5. involve      6. pepper       7. brick        8. access\n    9. pride       10. confirm     11. call        12. lyrics\n   13. return      14. arrow       15. echo        16. indoor\n   17. develop     18. delay       19. wrist       20. check\n   21. rival       22. glimpse     23. buffalo     24. excess\n\nThe same key as characters:\n  27QA-YNQ6-PXHM-BHQ8-1AN8-BQ41-RAXR-46AH-FEC3-S1SZ-Z69R-QAP6-8XN0\nChecksum: Q4ZM\n\nTo restore on a new Mac:\n  1. Install LockTight and choose Restore from Backup.\n  2. Sign in to the Google account that holds your backups.\n  3. Choose this file, or type the 24 words.\n  4. Pick this week's or last week's backup and where to put the files.\n",
+    "key_seed": "11eeaf56e6b76345c6e80aaa85dc81c2bb8219517b983c873ff9938baac6476a",
+    "settings_file": "d8a6361a-1c1a-a7eb-947f-17c1fa53555b",
+    "version": 1
+  },
+  "note": "Throwaway secrets, made for these files only. See tests/format_v1.rs.",
+  "vault": {
+    "id": "3efa37c01dba3821dd5e25e416734b85",
+    "master_key": "ff617bd90208894e53954f8fee36b5cf76bb710d1b163c0e4d81d4f26397f99f",
+    "quick_key": "a9ea43e9bb44a45db7aa7ed0fc6b19a692faeb735ff51a50a8eb9fd30e02f664",
+    "recovery_seed": "d3e31958f40b87b6a6ac86717fb106a4463f572e490c4efafd102346731e5697",
+    "recovery_words": "stadium boat file trend reveal swap one move imitate work double embrace glue process rice canoe exclude subject dune educate grunt monkey fog ugly",
+    "settings_file": "7fec7e9c-b0d2-75aa-0d94-88e105a89dba",
+    "snapshot_file": "6a036693-c8f6-12e2-3752-0d13d4af019c",
+    "version": 2
+  }
+}

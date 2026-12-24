@@ -35,6 +35,13 @@ struct SetupView: View {
 
     init() {}
 
+    /// Go on with a vault whose recovery kit was never confirmed.
+    init(resuming r: AppModel.ResumedSetup) {
+        _step = State(initialValue: .kit)
+        _kit = State(initialValue: r.kit)
+        _passphrase = State(initialValue: r.passphrase)
+    }
+
     /// For `--snapshot`: start at a step with sample state.
     init(previewStep: Step, drive: DriveStatus? = nil, kit: InitReply? = nil, passphrase: String = "", confirm: String = "",
          words: String = "", savedKit: URL? = nil, importedKit: URL? = nil)
@@ -362,7 +369,7 @@ struct SetupView: View {
 
     func confirmStep(_ k: InitReply) -> some View {
         Page(title: "Check Your Recovery Kit",
-             subtitle: "Type these words from your recovery kit to make sure it's complete.") {
+             subtitle: "Type these words from your recovery kit to make sure it's complete. Your vault takes files after this.") {
             ForEach(0..<positions.count, id: \.self) { i in
                 HStack {
                     Text("Word #\(positions[i] + 1)").frame(width: 80, alignment: .leading)
@@ -371,15 +378,29 @@ struct SetupView: View {
             }
             HStack {
                 Button("Show the Words Again") { step = .kit }
+                    .disabled(working)
                 Button("Finish") { Task { await finish(k) } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!RecoveryKit.confirm(words: k.wordList, positions: positions, answers: answers))
+                    .disabled(working
+                        || !RecoveryKit.confirm(words: k.wordList, positions: positions, answers: answers))
+                if working {
+                    ProgressView().controlSize(.small)
+                    Text("Checking that these words open your vault…").foregroundStyle(.secondary)
+                }
             }
         }
     }
 
     func finish(_ k: InitReply) async {
+        working = true
+        defer { working = false }
         let p = passphrase
+        do {
+            try await model.confirmKit(k, passphrase: p)
+        } catch {
+            model.show(error)
+            return
+        }
         passphrase = ""
         confirmPassphrase = ""
         kit = nil
@@ -397,7 +418,7 @@ struct SetupView: View {
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        guard panel.runModal() == .OK, var url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
         if let service = SyncedFolder.service(for: url.deletingLastPathComponent()) {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -409,14 +430,7 @@ struct SetupView: View {
         }
         do {
             // The panel has already asked before replacing a file of that name.
-            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-            guard FileManager.default.createFile(atPath: url.path, contents: Data(text.utf8),
-                                                 attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try url.setResourceValues(values)
+            try RecoveryKit.save(text, to: url)
             savedKit = url
         } catch {
             model.show("Couldn't save the recovery kit: \(error.localizedDescription)", error: true)

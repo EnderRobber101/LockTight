@@ -2,6 +2,7 @@
 name = "locktight-mount"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 description = "LockTight Finder mount: hardened local NFSv3 server, write staging and caches"
 

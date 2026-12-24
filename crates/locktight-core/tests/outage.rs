@@ -93,6 +93,10 @@ impl Backend for LineBackend {
         self.0.gate(false)?;
         self.0.inner.put_named(kind, name, data).await
     }
+    async fn create_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        self.0.gate(false)?;
+        self.0.inner.create_named(kind, name, data).await
+    }
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
         self.0.gate(false)?;
         self.0.inner.get_named(kind, name).await
@@ -213,6 +217,7 @@ async fn fixture_with(patience: Duration, lease_secs: u64) -> Fx {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     v.set_parity(4, 2).await.unwrap();
     Fx {
         _tmp: tmp,

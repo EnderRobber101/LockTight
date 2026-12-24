@@ -14,29 +14,46 @@ use std::path::{Path, PathBuf};
 /// Files from this size on are read from a clone right away.
 pub const CLONE_FIRST: u64 = 64 << 20;
 
-/// What tells whether a file's contents changed between two moments. The "status changed" time
-/// is left out on purpose: a new Finder tag moves it too, and must not restart a long upload.
+/// Which file this was, and at which moment.
 #[derive(Clone, Copy, Debug)]
 pub struct Stamp {
     size: u64,
+    dev: u64,
     ino: u64,
     mode: u32,
     mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl From<&std::fs::Metadata> for Stamp {
+    fn from(m: &std::fs::Metadata) -> Stamp {
+        Stamp {
+            size: m.len(),
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
 }
 
 impl Stamp {
     pub fn of(f: &File) -> std::io::Result<Stamp> {
-        let m = f.metadata()?;
-        Ok(Stamp {
-            size: m.len(),
-            ino: m.ino(),
-            mode: m.mode(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-        })
+        Ok(Stamp::from(&f.metadata()?))
     }
 
+    /// Whether the contents changed between two moments of one read. The "status changed" time is
+    /// left out on purpose: a new Finder tag moves it too, and must not restart a long backup.
     pub fn same_contents(&self, other: &Stamp) -> bool {
         (self.size, self.ino, self.mtime) == (other.size, other.ino, other.mtime)
+    }
+
+    /// Whether this is the very same file and nothing at all happened to it. An edit that keeps
+    /// the size and puts the old modification time back still moves the "status changed" time,
+    /// which no program can set.
+    pub fn same_revision(&self, other: &Stamp) -> bool {
+        self.same_contents(other) && (self.dev, self.ctime) == (other.dev, other.ctime)
     }
 
     /// Modification time in seconds.
@@ -51,6 +68,26 @@ impl Stamp {
 
     pub fn mode(&self) -> u32 {
         self.mode
+    }
+}
+
+/// The version of a file that a person was shown before they agreed to upload it. Exactly that
+/// version is uploaded, or none.
+#[derive(Clone, Copy, Debug)]
+pub struct Reviewed {
+    pub stamp: Stamp,
+    /// Its contents, where they were read for the review (a file that replaces another). Then
+    /// they alone decide, and a new date or tag does not matter.
+    pub sha512: Option<[u8; 64]>,
+}
+
+impl Reviewed {
+    /// Whether the file can still be the reviewed one. With a hash, the contents tell at the end.
+    pub fn may_be(&self, now: &Stamp) -> bool {
+        match self.sha512 {
+            Some(_) => now.size == self.stamp.size,
+            None => now.same_revision(&self.stamp),
+        }
     }
 }
 
@@ -124,6 +161,9 @@ pub fn clean_clones(dir: &Path) {
 
 /// The reason given for a file that could not be read at one moment.
 pub const KEPT_CHANGING: &str = "it kept changing while it was being read";
+
+/// The reason given for a file that is no longer the one that was reviewed.
+pub const CHANGED_SINCE: &str = "it changed after you reviewed it; upload it again";
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

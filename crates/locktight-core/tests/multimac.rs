@@ -82,6 +82,7 @@ async fn two_macs() -> Two {
     )
     .await
     .unwrap();
+    a.accept_unconfirmed_kit().unwrap();
     put_file(&mut a, &files, "x.bin", &pattern(1, 300_000))
         .await
         .unwrap();
@@ -413,4 +414,116 @@ async fn uploaded_but_unrecorded_snapshot_is_recognised_as_own() {
     assert_eq!(a.read_to_memory("/y.bin").await.unwrap(), b"uploaded");
     put_file(&mut a, &t.files, "w.bin", b"next").await.unwrap();
     assert!(a.verify(true).await.unwrap().is_clean());
+}
+
+/// A copy of a folder, as a backup of this Mac would restore it.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+/// This Mac's file list is older than the one on Drive. A move that was fine in the old list
+/// would put a folder inside itself in the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_is_checked_against_the_newest_file_list() {
+    let mut t = two_macs().await;
+    for d in ["/X", "/Y", "/Z"] {
+        t.a.mkdir(d).await.unwrap();
+    }
+    t.a.release().await.unwrap();
+    let old = t.tmp.path().join("mac-a-old");
+    copy_dir(&t.tmp.path().join("mac-a"), &old);
+    let home = Home::new(old).unwrap();
+    let mut stale = Vault::unlock(&home, t.id, t.backend_b.clone(), b"pw-a", settings())
+        .await
+        .unwrap();
+    t.a.mv("/X", "/Y").await.unwrap();
+    t.a.release().await.unwrap();
+    let version = t.a.version();
+    drop(t.a);
+
+    assert!(
+        stale
+            .list("/", false)
+            .unwrap()
+            .iter()
+            .any(|n| n.name == "X")
+    );
+    let err = stale.mv("/Y", "/X").await.unwrap_err();
+    assert!(err.to_string().contains("Nothing was moved"), "{err}");
+    assert_eq!(
+        stale.version(),
+        version,
+        "it has the newest list, unchanged"
+    );
+    let names = |v: &Vault, p: &str| -> Vec<String> {
+        let mut n: Vec<String> = v
+            .list(p, false)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&stale, "/"), ["Y", "Z", "x.bin"]);
+    assert_eq!(names(&stale, "/Y"), ["X"]);
+    // The same request again now means what it says, and into itself stays refused.
+    let err = stale.mv("/Y", "/Y/X").await.unwrap_err();
+    assert!(err.to_string().contains("into itself"), "{err}");
+    assert_eq!(stale.mv("/Z", "/Y/X").await.unwrap(), "/Y/X/Z");
+    // A folder that exists on Drive already, although this Mac's list does not show it.
+    assert!(matches!(stale.mkdir("/Y/X").await, Err(Error::Exists(_))));
+    assert!(stale.verify(true).await.unwrap().is_clean());
+}
+
+/// Deleting a vault removes exactly what was reviewed, or nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_is_deleted_only_as_it_was_reviewed() {
+    let mut t = two_macs().await;
+    let home = Home::new(t.tmp.path().join("mac-a")).unwrap();
+    let files = |l: &[(String, u64)], lock: &str| -> Vec<(String, u64)> {
+        l.iter().filter(|(n, _)| n != lock).cloned().collect()
+    };
+    let lock = t.a.object_names().lock();
+
+    // Something is added between the review and the deletion.
+    let plan = t.a.destroy_plan().await.unwrap();
+    put_file(&mut t.a, &t.files, "late.bin", &pattern(9, 2_500_000))
+        .await
+        .unwrap();
+    t.a.release().await.unwrap();
+    let before = files(&listing(&t.backend_b).await, &lock);
+    let err = t.a.destroy(&home, &plan).await.unwrap_err();
+    assert!(err.to_string().contains("nothing was removed"), "{err}");
+    assert_eq!(files(&listing(&t.backend_b).await, &lock), before);
+    assert_eq!(home.load_config().unwrap().vaults.len(), 1);
+
+    // Another Mac becomes the writer in between.
+    let a = Vault::unlock(&home, t.id, t.backend_b.clone(), b"pw-a", settings())
+        .await
+        .unwrap();
+    let plan = t.b.plan_takeover().await.unwrap();
+    t.b.take_over_writer(plan.token, true).await.unwrap();
+    t.b.release().await.unwrap();
+    let before = files(&listing(&t.backend_b).await, &lock);
+    let plan = a.destroy_plan().await.unwrap();
+    let err = a.destroy(&home, &plan).await.unwrap_err();
+    assert!(matches!(err, Error::ReadOnly(_)), "{err:?}");
+    assert_eq!(files(&listing(&t.backend_b).await, &lock), before);
+    assert!(t.b.verify(true).await.unwrap().is_clean());
+
+    // Reviewed as it is, by the Mac that writes: everything goes.
+    let home_b = Home::new(t.tmp.path().join("mac-b")).unwrap();
+    let plan = t.b.destroy_plan().await.unwrap();
+    t.b.destroy(&home_b, &plan).await.unwrap();
+    assert!(listing(&t.backend_b).await.is_empty());
 }

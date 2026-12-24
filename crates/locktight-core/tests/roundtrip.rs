@@ -83,6 +83,7 @@ async fn put_get_rm_undelete_recover() {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
 
     let plan = v.plan_put(std::slice::from_ref(&src), "/").unwrap();
     assert_eq!(plan.changes.added.len(), 5, "{}", plan.changes.render(50));
@@ -175,7 +176,7 @@ async fn put_get_rm_undelete_recover() {
 
 async fn new_vault(home: &Home, drive: &std::path::Path, pw: &[u8]) -> (Vault, String) {
     let backend: DynBackend = Arc::new(LocalBackend::new(drive));
-    let (v, seed) = Vault::create(
+    let (mut v, seed) = Vault::create(
         home,
         BackendSpec::Local {
             path: drive.to_path_buf(),
@@ -189,6 +190,7 @@ async fn new_vault(home: &Home, drive: &std::path::Path, pw: &[u8]) -> (Vault, S
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     (v, seed.to_words().to_string())
 }
 
@@ -340,7 +342,8 @@ async fn destroy_trashes_one_vault_and_can_be_undone() {
     );
     let before = regular_files(&lt);
 
-    let r = a.destroy(&home).await.unwrap();
+    let plan = a.destroy_plan().await.unwrap();
+    let r = a.destroy(&home, &plan).await.unwrap();
     assert_eq!(r.files as usize, a_files.len());
     assert_eq!(
         regular_files(&lt.join(".trash")),
@@ -407,7 +410,7 @@ async fn object_named(v: &Vault, what: &str) -> String {
         .unwrap()
         .into_iter()
         .find(|(_, d)| d.as_deref().is_some_and(|d| d.contains(what)))
-        .map(|(o, _)| o.name)
+        .map(|(o, _)| o.id)
         .unwrap_or_else(|| panic!("no object described as {what:?}"))
 }
 

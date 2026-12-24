@@ -105,6 +105,25 @@ pub enum Existing {
     Other,
 }
 
+/// Where a chosen folder really is, if a link stands somewhere in its path; `None` if the path
+/// means what it says. The folder need not exist yet.
+pub fn behind_link(path: &Path) -> Option<PathBuf> {
+    let full = std::path::absolute(path).ok()?;
+    let there = full.ancestors().find(|p| p.symlink_metadata().is_ok())?;
+    let rest = full.strip_prefix(there).ok()?;
+    // A link that leads nowhere: name what it points at.
+    let real = there
+        .canonicalize()
+        .or_else(|_| std::fs::read_link(there))
+        .ok()?;
+    let real = if rest.as_os_str().is_empty() {
+        real
+    } else {
+        real.join(rest)
+    };
+    (real != full).then_some(real)
+}
+
 /// The folder the person chose to export or restore into.
 pub struct DestRoot {
     fd: OwnedFd,
@@ -618,6 +637,23 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_link_in_the_chosen_folder_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dead")).unwrap();
+        assert_eq!(behind_link(&root.join("real")), None);
+        assert_eq!(behind_link(&root.join("real/new/deeper")), None);
+        assert_eq!(behind_link(&root.join("link")), Some(root.join("real")));
+        assert_eq!(
+            behind_link(&root.join("link/new/deeper")),
+            Some(root.join("real/new/deeper"))
+        );
+        assert_eq!(behind_link(&root.join("dead")), Some(root.join("gone")));
     }
 
     #[test]

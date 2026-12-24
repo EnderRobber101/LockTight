@@ -12,6 +12,8 @@ This is nfsserve 0.11.0 (BSD 3-Clause, see LICENSE) with these LockTight changes
   not with the length the sender claims. Both are read before the caller is checked.
 * A failed `accept`, or a client that is gone before it is served, no longer ends the server. At most
   64 connections are served at once, and one that sends nothing for 10 seconds is closed.
+* Writes are answered as unstable unless they were put on the disk, and `COMMIT` is implemented
+  (`NFSFileSystem::commit()`). Upstream called every write stable and refused `COMMIT`.
 * `NFSFileSystem::space()`: `FSSTAT` reports real free space (upstream always said 1 TiB).
 
 Everything else is unchanged upstream code.

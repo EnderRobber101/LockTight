@@ -57,6 +57,7 @@ async fn fixture(files: &[(&str, Vec<u8>)]) -> Fx {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     let mut items = Vec::new();
     for (name, data) in files {
         let p = root.join("src").join(name);

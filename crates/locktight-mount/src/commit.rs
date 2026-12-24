@@ -1,16 +1,19 @@
 //! Turning staged changes into vault commits.
 //!
-//! A commit is two vault operations, each atomic on its own: first the catalog-only changes
-//! (deletes, renames and moves, new folders, new dates and permissions) in one commit, then the
-//! staged file contents as one put (Pre-Flight Diff, streaming into 256 MiB blobs). Staged files
-//! are cloned (APFS copy-on-write, instant) before uploading, so Finder can keep writing while
-//! the commit runs; rows changed in the meantime stay staged for the next commit.
+//! A commit is one new version of the vault: deletes, renames and moves, new folders, new dates and
+//! permissions, and the staged file contents (Pre-Flight Diff, streaming into 256 MiB blobs) are
+//! published together. Until that moment nothing is, so a commit that is stopped or fails changes
+//! nothing. Staged files are cloned (APFS copy-on-write, instant) before uploading, so Finder can
+//! keep writing while the commit runs; rows changed in the meantime stay staged for the next one.
+//!
+//! A file whose staged contents went missing (see `stage`) is held back: it is not uploaded, and an
+//! item in the vault that it would replace is neither replaced nor deleted.
 
 use crate::fs::{State, View};
 use crate::stage::Kind;
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, CatalogOp};
-use locktight_core::preflight::{ChangeSet, FileChange, Overwrite, Rename};
+use locktight_core::preflight::{ChangeSet, FileChange, LeftOut, Overwrite, Rename};
 use locktight_core::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,10 +30,8 @@ pub struct Prepared {
     pub ops: Vec<CatalogOp>,
     /// Staged files and symlinks to upload: (key, final vault path).
     pub puts: Vec<(u64, String)>,
-    /// Rows finished by the catalog step: (key, version, final path or None if deleted).
-    pub covered_ops: Vec<Covered>,
-    /// Rows finished by the upload step.
-    pub covered_puts: Vec<Covered>,
+    /// Rows that this commit finishes: (key, version, final path or None if deleted).
+    pub covered: Vec<Covered>,
     /// Finder tags and other extended attributes of the files to upload.
     pub tags: HashMap<u64, Attrs>,
     pub local_only: usize,
@@ -128,8 +129,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
     let mut placed: Vec<(usize, CatalogOp)> = Vec::new();
     let mut metas = Vec::new();
     let mut puts = Vec::new();
-    let mut covered_ops = Vec::new();
-    let mut covered_puts = Vec::new();
+    let mut covered = Vec::new();
     let mut local_only = 0usize;
     let mut meta_changes = 0usize;
     let mut rows: Vec<_> = st.ov.rows().cloned().collect();
@@ -140,7 +140,29 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         .filter(|r| r.is_base())
         .map(|r| r.key as i64)
         .collect();
+    // Where files are whose contents went missing. What the vault has there stays.
+    let mut held_paths: Vec<String> = Vec::new();
+    for (key, why) in st.ov.incomplete() {
+        let Some(r) = st.ov.get(*key).filter(|r| !r.deleted) else {
+            continue;
+        };
+        let path = st.path_of(*key).unwrap_or_else(|| format!("/{}", r.name));
+        bind.add(b"incomplete");
+        bind.row(r);
+        changes.incomplete.push(LeftOut {
+            path: path.clone(),
+            reason: why.clone(),
+        });
+        held_paths.push(path);
+    }
+    let covers = |folder: &str, p: &str| {
+        p == folder || p.strip_prefix(folder).is_some_and(|x| x.starts_with('/'))
+    };
     for r in rows {
+        let held = st.ov.incomplete().contains_key(&r.key);
+        if held && !r.is_base() {
+            continue;
+        }
         let fin = if r.deleted { None } else { st.path_of(r.key) };
         let local = fin.is_some() && st.local_only(r.key);
         if !r.is_base() {
@@ -155,7 +177,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
             let fin = fin.unwrap();
             match r.kind {
                 Kind::Dir => {
-                    covered_ops.push((r.key, r.version, Some(fin.clone())));
+                    covered.push((r.key, r.version, Some(fin.clone())));
                     placed.push((
                         depth(&fin),
                         CatalogOp::Mkdir {
@@ -185,7 +207,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                         }),
                     }
                     puts.push((r.key, fin.clone()));
-                    covered_puts.push((r.key, r.version, Some(fin)));
+                    covered.push((r.key, r.version, Some(fin)));
                 }
             }
             continue;
@@ -198,6 +220,12 @@ pub fn prepare(st: &State) -> Result<Prepared> {
             .ok_or_else(|| Error::NotFound(format!("staged item {} is gone", r.name)))?;
         let base_path = st.cat.path_of(node.node_id)?;
         bind.destination(&base_path, Some(&node));
+        if fin.is_none() && held_paths.iter().any(|p| covers(&base_path, p)) {
+            changes.notes.push(format!(
+                "{base_path} stays in the vault, because the file that replaces it is incomplete"
+            ));
+            continue;
+        }
         if fin.is_none() || local {
             deletes.push(CatalogOp::Delete { node: node.node_id });
             for (path, n) in st.cat.subtree(node.node_id, false)? {
@@ -216,7 +244,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                     .notes
                     .push(format!("folder {base_path} will be removed"));
             }
-            covered_ops.push((r.key, r.version, None));
+            covered.push((r.key, r.version, None));
             continue;
         }
         let fin = fin.unwrap();
@@ -239,7 +267,9 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                 to: fin.clone(),
             });
         }
-        if r.staged {
+        if held {
+            // Its new name or place is published, its contents are not.
+        } else if r.staged {
             changes.overwritten.push(Overwrite {
                 path: fin.clone(),
                 old_size: node.size_bytes,
@@ -260,10 +290,8 @@ pub fn prepare(st: &State) -> Result<Prepared> {
                 meta_changes += 1;
             }
         }
-        if r.staged {
-            covered_puts.push((r.key, r.version, Some(fin)));
-        } else {
-            covered_ops.push((r.key, r.version, Some(fin)));
+        if !held {
+            covered.push((r.key, r.version, Some(fin)));
         }
     }
     if meta_changes > 0 {
@@ -313,8 +341,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         token: bind.token(),
         ops,
         puts,
-        covered_ops,
-        covered_puts,
+        covered,
         tags,
         local_only,
     })
@@ -338,7 +365,15 @@ pub fn stage_files(st: &State, p: &Prepared, work: &Path) -> Result<Vec<(PathBuf
             _ => {
                 std::fs::copy(st.ov.data_path(*key), &local)?; // clonefile on APFS
                 let f = std::fs::File::options().write(true).open(&local)?;
-                if f.metadata()?.len() != r.size {
+                let len = f.metadata()?.len();
+                if len < r.size {
+                    // Checked a moment ago, so this should not happen. Never make it up.
+                    return Err(Error::Integrity(format!(
+                        "{path}: {}",
+                        crate::stage::LOST_SHORT
+                    )));
+                }
+                if len > r.size {
                     f.set_len(r.size)?;
                 }
                 if let Some(a) = p.tags.get(key) {
@@ -360,7 +395,7 @@ pub fn stage_files(st: &State, p: &Prepared, work: &Path) -> Result<Vec<(PathBuf
     Ok(items)
 }
 
-/// After a successful commit step: drop the rows it covered (unless they changed meanwhile, in
+/// After a successful commit: drop the rows it covered (unless they changed meanwhile, in
 /// which case they are re-keyed onto the new catalog node), keep the client's file ids stable,
 /// and switch to the new catalog. Returns keys whose staged files are gone.
 pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u64>> {
@@ -386,6 +421,7 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
         {
             st.ov.set_cleared(key, false)?;
             st.ov.set_cleared(n as u64, true)?;
+            st.note_uid(n as u64)?;
         }
         let ino = st.present(key);
         let cur = st.ov.get(key).cloned();
@@ -393,6 +429,7 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
             (Some(c), Some(n)) if c.version == version => {
                 st.ov.remove(key, false)?;
                 st.ov.reparent(key, n as u64)?;
+                st.note_uid(n as u64)?;
                 st.alias(n, ino);
                 dropped_fds.push(key);
             }
@@ -402,6 +439,7 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
                     st.ov.rekey(key, n as u64)?;
                     dropped_fds.push(key);
                 }
+                st.note_uid(n as u64)?;
                 st.alias(n, ino);
             }
             (Some(c), None) if c.version == version => {
@@ -414,7 +452,7 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
                     Error::NotFound(format!("node {n} vanished after the commit"))
                 })?;
                 r.deleted = true;
-                st.ov.put(r)?;
+                st.put(r)?;
             }
             (None, None) => {}
         }

@@ -75,6 +75,7 @@ public final class MountDaemon: @unchecked Sendable {
     private let stdin = Pipe()
     private let lock = NSLock()
     private var stdinOpen = false
+    private var ended = false
     private let onEvent: @Sendable (MountEvent) -> Void
 
     public init(cli: CLI, vault: String, mountpoint: URL, options: MountOptions,
@@ -104,7 +105,10 @@ public final class MountDaemon: @unchecked Sendable {
         // `waitUntilExit` only notices the exit through the run loop of the thread that
         // launched the process; the termination handler works from any thread.
         let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
+        process.terminationHandler = { [weak self] _ in
+            self?.lock.withLock { self?.ended = true }
+            exited.signal()
+        }
         try process.run()
         lock.withLock { stdinOpen = true }
         do {
@@ -152,6 +156,18 @@ public final class MountDaemon: @unchecked Sendable {
             return o
         }
         if wasOpen { try? stdin.fileHandleForWriting.close() }
+    }
+
+    /// Lock and wait for it, at most `seconds`. For the moment before the Mac sleeps, which macOS
+    /// delays while this returns. False if the daemon still runs.
+    public func closeAndWait(_ seconds: TimeInterval) -> Bool {
+        closeStdin()
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if lock.withLock({ ended }) { return true }
+            usleep(50_000)
+        }
+        return lock.withLock { ended }
     }
 
     /// Last resort if the daemon does not exit after `closeStdin`.

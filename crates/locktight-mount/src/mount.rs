@@ -53,6 +53,8 @@ pub struct Status {
     pub vault_version: u64,
     pub staged_items: usize,
     pub staged_bytes: u64,
+    /// Staged files whose contents went missing on this Mac. They are never uploaded.
+    pub incomplete_items: usize,
     pub local_only_items: usize,
     pub committing: bool,
     /// The vault job running now (commit, upload, check, repair), with live progress.
@@ -139,6 +141,8 @@ pub struct Mount {
     check_cancel: Arc<AtomicBool>,
     pending_upload: Mutex<Option<(u64, PutPlan)>>,
     vault_dir: PathBuf,
+    /// Keeps every other LockTight process away from the folder until this mount is gone.
+    place: Mutex<Option<crate::place::Place>>,
     pub mountpoint: PathBuf,
     pub socket: PathBuf,
     pub port: u16,
@@ -146,6 +150,8 @@ pub struct Mount {
     nobrowse: bool,
     committing: AtomicBool,
     mounted: AtomicBool,
+    /// The kernel's id of our mount, so that nothing else at the folder is ever unmounted.
+    fsid: Mutex<Option<[i32; 2]>>,
     pub shutdown: tokio::sync::Notify,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     info: Mutex<(locktight_core::writer::PendingWork, bool)>,
@@ -168,9 +174,9 @@ fn resolved(p: &Path) -> PathBuf {
     }
 }
 
-/// What is mounted at `p`, from the kernel's mount table: (filesystem type, source). Reads no
-/// file on the mount, so a dead server cannot make it hang.
-fn mounted_at(p: &Path) -> Option<(String, String)> {
+/// What is mounted at `p`, from the kernel's mount table. Reads no file on the mount, so a dead
+/// server cannot make it hang.
+fn mounted_at(p: &Path) -> Option<Mounted> {
     use std::ffi::CStr;
     let want = resolved(p);
     // SAFETY: getfsstat with a null buffer returns the count; the second call fills at most
@@ -186,17 +192,27 @@ fn mounted_at(p: &Path) -> Option<(String, String)> {
         return None;
     }
     unsafe { buf.set_len(got as usize) };
-    buf.iter().find_map(|f| {
+    // The last one: a mount on top of another hides it.
+    buf.iter().rev().find_map(|f| {
         let on = unsafe { CStr::from_ptr(f.f_mntonname.as_ptr()) }.to_string_lossy();
         (Path::new(on.as_ref()) == want).then(|| {
             let ty = unsafe { CStr::from_ptr(f.f_fstypename.as_ptr()) };
             let from = unsafe { CStr::from_ptr(f.f_mntfromname.as_ptr()) };
-            (
-                ty.to_string_lossy().into_owned(),
-                from.to_string_lossy().into_owned(),
-            )
+            Mounted {
+                ty: ty.to_string_lossy().into_owned(),
+                from: from.to_string_lossy().into_owned(),
+                // SAFETY: `fsid_t` is two 32-bit integers, without padding.
+                fsid: unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(f.f_fsid) },
+            }
         })
     })
+}
+
+/// An entry of the mount table: filesystem type, source and id.
+struct Mounted {
+    ty: String,
+    from: String,
+    fsid: [i32; 2],
 }
 
 /// A LockTight mount: NFS mounted from `LockTight:/…` (the named mount), or from 127.0.0.1
@@ -210,6 +226,17 @@ fn is_locktight_mount(ty: &str, from: &str) -> bool {
             || from
                 .strip_prefix("127.0.0.1:/")
                 .is_some_and(|e| e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// A running mount of another vault (a neighbour of `vault_dir`) at `at`.
+fn other_mount_at(vault_dir: &Path, at: &Path) -> Option<MountInfo> {
+    std::fs::read_dir(vault_dir.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p != vault_dir)
+        .filter_map(|p| control::running(&p))
+        .find(|i| resolved(&i.mountpoint) == at)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -309,10 +336,22 @@ impl Mount {
                 i.pid
             )));
         }
-        let mp = opts.mountpoint.clone();
-        if let Some((ty, from)) = mounted_at(&mp) {
-            // Left behind by a mount that crashed (a running one was ruled out above).
+        // The folder is ours from here on, or the start ends here. Nothing at it is touched
+        // before that.
+        let mp = resolved(&opts.mountpoint);
+        let place = crate::place::take(&mp, &vault_dir)?;
+        if let Some(Mounted { ty, from, .. }) = mounted_at(&mp) {
             if is_locktight_mount(&ty, &from) {
+                // No process holds the folder, so this was left behind by one that crashed. A
+                // LockTight from before that lock says in its vault's folder where it is mounted.
+                if let Some(i) = other_mount_at(&vault_dir, &mp) {
+                    return Err(Error::Invalid(format!(
+                        "another vault is open at {} (pid {}). Lock it first, or choose another \
+                         folder",
+                        mp.display(),
+                        i.pid
+                    )));
+                }
                 tracing::warn!("removing a leftover LockTight mount at {}", mp.display());
                 unmount_path(&mp, Unmount::Dead).await.map_err(|e| {
                     Error::Invalid(format!(
@@ -328,6 +367,12 @@ impl Mount {
                     mp.display()
                 )));
             }
+        }
+        if mp.is_symlink() {
+            return Err(Error::Invalid(format!(
+                "{} is a link; choose the folder itself",
+                mp.display()
+            )));
         }
         if mp.exists() {
             if std::fs::read_dir(&mp)?.next().is_some() {
@@ -378,6 +423,7 @@ impl Mount {
             check_cancel: Arc::new(AtomicBool::new(false)),
             pending_upload: Mutex::new(None),
             vault_dir: vault_dir.clone(),
+            place: Mutex::new(Some(place)),
             mountpoint: mp.clone(),
             socket: socket.clone(),
             port,
@@ -385,6 +431,7 @@ impl Mount {
             nobrowse: opts.nobrowse,
             committing: AtomicBool::new(false),
             mounted: AtomicBool::new(false),
+            fsid: Mutex::new(None),
             shutdown: tokio::sync::Notify::new(),
             tasks: Mutex::new(vec![server]),
             info: Mutex::new(info),
@@ -431,6 +478,7 @@ impl Mount {
         };
         self.fs.open_mount_window(false);
         res?;
+        *self.fsid.lock().unwrap() = mounted_at(&self.mountpoint).map(|m| m.fsid);
         self.mounted.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -510,14 +558,27 @@ impl Mount {
         Ok(())
     }
 
+    /// Whether the mount at our folder is the one we made.
+    fn still_there(&self) -> bool {
+        let ours = *self.fsid.lock().unwrap();
+        mounted_at(&self.mountpoint).is_some_and(|m| ours.is_none_or(|id| id == m.fsid))
+    }
+
     /// Unmount (the NFS server keeps running until the kernel lets go).
     pub async fn unmount(&self, force: bool) -> Result<()> {
         if !self.mounted.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let _ = self.fs.st.lock().unwrap().ov.flush();
+        if let Err(e) = self.fs.settle_all() {
+            tracing::warn!("saving staged changes: {e}");
+        }
         let mut last = String::new();
         for attempt in 0..2 {
+            // Finder's eject button may have unmounted it, and something else may be there now.
+            if !self.still_there() {
+                self.mounted.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
             let how = if force && attempt == 1 {
                 Unmount::Force
             } else {
@@ -529,10 +590,6 @@ impl Mount {
                     return Ok(());
                 }
                 Err(e) => last = e,
-            }
-            if mounted_at(&self.mountpoint).is_none() {
-                self.mounted.store(false, Ordering::SeqCst);
-                return Ok(()); // someone else (Finder's eject button) unmounted it
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -559,7 +616,11 @@ impl Mount {
             }
             let _ = std::fs::remove_file(&self.socket);
             let _ = std::fs::remove_file(control::info_path(&self.vault_dir));
-            let _ = self.fs.st.lock().unwrap().ov.flush();
+            self.place.lock().unwrap().take();
+            // What was written while unmounting, too.
+            if let Err(e) = self.fs.settle_all() {
+                tracing::warn!("saving staged changes: {e}");
+            }
         }
         r
     }
@@ -567,10 +628,24 @@ impl Mount {
     fn start_background(self: &Arc<Self>) {
         let me = self.clone();
         let flush = tokio::spawn(async move {
+            let mut last = std::collections::HashMap::new();
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Err(e) = me.fs.st.lock().unwrap().ov.flush() {
-                    tracing::warn!("saving staged changes: {e}");
+                let fs = me.fs.clone();
+                let r = tokio::task::spawn_blocking(move || {
+                    let flushed = fs.st.lock().unwrap().ov.flush();
+                    let settled = fs.settle_idle(&mut last);
+                    (last, flushed.and(settled))
+                })
+                .await;
+                match r {
+                    Ok((l, r)) => {
+                        last = l;
+                        if let Err(e) = r {
+                            tracing::warn!("saving staged changes: {e}");
+                        }
+                    }
+                    Err(_) => last = Default::default(),
                 }
             }
         });
@@ -629,6 +704,7 @@ impl Mount {
             vault_version: st.cat.meta_u64("snapshot_version").unwrap_or(0),
             staged_items: staged,
             staged_bytes: st.ov.staged_bytes(),
+            incomplete_items: st.ov.incomplete().len(),
             local_only_items: local,
             committing: job.as_ref().is_some_and(|j| j.kind == "commit"),
             job,
@@ -696,8 +772,14 @@ impl Mount {
 
     /// The Pre-Flight Diff of everything staged.
     pub async fn changes(&self) -> Result<Prepared> {
-        let st = self.fs.st.lock().unwrap();
-        commit::prepare(&st)
+        preview(&self.fs)
+    }
+
+    /// Keep what is left of an incomplete file: it can be uploaded again after this.
+    pub fn keep_incomplete(&self, path: &str) -> Result<serde_json::Value> {
+        self.refuse_if_busy()?;
+        let bytes = self.fs.keep_incomplete(path)?;
+        Ok(serde_json::json!({ "path": path, "bytes": bytes }))
     }
 
     pub async fn commit(&self, token: Option<u64>, limit: Option<usize>) -> Result<CommitReport> {
@@ -737,6 +819,8 @@ impl Mount {
             self.progress.control.open();
         }
         *self.job.lock().unwrap() = Some((kind.to_string(), crate::fs::now().0));
+        let moves = matches!(kind, "cleanup" | "repair");
+        self.fs.moving_data.store(moves, Ordering::SeqCst);
         Ok(())
     }
 
@@ -752,20 +836,16 @@ impl Mount {
                 Err(_) if stopped && kind == "upload" => {
                     "Stopped. Nothing from this upload was added to the vault.".into()
                 }
-                Err(_) if stopped && self.fs.first_step_done.load(Ordering::SeqCst) => {
-                    "Stopped. Renames, moves and deletions were already uploaded; the files \
+                Err(_) if stopped => "Stopped. Nothing was changed in the vault. All your changes \
                      are still on this Mac, waiting to be uploaded."
-                        .into()
-                }
-                Err(_) if stopped => {
-                    "Stopped. Your changes are still on this Mac, waiting to be uploaded.".into()
-                }
+                    .into(),
                 Err(e) => e.to_string(),
             },
             finished: crate::fs::now().0,
             data,
         });
         *self.job.lock().unwrap() = None;
+        self.fs.moving_data.store(false, Ordering::SeqCst);
         self.committing.store(false, Ordering::SeqCst);
     }
 
@@ -809,7 +889,18 @@ impl Mount {
         let me = self.clone();
         let fs = self.fs.clone();
         tokio::spawn(async move {
-            let r = me.vault.run(move |v| f(v, fs)).await;
+            let r = me
+                .vault
+                .run(move |v| {
+                    Box::pin(async move {
+                        let r = f(&mut *v, fs.clone()).await;
+                        if r.is_err() {
+                            show_what_was_done(v, &fs).await;
+                        }
+                        r
+                    })
+                })
+                .await;
             match &r {
                 Ok(data) => me.end_job(kind, &r, data.clone()),
                 Err(_) => me.end_job(kind, &r, serde_json::Value::Null),
@@ -1497,6 +1588,7 @@ impl Mount {
                 Request::CatalogRecovery { token } => self.catalog_recovery(token)?,
                 Request::RepairPlan => self.repair_plan().await?,
                 Request::Repair { token } => self.repair(token)?,
+                Request::KeepIncomplete { path } => self.keep_incomplete(&path)?,
                 Request::Discard { path } => {
                     serde_json::json!({ "discarded": self.discard(path.as_deref())? })
                 }
@@ -1654,12 +1746,15 @@ async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Vec<St
     vault.ensure_tail_cache().await?;
     let ctx = vault.read_ctx(None)?;
     let cat = vault.catalog_copy()?;
-    fs.store.set_blobs(ctx.blobs.clone());
+    fs.store.add_blobs(&ctx.blobs);
     let notes = {
+        // Items may get other keys here too: not in the middle of a write.
+        let _still = fs.hold_writes();
         let mut st = fs.st.lock().unwrap();
         st.follow_vault(cat, remote)?;
         st.reconcile()?
     };
+    fs.store.set_blobs(ctx.blobs.clone());
     fs.drop_all_fds();
     let live = fs.store.blob_ids();
     let pc = fs.store.pages.clone();
@@ -1667,6 +1762,33 @@ async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Vec<St
         .await
         .map_err(|e| Error::Backend(e.to_string()))?;
     Ok(notes)
+}
+
+/// A job failed after it had already made a new version (Clean Up works in steps): show that
+/// one, because the data of the version before may be gone.
+async fn show_what_was_done(vault: &mut Vault, fs: &MountFs) {
+    let shown = fs.st.lock().unwrap().cat.meta_get("commit_id").ok();
+    if vault.commit_id().ok() == shown {
+        return;
+    }
+    if let Err(e) = refresh(vault, fs, false).await {
+        tracing::warn!("showing the vault as it is now: {e}");
+    }
+}
+
+/// The first half of showing a new version of the vault: from here on the mount can read its
+/// data too. The second half switches to the returned catalog ([`commit::finish`]).
+pub fn learn_new_data(vault: &mut Vault, fs: &MountFs) -> Result<locktight_core::catalog::Catalog> {
+    fs.store.add_blobs(&vault.read_ctx(None)?.blobs);
+    vault.catalog_copy()
+}
+
+/// What a commit would do right now. Looks for staged files whose contents went missing first.
+pub fn preview(fs: &MountFs) -> Result<Prepared> {
+    let _still = fs.hold_writes();
+    let mut st = fs.st.lock().unwrap();
+    st.ov.check_contents()?;
+    commit::prepare(&st)
 }
 
 fn over_limit(prep: &Prepared, max_replaced_or_deleted: Option<usize>) -> Result<()> {
@@ -1690,6 +1812,9 @@ fn stale_preview() -> Error {
 /// commit, every staged input and what is at each destination, and it is checked again under
 /// this Mac's write gate and the lease immediately before anything is written. A stale preview
 /// writes nothing.
+///
+/// Everything becomes one new version of the vault. Stopping or failing before that changes
+/// nothing there.
 pub async fn commit_staged(
     vault: &mut Vault,
     fs: Arc<MountFs>,
@@ -1699,7 +1824,6 @@ pub async fn commit_staged(
 ) -> Result<CommitReport> {
     let progress = vault.progress.clone();
     let control = &progress.control;
-    fs.first_step_done.store(false, Ordering::SeqCst);
     // It may have waited for another job.
     control.checkpoint().await?;
     vault.wait_for_storage().await?;
@@ -1731,7 +1855,7 @@ pub async fn commit_staged(
     let _ = fs.st.lock().unwrap().ov.flush();
     // Before taking any lock: a stale preview, or one over the scheduled upload's limit,
     // writes nothing at all (both are checked again under the lock).
-    let prep = commit::prepare(&fs.st.lock().unwrap())?;
+    let prep = preview(&fs)?;
     if let Some(t) = token
         && prep.token != t
     {
@@ -1768,7 +1892,10 @@ async fn commit_held(
     }
     let work = work.to_path_buf();
     let (prep, items) = {
-        let st = fs.st.lock().unwrap();
+        // No write is half-way while the files are cloned.
+        let _still = fs.hold_writes();
+        let mut st = fs.st.lock().unwrap();
+        st.ov.check_contents()?;
         let prep = commit::prepare(&st)?;
         if let Some(t) = token
             && t != prep.token
@@ -1797,36 +1924,25 @@ async fn commit_held(
         vault
             .check_room(items.iter().map(|(p, _)| size(p)).sum())
             .await?;
-        if !prep.ops.is_empty() {
-            if items.is_empty() {
-                progress.control.close().await?;
-            } else {
-                progress.control.checkpoint().await?;
-            }
-            vault.apply_catalog_ops(&prep.ops).await?;
-            fs.first_step_done.store(true, Ordering::SeqCst);
-            let cat = vault.catalog_copy()?;
-            let gone = {
-                let mut st = fs.st.lock().unwrap();
-                commit::finish(&mut st, &prep.covered_ops, cat)?
-            };
-            for k in gone {
-                fs.drop_fd(k);
-            }
-        }
         let mut report = (0u64, 0u64, 0usize);
-        if !items.is_empty() {
-            let plan = vault.plan_put_files(&items, "commit staged Finder changes")?;
+        if items.is_empty() {
+            progress.control.close().await?;
+            vault.apply_catalog_ops(&prep.ops).await?;
+        } else {
+            let plan =
+                vault.plan_changes(prep.ops.clone(), &items, "commit staged Finder changes")?;
             let r = vault.execute_put(plan).await?;
             report = (r.files, r.bytes_stored, r.blobs_written);
-            let cat = vault.catalog_copy()?;
-            let gone = {
-                let mut st = fs.st.lock().unwrap();
-                commit::finish(&mut st, &prep.covered_puts, cat)?
-            };
-            for k in gone {
-                fs.drop_fd(k);
-            }
+        }
+        let cat = learn_new_data(vault, &fs)?;
+        let gone = {
+            // A write under way must not land in a file that is removed here.
+            let _still = fs.hold_writes();
+            let mut st = fs.st.lock().unwrap();
+            commit::finish(&mut st, &prep.covered, cat)?
+        };
+        for k in gone {
+            fs.drop_fd(k);
         }
         Ok::<_, Error>(report)
     }
@@ -1886,7 +2002,7 @@ mod tests {
 
     #[test]
     fn mount_table_lookup() {
-        let (ty, _) = mounted_at(Path::new("/")).expect("/ is mounted");
+        let Mounted { ty, .. } = mounted_at(Path::new("/")).expect("/ is mounted");
         assert!(!ty.is_empty());
         let t = tempfile::tempdir().unwrap();
         assert!(mounted_at(t.path()).is_none());

@@ -65,7 +65,9 @@ another way and a list of common problems.
 2. Choose a passphrase with at least 8 characters, a capital letter and a symbol. It unlocks the vault
    on this Mac only.
 3. LockTight shows your **recovery kit: 24 words**. Write them down, print them, or save them as a text
-   file on a USB drive. LockTight then asks for three of them, to be sure you have them.
+   file on a USB drive. LockTight then asks for three of them, to be sure you have them. The vault
+   takes no files before that. If you close the app in between, unlock again and click **Finish Setting
+   Up**: you get new words, and the earlier ones stop working.
 
 > **The 24 words are the only way to open your vault on another Mac.** If this Mac is lost and you
 > do not have them, nobody can open your files, including the people who made LockTight. Anyone who
@@ -79,7 +81,9 @@ another way and a list of common problems.
 - **In the app:** open **Upload** and drop files on the page. They go to Google Drive right away.
 
 Click the lock icon in the menu bar to open LockTight, upload, or lock the vault. LockTight locks by
-itself after a while and when the Mac sleeps. **Settings** has the times.
+itself after a while and when the Mac sleeps. If an upload is running when the Mac goes to sleep, the
+vault stays unlocked until the upload has finished after waking up. **Settings → General** has the times,
+and a choice to lock at once instead.
 
 In Google Drive you see one folder, `LockTight`, with files that have random names. Do not rename,
 move or delete them. **What Google Sees** in the app shows what each one is.
@@ -116,6 +120,10 @@ settings stay.
   waited continues.
 - **"One step is left".** Google Drive is not turned on for your project yet. Do step 2.3, wait a
   minute and click **Check Again**.
+- **"Drive lost the newest file list".** Someone or something removed or replaced it on Drive. Click
+  **Restore File List…**. This Mac kept a copy and puts it back.
+- **"One Finder edit was cut off".** The Mac lost power while a file was being saved. Open **Finder
+  Changes** and keep what is left, or discard the edit to go back to the version in the vault.
 - **An app other than Finder cannot open files in the LockTight folder.** Allow it in **System Settings
   → Privacy & Security → Files & Folders → Network Volumes**.
 - **I forgot my passphrase.** Recover the vault with your 24 words and choose a new one.

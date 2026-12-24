@@ -13,11 +13,19 @@
 #   2. Sign it in to a token file (test builds keep the token there, not in the Keychain):
 #        LOCKTIGHT_TOKEN_FILE=~/locktight-test-account.token target/release/locktight drive login
 #   3. LIVE_TOKEN_FILE=~/locktight-test-account.token scripts/live-repair-test.sh vault
-# The script refuses to run if that account is the same as this Mac's main sign-in. Damage only
-# ever touches objects this run created (by object id); every other file in the folder is left
-# as it was. Needs the CLI built with `cargo build --release -p locktight-cli --features
-# test-tools`. Removed files go to the Drive trash. Passphrases are random and stay in mode-600
-# files here; recovery words are never printed or kept.
+#
+# What keeps your own files safe:
+#   - Google must name both accounts, this Mac's and the test account, and they must differ. If
+#     either answer is missing, the script stops. The damage tool asks again before every damage.
+#   - Each run makes a folder of its own, "LockTight Test ...", and never opens "LockTight".
+#   - The id of every file the run creates is noted when Google returns it. The damage tool
+#     refuses every other file, whatever a folder listing says.
+#   - If a listing fails, the script stops at once.
+#
+# Needs the CLI built with `cargo build --release -p locktight-cli --features test-tools`.
+# Removed files go to the Drive trash. Passphrases are random and stay in mode-600 files here;
+# recovery words are never printed or kept. scripts/live-repair-selftest.sh tests this script
+# against a stand-in for Google.
 set -uo pipefail
 exec </dev/null
 
@@ -30,24 +38,34 @@ if ! "$LT" test-damage --help >/dev/null 2>&1; then
     exit 2
 fi
 TARGET=${LIVE_TARGET:-drive} # LIVE_TARGET=local:/path for a dry run
+OAUTH_CLIENT=${LIVE_OAUTH_CLIENT:-$HOME/Library/Application Support/LockTight/drive/oauth_client.json}
 OUT=$W/out.txt
+stop_now() { echo "Stopped: $1" >&2; exit 2; }
+# This Mac's own account. LIVE_MAIN_ENV ("NAME=value ...") replaces it when this script is tested.
+main_account() {
+    # shellcheck disable=SC2086 # a list of assignments
+    env -u LOCKTIGHT_TOKEN_FILE -u LOCKTIGHT_HOME -u LOCKTIGHT_DRIVE_FOLDER ${LIVE_MAIN_ENV:-} \
+        "$LT" test-damage account 2>/dev/null
+}
+mkdir -p "$W"
+export LOCKTIGHT_TEST_MANIFEST=$W/created-ids
+: >"$LOCKTIGHT_TEST_MANIFEST"
 if [ "$TARGET" = drive ]; then
-    if [ -z "${LIVE_TOKEN_FILE:-}" ] || [ ! -s "$LIVE_TOKEN_FILE" ]; then
-        echo "Set LIVE_TOKEN_FILE to the token file of a separate Google test account (see the top of this script)." >&2
-        exit 2
-    fi
-    MAIN_ACCOUNT=$(env -u LOCKTIGHT_TOKEN_FILE -u LOCKTIGHT_HOME "$LT" test-damage account 2>/dev/null || true)
-    TEST_ACCOUNT=$(LOCKTIGHT_TOKEN_FILE=$LIVE_TOKEN_FILE env -u LOCKTIGHT_HOME "$LT" test-damage account 2>/dev/null || true)
-    if [ -z "$TEST_ACCOUNT" ]; then
-        echo "Could not reach Google Drive with the test account's sign-in in $LIVE_TOKEN_FILE." >&2
-        exit 2
-    fi
-    if [ "$TEST_ACCOUNT" = "$MAIN_ACCOUNT" ]; then
-        echo "LIVE_TOKEN_FILE is signed in to this Mac's main Google account. Use a separate test account." >&2
-        exit 2
-    fi
+    [ -n "${LIVE_TOKEN_FILE:-}" ] && [ -s "$LIVE_TOKEN_FILE" ] ||
+        stop_now "set LIVE_TOKEN_FILE to the token file of a separate Google test account (see the top of this script)."
+    MAIN_ACCOUNT=$(main_account) && [ -n "$MAIN_ACCOUNT" ] ||
+        stop_now "Google did not say which account this Mac uses, so the test account cannot be told apart from it. Open LockTight, check the Google sign-in, and try again."
     export LOCKTIGHT_TOKEN_FILE=$LIVE_TOKEN_FILE
-    echo "Using a separate Google test account (not this Mac's main sign-in)."
+    mkdir -p "$W/account/drive"
+    ( umask 077; cp "$OAUTH_CLIENT" "$W/account/drive/oauth_client.json" ) || stop_now "no Google sign-in client on this Mac."
+    TEST_ACCOUNT=$(LOCKTIGHT_HOME=$W/account "$LT" test-damage account 2>/dev/null) && [ -n "$TEST_ACCOUNT" ] ||
+        stop_now "Google did not say which account $LIVE_TOKEN_FILE is signed in to."
+    [ "$TEST_ACCOUNT" != "$MAIN_ACCOUNT" ] ||
+        stop_now "LIVE_TOKEN_FILE is signed in to this Mac's main Google account. Use a separate test account."
+    export LOCKTIGHT_TEST_ACCOUNT=$TEST_ACCOUNT
+    LOCKTIGHT_DRIVE_FOLDER="LockTight Test $(date +%Y-%m-%d) $(openssl rand -hex 4)"
+    export LOCKTIGHT_DRIVE_FOLDER
+    echo "Using a separate Google test account (not this Mac's main sign-in), in its folder \"$LOCKTIGHT_DRIVE_FOLDER\"."
 fi
 RC=0
 PASS=0
@@ -63,12 +81,17 @@ lt() { "$LT" "$@" >"$OUT" 2>&1; RC=$?; }
 has() { grep -q -- "$1" "$OUT"; }
 rc_ok() { [ "$RC" -eq 0 ]; }
 rc_fail() { [ "$RC" -ne 0 ]; }
-# Damage only objects this run created: ids in the folder now that were not there before it.
-dmg() {
-    comm -13 <(echo "$BASE" | awk '{ print $3 }' | sort) <(listing | awk '{ print $3 }' | sort) >"$W/allowed-ids"
-    "$LT" test-damage --backend "$TARGET" --only-ids "$W/allowed-ids" "$@" >"$OUT" 2>&1
+dmg() { "$LT" test-damage --backend "$TARGET" "$@" >"$OUT" 2>&1; }
+# The run's own files in the folder, into LISTED (name size id). A listing that fails ends the run:
+# nothing after it could be trusted.
+LISTED=""
+listing() {
+    LISTED=$("$LT" test-damage --backend "$TARGET" mine 2>"$W/list.err" | sort) || {
+        sed 's/^/      | /' "$W/list.err" | tail -3 >&2
+        echo "The run's files are still in \"${LOCKTIGHT_DRIVE_FOLDER:-$TARGET}\"." >&2
+        stop_now "the folder could not be listed."
+    }
 }
-listing() { "$LT" test-damage --backend "$TARGET" list 2>/dev/null | sort; } # name size id
 jget() { python3 -I -c 'import json,sys
 try:
     t=[l for l in sys.stdin.read().splitlines() if l.startswith("{")][-1]
@@ -80,7 +103,7 @@ except Exception as e:
     print("ERR")' "$1" <"$OUT"; }
 home_for() { # home_for DIR: a scratch LockTight data folder with the same OAuth client (the account comes from LIVE_TOKEN_FILE)
     mkdir -p "$1/drive"
-    cp "$HOME/Library/Application Support/LockTight/drive/oauth_client.json" "$1/drive/"
+    cp "$OAUTH_CLIENT" "$1/drive/"
     chmod 600 "$1/drive/oauth_client.json"
 }
 newpw() { ( umask 077; printf 'Live-Test-%s!' "$(openssl rand -hex 8)" >"$1" ); cat "$1"; }
@@ -92,11 +115,10 @@ vault_test() {
     mkdir -p "$W/v"
     home_for "$W/v/home"
     export LOCKTIGHT_HOME=$W/v/home
-    BASE=$(listing)
-    info "the LockTight folder holds $(echo "$BASE" | grep -c .) file(s) before the test"
+    listing
 
     section "Vault on Google Drive: 1 MiB test blobs, parity 4+2"
-    LOCKTIGHT_NEW_PASSPHRASE=$(newpw "$W/v/pw") lt --json init --backend "$TARGET" --blob-size 1MiB --kdf-memory-mib 16 --parity 4+2
+    LOCKTIGHT_NEW_PASSPHRASE=$(newpw "$W/v/pw") lt --json init --backend "$TARGET" --blob-size 1MiB --kdf-memory-mib 16 --parity 4+2 --no-kit-check
     expect "init on Google Drive" rc_ok
     rc_ok || return
     : >"$OUT" # the init reply holds the recovery words: not kept
@@ -262,8 +284,8 @@ vault_test() {
     section "Delete Vault"
     lt destroy -y
     expect "destroy moves the vault's files to the trash" rc_ok
-    AFTER=$(listing)
-    expect "the LockTight folder is exactly as before the test" [ "$AFTER" = "$BASE" ]
+    listing
+    expect "none of this run's files are left in the folder" [ -z "$LISTED" ]
     unset LOCKTIGHT_PASSPHRASE
 }
 
@@ -273,7 +295,7 @@ backup_test() {
     mkdir -p "$W/b/usb"
     home_for "$W/b/home"
     export LOCKTIGHT_HOME=$W/b/home
-    BASE=$(listing)
+    listing
     SRC=$W/b/Documents
     mkdir -p "$SRC/notes" "$SRC/photos" "$SRC/projects/app/node_modules" "$SRC/small" "$SRC/empty-folder"
     printf 'buy milk\n' >"$SRC/notes/todo.txt"
@@ -298,7 +320,8 @@ backup_test() {
     lt --json backup run
     expect "first backup run" rc_ok
     expect "uploaded files ($(jget files_uploaded))" [ "$(jget files_uploaded)" -ge 30 ]
-    NEW=$(comm -13 <(echo "$BASE") <(listing))
+    listing
+    NEW=$LISTED
     info "$(echo "$NEW" | grep -c .) new file(s) in the LockTight folder"
     expect "Google sees only UUID-like names" bash -c "echo '$NEW' | awk '{print \$1}' | grep -vqE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\$' && exit 1 || exit 0"
     expect "and only 2 MiB blobs or power-of-two sizes of at least 1 MiB" bash -c "echo '$NEW' | awk '{s=\$2; if (s != 2097152) { while (s > 1 && s % 2 == 0) s /= 2; if (s != 1 || \$2 < 1048576) bad=1 } } END { exit bad }'"
@@ -327,22 +350,34 @@ backup_test() {
     expect "restore on a new Mac with only the key file" rc_ok
     expect "matches too" same "$SRC" "$W/b/r3/Documents"
 
+    listing
     BLOBS=()
-    while read -r n s _; do [ "$s" = 2097152 ] && BLOBS+=("$n"); done < <(comm -13 <(echo "$BASE") <(listing))
+    while read -r n s _; do [ "$s" = 2097152 ] && BLOBS+=("$n"); done <<<"$LISTED"
     info "${#BLOBS[@]} backup blobs on Drive"
 
     section "Damage: a backup blob removed from Drive (to the trash)"
     dmg remove "${BLOBS[0]}"
     lt --json backup run
     expect "the next run notices it" [ "$(jget damaged_blobs.#)" -ge 1 ]
-    expect "and uploads the affected files again" [ "$(jget files_uploaded)" -ge 1 ] || [ "$(jget files_rewritten_after_damage)" -ge 1 ]
+    # Which versions used the blob is chance: this one, only the one before, or only one that this
+    # run retired. Nothing of a kept version may be lost without a word.
+    AGAIN=$(( $(jget files_uploaded) + $(jget files_rewritten_after_damage) ))
+    if [ "$AGAIN" -ge 1 ]; then
+        expect "and uploads the affected files again ($AGAIN)" true
+    elif has "damaged on the backup and no longer on this Mac"; then
+        expect "and names the files that only the version before had" true
+    else
+        lt --json backup restore --key-file "$KEY" --version previous --to "$W/b/r4p"
+        expect "no kept version used it: the one before is whole" [ "$RC $(jget problems.#)" = "0 0" ]
+    fi
     rm -rf "$W/b/r4"
     lt --json backup restore --key-file "$KEY" --version latest --to "$W/b/r4"
     expect "latest restores exactly" same "$SRC" "$W/b/r4/Documents"
 
     section "Damage: a byte flipped in a backup blob"
     FOUND=""
-    for b in $(comm -13 <(echo "$BASE") <(listing) | awk '$2 == 2097152 { print $1 }'); do
+    listing
+    for b in $(echo "$LISTED" | awk '$2 == 2097152 { print $1 }'); do
         dmg flip "$b" --offset 700000 || continue
         rm -rf "$W/b/r5"
         lt --json backup restore --key-file "$KEY" --version latest --to "$W/b/r5"
@@ -358,22 +393,30 @@ backup_test() {
     expect "every file it did restore is correct (no wrong bytes)" [ "$WRONGB" = 0 ]
 
     section "Delete Backup"
-    NOW=$(comm -13 <(echo "$BASE") <(listing) | grep -c .)
+    listing
+    NOW=$(echo "$LISTED" | grep -c .)
     lt --json backup delete -y
     expect "delete moves the backup's files to the trash" rc_ok
     expect "all $NOW of them" [ "$(jget files)" = "$NOW" ]
-    expect "the LockTight folder is exactly as before the test" [ "$(listing)" = "$BASE" ]
+    listing
+    expect "none of this run's files are left in the folder" [ -z "$LISTED" ]
     lt backup list
     expect "this Mac no longer lists the backup" bash -c "! grep -q Documents '$OUT'"
     lt backup versions --key-file "$KEY"
     expect "the key file finds no backup any more" has "no backup made with this key"
 }
 
-mkdir -p "$W"
 case "${1:-}" in
     vault) vault_test ;;
     backup) backup_test ;;
     *) echo "usage: $0 vault|backup" >&2; exit 2 ;;
 esac
+if [ "$TARGET" = drive ]; then
+    if dmg drop-folder; then
+        info "the test folder is in the Drive trash"
+    else
+        info "the test folder \"$LOCKTIGHT_DRIVE_FOLDER\" stays: $(tail -1 "$OUT")"
+    fi
+fi
 summary
 [ "$FAIL" -eq 0 ]

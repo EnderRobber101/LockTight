@@ -4,7 +4,15 @@
 //! catalog node (its key is the node id: the node was renamed, moved, deleted, re-dated or had
 //! its contents replaced) or for an item created on the mount (key from `OVERLAY_BASE` up).
 //! Staged file contents live in `data/<key>` on the SSD. Every change is written to `stage.db`
-//! before the NFS reply goes out, so staged work survives a crash or restart.
+//! before the NFS reply goes out, so staged work survives a crash or restart of LockTight.
+//!
+//! A crash of the whole Mac can still lose what was not on the disk for good. So a row whose
+//! contents changed is marked first (`unsynced`), and the mark goes away once the contents and the
+//! row are on the disk ([`Overlay::settled`]). When the overlay is opened, a marked row from before
+//! the last start of the Mac, and any row whose contents are missing or too short, is *incomplete*:
+//! it is shown as such, cannot be read, and is never uploaded, until the person keeps what is
+//! there, discards the edit, or saves the file again. Only creating or truncating a file makes it
+//! empty; missing contents never do.
 //!
 //! macOS clutter (`.DS_Store` and the like) is kept as local-only rows: Finder can read back what
 //! it wrote, but it is never uploaded. So are the `._name` companion files in which macOS keeps
@@ -14,8 +22,8 @@
 use crate::ino::OVERLAY_BASE;
 use locktight_core::attrs::Attrs;
 use locktight_core::{Error, Result};
-use rusqlite::{Connection, params};
-use std::collections::{BTreeSet, HashMap};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,12 +92,56 @@ pub struct Overlay {
     /// For each companion file, what the vault said about its item when the two were last
     /// compared. A companion that still says this was not changed on this Mac.
     tag_base: HashMap<u64, Attrs>,
+    /// Files whose newest contents may not be on the disk for good yet.
+    unsynced: BTreeSet<u64>,
+    /// Files whose contents went missing, and why. Never uploaded.
+    incomplete: BTreeMap<u64, String>,
+    /// The lasting identity of the catalog items that rows stand for or sit in. An item's number
+    /// alone can be given to another one after a purge.
+    base_uid: HashMap<u64, i64>,
     /// Bumped on every change to any of this.
     generation: u64,
 }
 
+/// Why a file is incomplete, in words for the person.
+pub const LOST_MISSING: &str = "its contents are no longer on this Mac";
+pub const LOST_SHORT: &str = "part of its contents is no longer on this Mac";
+pub const LOST_CRASH: &str = "the Mac stopped before the newest changes were safely on its disk";
+
+/// Changes with every start of the Mac, but not when only LockTight restarts.
+fn boot_id() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: a NUL-terminated name, and a buffer with its length.
+        let ok = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        if ok {
+            let s = &buf[..len.min(buf.len())];
+            return String::from_utf8_lossy(s)
+                .trim_end_matches('\0')
+                .to_string();
+        }
+    }
+    String::new()
+}
+
 impl Overlay {
     pub fn open(dir: &Path) -> Result<Overlay> {
+        Self::open_since(dir, &boot_id())
+    }
+
+    /// [`Overlay::open`], with the identity of the Mac's current start (tests pretend a restart).
+    #[doc(hidden)]
+    pub fn open_since(dir: &Path, boot: &str) -> Result<Overlay> {
         std::fs::create_dir_all(dir.join("data"))?;
         let db = Connection::open(dir.join("stage.db"))?;
         db.execute_batch(
@@ -102,7 +154,11 @@ impl Overlay {
                  version INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS cleared (key INTEGER PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS tag_base (key INTEGER PRIMARY KEY, attrs TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS unsynced (key INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS incomplete (key INTEGER PRIMARY KEY, why TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS base_uid (key INTEGER PRIMARY KEY, uid INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS boot (id TEXT NOT NULL);",
         )?;
         let mut ov = Overlay {
             dir: dir.to_path_buf(),
@@ -115,8 +171,31 @@ impl Overlay {
             dirty: Default::default(),
             cleared: BTreeSet::new(),
             tag_base: HashMap::new(),
+            unsynced: BTreeSet::new(),
+            incomplete: BTreeMap::new(),
+            base_uid: HashMap::new(),
             generation: 0,
         };
+        {
+            let mut st = ov.db.prepare("SELECT key FROM unsynced")?;
+            ov.unsynced = st
+                .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov.db.prepare("SELECT key, why FROM incomplete")?;
+            ov.incomplete = st
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov.db.prepare("SELECT key, uid FROM base_uid")?;
+            ov.base_uid = st
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        // Without a recorded start, the folder comes from a version that did not keep track.
+        let last_boot: Option<String> = ov
+            .db
+            .query_row("SELECT id FROM boot", [], |r| r.get(0))
+            .optional()?;
+        let restarted = last_boot.as_deref().is_some_and(|b| b != boot);
         ov.cleared = {
             let mut st = ov.db.prepare("SELECT key FROM cleared")?;
             st.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
@@ -166,15 +245,22 @@ impl Overlay {
         };
         ov.next = meta("next")?.max(OVERLAY_BASE + 1);
         ov.clock = meta("clock")?;
+        let mut lost = Vec::new();
         for mut r in loaded {
-            if r.staged {
-                // Sizes are persisted lazily (see `touch`): the data file is the truth.
-                match std::fs::metadata(ov.data_path(r.key)) {
-                    Ok(m) => r.size = m.len(),
-                    Err(_) => {
-                        std::fs::File::create(ov.data_path(r.key))?;
-                        r.size = 0;
+            if r.staged && !r.deleted && !ov.incomplete.contains_key(&r.key) {
+                // Only the size is taken from the disk, and only for a file that was being written
+                // when LockTight ended (sizes are recorded a little later, see `touch`).
+                let unsynced = ov.unsynced.contains(&r.key);
+                match std::fs::symlink_metadata(ov.data_path(r.key)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        lost.push((r.key, LOST_MISSING.to_string()));
                     }
+                    Err(e) => lost.push((r.key, format!("its contents cannot be read ({e})"))),
+                    Ok(_) if unsynced && restarted => lost.push((r.key, LOST_CRASH.into())),
+                    Ok(m) if m.len() < r.size && !unsynced => {
+                        lost.push((r.key, LOST_SHORT.into()));
+                    }
+                    Ok(m) => r.size = m.len(),
                 }
             }
             ov.next = ov.next.max(r.key + 1);
@@ -182,7 +268,189 @@ impl Overlay {
             ov.index(&r);
             ov.rows.insert(r.key, r);
         }
+        for (key, why) in lost {
+            if ov.rows[&key].local_only {
+                // Finder's own files (and tags, which are made again from the vault).
+                ov.remove(key, false)?;
+            } else {
+                tracing::warn!("a staged file is incomplete: {why}");
+                ov.set_incomplete(key, why)?;
+            }
+        }
+        if last_boot.as_deref() != Some(boot) {
+            ov.db.execute_batch("BEGIN; DELETE FROM boot;")?;
+            ov.db.execute("INSERT INTO boot (id) VALUES (?1)", [boot])?;
+            ov.db.execute_batch("COMMIT")?;
+        }
         Ok(ov)
+    }
+
+    /// Files whose contents went missing, and why.
+    pub fn incomplete(&self) -> &BTreeMap<u64, String> {
+        &self.incomplete
+    }
+
+    pub fn set_incomplete(&mut self, key: u64, why: String) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO incomplete (key, why) VALUES (?1, ?2)",
+            params![key as i64, why],
+        )?;
+        self.incomplete.insert(key, why);
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// The file's contents were replaced as a whole, or the person keeps what is there.
+    pub fn clear_incomplete(&mut self, key: u64) -> Result<()> {
+        if self.incomplete.remove(&key).is_some() {
+            self.db
+                .execute("DELETE FROM incomplete WHERE key = ?1", [key as i64])?;
+            self.generation += 1;
+        }
+        Ok(())
+    }
+
+    /// Look at every staged file on the disk, and mark those whose contents went missing while
+    /// LockTight was running. Don't call it while a write is under way.
+    pub fn check_contents(&mut self) -> Result<()> {
+        let mut lost = Vec::new();
+        for r in self.rows.values() {
+            if !r.staged || r.deleted || self.incomplete.contains_key(&r.key) {
+                continue;
+            }
+            match std::fs::symlink_metadata(self.data_path(r.key)) {
+                Ok(m) if m.len() >= r.size => {}
+                Ok(_) => lost.push((r.key, r.local_only, LOST_SHORT.to_string())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    lost.push((r.key, r.local_only, LOST_MISSING.to_string()))
+                }
+                Err(e) => lost.push((
+                    r.key,
+                    r.local_only,
+                    format!("its contents cannot be read ({e})"),
+                )),
+            }
+        }
+        for (key, local_only, why) in lost {
+            if local_only {
+                self.remove(key, false)?;
+            } else {
+                self.set_incomplete(key, why)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Call it before a file's contents change: until they are on the disk for good, a crash of
+    /// the Mac makes the file incomplete.
+    pub fn will_change(&mut self, key: u64) -> Result<()> {
+        if self.unsynced.insert(key)
+            && let Err(e) = self.db.execute(
+                "INSERT OR IGNORE INTO unsynced (key) VALUES (?1)",
+                [key as i64],
+            )
+        {
+            self.unsynced.remove(&key);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Files with contents that are not known to be on the disk for good.
+    pub fn unsynced(&self) -> &BTreeSet<u64> {
+        &self.unsynced
+    }
+
+    /// The contents of these files, as of the given versions, are on their way to the disk
+    /// (`fsync`): record that together with the rows, and wait until all of it is there for good.
+    /// A file that changed again keeps its mark.
+    pub fn settled(&mut self, files: &[(u64, u64)]) -> Result<()> {
+        // Off again below: only here must a reply wait for the disk.
+        self.db
+            .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=1; BEGIN IMMEDIATE")?;
+        let r = (|| -> Result<Vec<u64>> {
+            let mut done = Vec::new();
+            for (key, version) in files {
+                let Some(row) = self.rows.get(key) else {
+                    self.db
+                        .execute("DELETE FROM unsynced WHERE key = ?1", [*key as i64])?;
+                    done.push(*key);
+                    continue;
+                };
+                self.persist(row)?;
+                if row.version == *version {
+                    self.db
+                        .execute("DELETE FROM unsynced WHERE key = ?1", [*key as i64])?;
+                    done.push(*key);
+                }
+            }
+            // At least one row is written, so that the commit reaches the disk.
+            self.db.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('settled', ?1)",
+                [self.clock as i64],
+            )?;
+            Ok(done)
+        })();
+        let end = if r.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let committed = self.db.execute_batch(end);
+        self.db
+            .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=0")?;
+        let done = r?;
+        committed?;
+        for k in done {
+            self.unsynced.remove(&k);
+            self.dirty.remove(&k);
+        }
+        Ok(())
+    }
+
+    /// The lasting identity of catalog item `key` when a row last referred to it, if known.
+    pub fn base_uid(&self, key: u64) -> Option<i64> {
+        self.base_uid.get(&key).copied()
+    }
+
+    /// Catalog items that a row stands for, sits in, or removes the tags of.
+    pub fn referenced(&self) -> BTreeSet<u64> {
+        let rows = self.rows.values().flat_map(|r| [r.key, r.parent]);
+        rows.chain(self.cleared.iter().copied())
+            .filter(|k| *k < OVERLAY_BASE)
+            .collect()
+    }
+
+    /// Forget identities that nothing refers to any more.
+    pub fn prune_base_uids(&mut self) -> Result<()> {
+        let used = self.referenced();
+        let old: Vec<u64> = self
+            .base_uid
+            .keys()
+            .copied()
+            .filter(|k| !used.contains(k))
+            .collect();
+        for k in old {
+            self.set_base_uid(k, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_base_uid(&mut self, key: u64, uid: Option<i64>) -> Result<()> {
+        if self.base_uid(key) == uid {
+            return Ok(());
+        }
+        match uid {
+            Some(u) => {
+                self.db.execute(
+                    "INSERT OR REPLACE INTO base_uid (key, uid) VALUES (?1, ?2)",
+                    params![key as i64, u],
+                )?;
+                self.base_uid.insert(key, u);
+            }
+            None => {
+                self.db
+                    .execute("DELETE FROM base_uid WHERE key = ?1", [key as i64])?;
+                self.base_uid.remove(&key);
+            }
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -395,6 +663,11 @@ impl Overlay {
         self.db
             .execute("DELETE FROM rows WHERE key = ?1", [key as i64])?;
         self.set_tag_base(key, &Attrs::default())?;
+        self.clear_incomplete(key)?;
+        if self.unsynced.remove(&key) {
+            self.db
+                .execute("DELETE FROM unsynced WHERE key = ?1", [key as i64])?;
+        }
         self.generation += 1;
         let old = self.rows.remove(&key);
         self.dirty.remove(&key);
@@ -412,14 +685,24 @@ impl Overlay {
         if old == new {
             return Ok(());
         }
+        let why = self.incomplete.get(&old).cloned();
         let Some(mut r) = self.remove(old, true)? else {
             return Ok(());
         };
         if r.staged {
-            std::fs::rename(self.data_path(old), self.data_path(new))?;
+            self.will_change(new)?;
+            match std::fs::rename(self.data_path(old), self.data_path(new)) {
+                Ok(()) => {}
+                // An incomplete file may have nothing left to rename.
+                Err(e) if why.is_some() && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         r.key = new;
         self.store(r, false)?;
+        if let Some(why) = why {
+            self.set_incomplete(new, why)?;
+        }
         self.reparent(old, new)
     }
 
@@ -490,5 +773,100 @@ mod tests {
         assert_eq!(ov.live(1, "a").unwrap().key, 42);
         ov.remove(42, false).unwrap();
         assert!(ov.live(1, "a").is_none());
+    }
+
+    /// A staged file with contents, as the mount makes it.
+    fn staged(ov: &mut Overlay, name: &str, data: &[u8]) -> u64 {
+        let k = ov.new_key().unwrap();
+        ov.will_change(k).unwrap();
+        std::fs::write(ov.data_path(k), data).unwrap();
+        let mut r = row(k, 1, name);
+        r.staged = true;
+        r.size = data.len() as u64;
+        ov.put(r).unwrap();
+        k
+    }
+
+    fn settle(ov: &mut Overlay, k: u64) {
+        let v = ov.get(k).unwrap().version;
+        ov.settled(&[(k, v)]).unwrap();
+    }
+
+    #[test]
+    fn missing_contents_never_become_an_empty_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ov = Overlay::open_since(d.path(), "a").unwrap();
+        let gone = staged(&mut ov, "gone", b"seven b");
+        let short = staged(&mut ov, "short", b"seven b");
+        let empty = staged(&mut ov, "empty", b"");
+        let fine = staged(&mut ov, "fine", b"fine");
+        let clutter = staged(&mut ov, ".DS_Store", b"x");
+        let mut r = ov.get(clutter).unwrap().clone();
+        r.local_only = true;
+        ov.put(r).unwrap();
+        for k in [gone, short, empty, fine, clutter] {
+            settle(&mut ov, k);
+        }
+        assert!(ov.unsynced().is_empty());
+        let files = [gone, short, clutter].map(|k| ov.data_path(k));
+        drop(ov);
+        std::fs::remove_file(&files[0]).unwrap();
+        std::fs::write(&files[1], b"sev").unwrap();
+        std::fs::remove_file(&files[2]).unwrap();
+        // The same after another restart: the state is remembered.
+        for _ in 0..2 {
+            let ov = Overlay::open_since(d.path(), "a").unwrap();
+            assert_eq!(ov.incomplete().get(&gone).unwrap(), LOST_MISSING);
+            assert_eq!(ov.incomplete().get(&short).unwrap(), LOST_SHORT);
+            assert_eq!(ov.incomplete().len(), 2);
+            assert!(!files[0].exists(), "nothing is made up");
+            assert_eq!(ov.get(gone).unwrap().size, 7, "its size is still known");
+            assert_eq!(ov.get(empty).unwrap().size, 0);
+            assert!(
+                ov.get(clutter).is_none(),
+                "Finder's own files do not matter"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_of_the_mac_is_told_from_a_crash_of_locktight() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ov = Overlay::open_since(d.path(), "a").unwrap();
+        let safe = staged(&mut ov, "safe", b"on disk");
+        settle(&mut ov, safe);
+        let fresh = staged(&mut ov, "fresh", b"written");
+        // Written further, and the size not recorded yet.
+        std::fs::write(ov.data_path(fresh), b"written more").unwrap();
+        drop(ov);
+        // LockTight alone ended: the disk has everything.
+        let ov = Overlay::open_since(d.path(), "a").unwrap();
+        assert!(ov.incomplete().is_empty());
+        assert_eq!(ov.get(fresh).unwrap().size, 12);
+        drop(ov);
+        // The Mac went down before the contents were safe.
+        let ov = Overlay::open_since(d.path(), "b").unwrap();
+        assert_eq!(ov.incomplete().get(&fresh).unwrap(), LOST_CRASH);
+        assert!(!ov.incomplete().contains_key(&safe));
+    }
+
+    #[test]
+    fn a_change_during_the_sync_keeps_the_mark() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ov = Overlay::open_since(d.path(), "a").unwrap();
+        let k = staged(&mut ov, "f", b"one");
+        let before = ov.get(k).unwrap().version;
+        std::fs::write(ov.data_path(k), b"one two").unwrap();
+        ov.touch(k, 7, (5, 5));
+        ov.settled(&[(k, before)]).unwrap();
+        assert!(ov.unsynced().contains(&k));
+        settle(&mut ov, k);
+        assert!(ov.unsynced().is_empty());
+        // Keys and the state move together.
+        ov.set_incomplete(k, "why".into()).unwrap();
+        ov.rekey(k, 9).unwrap();
+        assert_eq!(ov.incomplete().get(&9).unwrap(), "why");
+        ov.remove(9, false).unwrap();
+        assert!(ov.incomplete().is_empty());
     }
 }

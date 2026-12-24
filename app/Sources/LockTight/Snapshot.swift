@@ -40,6 +40,23 @@ enum Snapshot {
             """)
         unlocked.storageUpdated = Date().addingTimeInterval(-120)
 
+        // Cut-off Finder edits, a file list that went back, and a vault whose kit was never confirmed.
+        let edits: [LeftOut] = decode("""
+            [{"path":"/Taxes/2026/statement.numbers","reason":"the Mac lost power while it was written: 1.2 MiB of 4.8 MiB are left"},
+             {"path":"/Notes/a rather long file name that does not fit on one line, final version 3.docx","reason":"nothing of it is left on this Mac"}]
+            """)
+        render(IncompleteEditsCard(edits: edits, keep: { _ in }, discard: { _ in }).padding(16).frame(width: 640), "incomplete-edits", dir)
+        let wentBack = AppModel(preview: .locked)
+        wentBack.vaults = [vault]
+        wentBack.fileListLost = "rollback detected: Google Drive holds version 41, but this Mac has seen version 42"
+        render(MainWindow().environment(wentBack).frame(width: 900, height: 620), "window-file-list-lost", dir)
+        render(MenuContent().environment(wentBack), "menu-file-list-lost", dir)
+        let unconfirmed = AppModel(preview: .locked)
+        unconfirmed.vaults = [VaultEntry(id: vault.id, backend: "drive", createdAt: 0, isDefault: true, dir: "/tmp",
+                                         quickUnlock: false, mounted: nil, name: "Family photos", kitPending: true)]
+        render(MainWindow().environment(unconfirmed).frame(width: 760, height: 520), "window-finish-setup", dir)
+        render(MenuContent().environment(unconfirmed), "menu-finish-setup", dir)
+
         // Google signed LockTight out: locked, and in the middle of an upload.
         let outLocked = AppModel(preview: .locked)
         outLocked.vaults = [vault]

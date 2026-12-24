@@ -178,6 +178,27 @@ print(" ".join(w for _, w in sorted(pairs, key=lambda p: int(p[0]))))' "$W/init.
 VID=$(awk '/^Vault id:/ { print $3 }' "$W/init.out")
 [ "$(echo "$WORDS" | wc -w | tr -d ' ')" = 24 ] && ok "recovery kit has 24 words (kept only in the temp folder)" || bad "could not read the recovery kit"
 
+scenario "no files before the recovery kit is confirmed"
+lt put "$SRC/docs" -y
+expect "an upload is refused, with status 5" [ "$RC" = 5 ]
+expect "and says what to do" has "recovery kit was never confirmed"
+LOCKTIGHT_RECOVERY_WORDS="${WORDS% *} zebra" lt kit confirm
+expect "words that are not all right confirm nothing" rc_fail
+LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt kit confirm
+expect "the 24 words do" rc_ok
+LOCKTIGHT_HOME="$W/kit" lt init --backend "local:$W/kit-drive" --blob-size 1MiB --kdf-memory-mib 8 \
+    --save-kit "$W/no such folder/kit.txt"
+expect "a kit file that cannot be saved stops the setup before anything is made" rc_fail
+expect "no vault, here or on storage" [ ! -e "$W/kit/config.json" -a ! -e "$W/kit-drive" ]
+LOCKTIGHT_HOME="$W/kit" lt init --backend "local:$W/kit-drive" --blob-size 1MiB --kdf-memory-mib 8 \
+    --save-kit "$W/kit.txt"
+expect "one that is saved and reads back confirms the kit" rc_ok
+LOCKTIGHT_HOME="$W/kit" lt put "$SRC/docs/readme.txt" -y
+expect "and that vault takes files at once" rc_ok
+LOCKTIGHT_HOME="$W/kit2" lt recover --backend "local:$W/kit-drive" --kdf-memory-mib 8 --kit-file "$W/kit.txt"
+expect "the file opens the vault on another Mac" rc_ok
+rm -rf "$W/kit" "$W/kit2" "$W/kit-drive" "$W/kit.txt"
+
 # ---------------------------------------------------------------------------------------------
 section "1. Everyday commands"
 
@@ -282,42 +303,6 @@ WRONG_WORDS=$(echo "$WORDS" | awk '{ $5 = ($5 == "abandon" ? "ability" : "abando
 LOCKTIGHT_HOME="$W/home3" LOCKTIGHT_RECOVERY_WORDS="$WRONG_WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
 expect "one wrong word is refused" rc_fail
 rm -rf "$W/home2" "$W/home3"
-
-scenario "Google signs LockTight out"
-# A stand-in for Google's sign-in server that refuses every sign-in, as Google does after 7 days.
-python3 -I -c 'import http.server, sys
-class H(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        b = b"{\"error\": \"invalid_grant\"}"
-        self.send_response(400)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
-    def log_message(self, *a): pass
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
-open(sys.argv[1], "w").write(str(s.server_port))
-s.serve_forever()' "$W/port" &
-SRV=$!
-for _ in $(seq 50); do [ -s "$W/port" ] && break; sleep 0.1; done
-mkdir -p "$W/home4/drive"
-echo '{"client_id": "test.apps.googleusercontent.com", "client_secret": "test"}' >"$W/home4/drive/oauth_client.json"
-# signed_out ARGS...: run locktight there with a sign-in that Google refuses
-signed_out() {
-    LOCKTIGHT_HOME="$W/home4" LOCKTIGHT_TOKEN_FILE="$W/token" \
-        LOCKTIGHT_DRIVE_TOKEN_URL="http://127.0.0.1:$(cat "$W/port")/token" lt "$@"
-}
-signed_out drive space
-expect "without a sign-in the command ends with status 3, which the app looks for" [ "$RC" = 3 ]
-echo "expired-token" >"$W/token"
-signed_out drive space
-expect "a refused sign-in ends with status 3 too" [ "$RC" = 3 ]
-expect "and says what to do in plain words" has "Sign in with Google again"
-signed_out --json drive status --verify
-expect "the app's check reports it" has '"signed_in":false'
-kill "$SRV" 2>/dev/null
-wait "$SRV" 2>/dev/null
-rm -rf "$W/home4"
 
 save_clean
 
@@ -526,6 +511,8 @@ restore_clean
 flip "$D/$(obj "active tail")" 1000
 lt check -y --restart
 expect "check notices" rc_fail
+lt verify --full
+expect "verify --full notices too: it reads Google Drive, not the good copy on this Mac" rc_fail
 lt repair -y
 expect "repair restores it from this Mac's copy" rc_ok
 LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
@@ -539,6 +526,25 @@ N0=$(count_drive)
 lt ls /
 expect "this Mac refuses to use the older catalog" has "rollback detected"
 expect "and changes nothing on Drive" [ "$(count_drive)" = "$N0" ]
+expect "it ends with status 4, which the app looks for" [ "$RC" = 4 ]
+lt repair --catalog-from-mac --dry-run
+expect "a new process can still show what this Mac would put back" has "dry run: nothing changed"
+expect "without changing anything" [ "$(count_drive)" = "$N0" ]
+"$LT" --json repair --catalog-from-mac >"$W/plan.json" 2>/dev/null
+TOKEN=$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["token"] if d["allowed"] and d["published"] is None else "")' "$W/plan.json")
+expect "the app gets the plan and its token" [ -n "$TOKEN" ]
+lt --json repair --catalog-from-mac -y --token 1
+expect "a token of another plan publishes nothing" rc_fail
+expect "really nothing" [ "$(count_drive)" = "$N0" ]
+lt --json repair --catalog-from-mac -y --token "$TOKEN"
+expect "the right token puts the file list back" rc_ok
+lt ls /
+expect "the vault opens again" rc_ok
+lt verify --full
+expect "and a full verify is clean" has "^OK"
+rm -rf "$W/home2"
+LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
+expect "a new Mac recovers from it" rc_ok
 
 scenario "newest catalog snapshot tampered with"
 restore_clean

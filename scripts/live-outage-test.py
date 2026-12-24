@@ -258,7 +258,7 @@ def run():
     try:
         live.make_homes()
         section("Throwaway vault on " + ("Google Drive" if DRIVE else TARGET))
-        r = lt(HOME1, "--json", "init", "--backend", TARGET, "--blob-size", "64MiB", secret={"NEW_PASSPHRASE": PW})
+        r = lt(HOME1, "--json", "init", "--backend", TARGET, "--blob-size", "64MiB", "--no-kit-check", secret={"NEW_PASSPHRASE": PW})
         if r.returncode:
             raise SystemExit("could not create the vault: " + why(r))
         created = True

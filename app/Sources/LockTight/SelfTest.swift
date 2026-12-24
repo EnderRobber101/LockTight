@@ -71,7 +71,9 @@ enum SelfTest {
         // Unlock.
         await model.unlock(passphrase: passphrase)
         guard await wait("unlocking", { model.phase == .unlocked }) else { return false }
-        check(model.mountpoint == model.settings.mountURL.path, "mounted at \(model.mountpoint ?? "?")")
+        // The mount says where the folder really is; a temporary folder is behind a link.
+        let real = { (p: String) in URL(fileURLWithPath: p).resolvingSymlinksInPath().path }
+        check(model.mountpoint.map(real) == real(model.settings.mountURL.path), "mounted at \(model.mountpoint ?? "?")")
         _ = await wait("the first status") { model.status != nil }
         check(model.status?.stagedItems == 0, "live status arrives (version \(model.status?.vaultVersion ?? 0))")
         check(model.autoLockDeadline != nil, "the auto-lock timer runs")
@@ -98,8 +100,10 @@ enum SelfTest {
         await model.poll()
         check(model.settings.autoUploadsPausedUntil == nil, "a pause ends by itself when its time is up")
 
-        // Lock.
-        await model.lock()
+        // Lock, as when the Mac goes to sleep: the vault's process is gone before macOS goes on.
+        let vaultProcess = model.daemon?.pid ?? 0
+        model.macWillSleep()
+        check(vaultProcess > 0 && kill(vaultProcess, 0) != 0, "locked before the Mac sleeps")
         _ = await wait("locking") { model.phase == .locked }
         check(model.phase == .locked, "locks")
         check(model.status == nil && model.mountpoint == nil, "forgets the mount when locked")
@@ -107,8 +111,61 @@ enum SelfTest {
         check(vaults?.first?.mounted == nil, "the mount is gone")
 
         await secondVault(model, passphrase: passphrase)
+        await cutOffSetup(defaults: defaults, passphrase: passphrase)
         print(failures == 0 ? "PASS: app self-test" : "FAIL: \(failures) step(s) failed")
         return failures == 0
+    }
+
+    /// The app quit after it made a vault and before anyone confirmed the recovery kit. The next
+    /// start takes no files, makes new words, and is ready once they are confirmed.
+    static func cutOffSetup(defaults: UserDefaults, passphrase: String) async {
+        guard let backend = ProcessInfo.processInfo.environment["LOCKTIGHT_SELFTEST_BACKEND3"] else {
+            check(false, "the script made a folder for a third vault")
+            return
+        }
+        let quit = AppModel(settings: AppSettings(defaults: defaults))
+        await quit.start()
+        let lost: InitReply
+        do {
+            lost = try await quit.createVault(backend: backend, name: "", passphrase: passphrase)
+        } catch {
+            check(false, "a third vault is made: \(error)")
+            return
+        }
+        // Everything the app had in memory is gone here, the words with it.
+        let model = AppModel(settings: AppSettings(defaults: defaults))
+        model.settings.selectedVault = lost.vaultId
+        await model.start()
+        check(model.vault?.id == lost.vaultId && model.vault?.kitPending == true,
+              "after a restart the vault is still marked as not set up")
+        await model.unlock(passphrase: passphrase)
+        _ = await wait("the refusal", timeout: 30) { model.phase == .locked }
+        check(model.phase == .locked && model.control == nil, "and it does not open for files")
+
+        await model.resumeSetup(passphrase: passphrase)
+        guard let resumed = model.resumedSetup else {
+            check(false, "the setup goes on with new recovery words")
+            return
+        }
+        check(resumed.kit.vaultId == lost.vaultId && resumed.kit.words != lost.words && resumed.kit.wordList.count == 24,
+              "the setup goes on with new recovery words")
+        do {
+            try await model.confirmKit(lost, passphrase: passphrase)
+            check(false, "the earlier words are refused")
+        } catch {
+            check(true, "the earlier words are refused")
+        }
+        do {
+            try await model.confirmKit(resumed.kit, passphrase: resumed.passphrase)
+        } catch {
+            check(false, "the new words are confirmed: \(error)")
+            return
+        }
+        await model.finishSetup(vaultId: lost.vaultId, passphrase: passphrase)
+        guard await wait("the finished vault to unlock", { model.phase == .unlocked }) else { return }
+        check(model.vault?.kitPending != true && model.resumedSetup == nil, "once confirmed, the vault opens")
+        await model.lock()
+        _ = await wait("the third vault to lock") { model.phase == .locked }
     }
 
     /// Recover a second vault from its words on a Mac that already has one, then switch back.

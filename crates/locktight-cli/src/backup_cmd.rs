@@ -717,6 +717,9 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             paths,
         } => {
             let sel = VersionSel::parse(version)?;
+            if !json {
+                crate::note_link(to);
+            }
             let k = read_key(&key.key_file)?;
             let backend = target_backend(cli, home, &args.set, &key.target)?;
             let src = Source::open(backend, &k).await?;

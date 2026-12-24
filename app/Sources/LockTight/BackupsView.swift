@@ -660,6 +660,11 @@ struct RestoreSheet: View {
                                 }
                             }
                         }
+                        if let real = RealLocation.behindLink(dest) {
+                            Label("This folder is reached through a link. The files go to \(real)", systemImage: "arrow.turn.down.right")
+                                .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
                         Toggle("Replace files that already exist there", isOn: $overwrite)
                         Text("Every restored file's SHA-512 is checked against the backup.")
                             .font(.caption).foregroundStyle(.secondary)

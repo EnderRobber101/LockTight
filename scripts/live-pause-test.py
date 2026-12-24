@@ -217,7 +217,7 @@ def run():
 
         section("Throwaway vault on " + ("Google Drive" if TARGET == "drive" else TARGET))
         r = lt(HOME1, "--json", "init", "--backend", TARGET, "--blob-size", "64MiB",
-               "--kdf-memory-mib", "64", secret={"NEW_PASSPHRASE": PW})
+               "--kdf-memory-mib", "64", "--no-kit-check", secret={"NEW_PASSPHRASE": PW})
         if r.returncode:
             raise SystemExit("could not create the vault: " + why(r))
         created = True

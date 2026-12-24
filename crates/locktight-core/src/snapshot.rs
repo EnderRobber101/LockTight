@@ -143,9 +143,7 @@ pub fn decode_snapshot(keys: &VaultKeys, data: &[u8]) -> Result<(SnapshotInfo, V
     }
     let suite = u16::from_be_bytes([fields[4], fields[5]]);
     if suite != SUITE_V1 {
-        return Err(Error::Integrity(format!(
-            "unsupported catalog suite {suite}"
-        )));
+        return Err(Error::NewerVersion("this vault's file list".into()));
     }
     if fields[32..48] != keys.vault_id() {
         return Err(Error::Integrity(

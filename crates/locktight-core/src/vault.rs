@@ -25,7 +25,7 @@ use crate::preflight::{ChangeSet, FileChange, LeftOut, Overwrite, Rename};
 use crate::progress::Progress;
 use crate::reader::{BlobLoc, FileSink, FileTarget, ReadCtx, ReadFile, read_files};
 use crate::restore_names::RestoreNames;
-use crate::snapshot::{decode_snapshot, encode_snapshot};
+use crate::snapshot::decode_snapshot;
 use crate::vaultfile::{KeyFile, VaultConfig};
 use crate::writer::WRITER_META;
 use bytes::Bytes;
@@ -81,10 +81,24 @@ pub(crate) struct LocalState {
     /// the storage copy can be detected without the recovery words.
     #[serde(default)]
     pub(crate) config_sha512: Option<String>,
+    /// SHA-512 of a sealed config that is replacing a damaged one, noted before its upload.
+    #[serde(default)]
+    pub(crate) config_replacement: Option<String>,
+    /// The version of the signed snapshot kept on this Mac (`Vault::keep_signed`).
+    #[serde(default)]
+    pub(crate) signed_copy: Option<u64>,
     /// Set when this Mac joined the vault with the recovery kit. A new installation starts
     /// read-only until it is made the vault's writer (`Vault::take_over_writer`).
     #[serde(default)]
     pub(crate) new_install: bool,
+    /// Set from the creation of the vault until the recovery kit is confirmed
+    /// (`Vault::confirm_recovery_kit`). The vault takes no files before that.
+    #[serde(default)]
+    pub(crate) kit_pending: bool,
+    /// Names of the settings files of recovery kits that were replaced before they were
+    /// confirmed, noted before the replacement starts, until those files are in the trash.
+    #[serde(default)]
+    pub(crate) old_configs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,12 +127,14 @@ pub struct Vault {
     holder: String,
     pub(crate) state: LocalState,
     tail_cache: Option<(String, Arc<LocalBlob>)>,
-    lease: Option<Lease>,
+    pub(crate) lease: Option<Lease>,
     /// This Mac's per-vault write gate, held from `acquire_lease` to `release`.
     gate: Option<crate::write_gate::WriteGate>,
     /// While set (`hold_write` .. `end_hold`), `release` keeps the gate and the lease, so several
     /// steps run as one exclusive operation.
     hold: bool,
+    /// Inside [`Vault::settings_change`].
+    setting_up: bool,
     /// The next commit records this Mac as the vault's writer.
     pub(crate) claim_writer: bool,
     in_txn: bool,
@@ -167,6 +183,8 @@ pub struct PutEntry {
     /// Finder tags and other extended attributes (files and folders).
     pub attrs: Attrs,
     pub action: PutAction,
+    /// The version of the file that was reviewed (files only).
+    pub reviewed: Option<crate::stable::Reviewed>,
 }
 
 pub use crate::catalog::CatalogOp;
@@ -179,6 +197,9 @@ pub struct PutPlan {
     /// Fail instead of leaving out a file that cannot be read. Set for the Finder mount's staged
     /// changes: those are LockTight's own copies, and one that went missing must not be dropped.
     pub strict: bool,
+    /// Catalog changes (renames, deletions, folders) published in the same version, before the
+    /// entries.
+    pub ops: Vec<CatalogOp>,
 }
 
 impl PutPlan {
@@ -313,6 +334,8 @@ fn parent_of(path: &str) -> (String, String) {
 impl Vault {
     // ================================================================ lifecycle
 
+    /// Create a vault. It takes no files until its recovery kit is confirmed
+    /// ([`Vault::confirm_recovery_kit`]): whoever loses this Mac before that has lost nothing.
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         home: &Home,
@@ -354,6 +377,7 @@ impl Vault {
         catalog.meta_set("snapshot_version", "0")?;
         let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
         v.state.config_sha512 = Some(hex::encode(sha512(&sealed)));
+        v.state.kit_pending = true;
         v.save_state()?;
         v.acquire_lease().await?;
         v.claim_writer = true;
@@ -373,7 +397,17 @@ impl Vault {
         settings: Settings,
     ) -> Result<Vault> {
         let keys = Self::read_key_file(home, &vault_id)?.unwrap(passphrase)?;
-        Self::open_unlocked(home, vault_id, backend, keys, settings).await
+        Self::open_local(home, vault_id, backend, keys, settings)?
+            .opened()
+            .await
+    }
+
+    /// Bring a vault opened from this Mac's files up to date with storage. This is where a
+    /// catalog that went missing or was rolled back is refused.
+    async fn opened(mut self) -> Result<Vault> {
+        self.sync_down(false).await?;
+        self.keep_local_name()?;
+        Ok(self)
     }
 
     /// Unlock with the quick-unlock key (Touch ID in the Mac app) instead of the passphrase.
@@ -385,7 +419,24 @@ impl Vault {
         settings: Settings,
     ) -> Result<Vault> {
         let keys = Self::read_key_file(home, &vault_id)?.unwrap_quick(quick_key)?;
-        Self::open_unlocked(home, vault_id, backend, keys, settings).await
+        Self::open_local(home, vault_id, backend, keys, settings)?
+            .opened()
+            .await
+    }
+
+    pub(crate) fn open_for_recovery(
+        home: &Home,
+        vault_id: [u8; 16],
+        backend: DynBackend,
+        key: crate::writer::UnlockWith<'_>,
+        settings: Settings,
+    ) -> Result<Vault> {
+        let kf = Self::read_key_file(home, &vault_id)?;
+        let keys = match key {
+            crate::writer::UnlockWith::Passphrase(p) => kf.unwrap(p)?,
+            crate::writer::UnlockWith::QuickKey(k) => kf.unwrap_quick(k)?,
+        };
+        Self::open_local(home, vault_id, backend, keys, settings)
     }
 
     fn read_key_file(home: &Home, vault_id: &[u8; 16]) -> Result<KeyFile> {
@@ -431,7 +482,8 @@ impl Vault {
         Ok(Self::read_key_file(home, &vault_id)?.quick.is_some())
     }
 
-    async fn open_unlocked(
+    /// Open the vault from this Mac's files alone: nothing on storage is read or compared.
+    fn open_local(
         home: &Home,
         vault_id: [u8; 16],
         backend: DynBackend,
@@ -449,10 +501,7 @@ impl Vault {
             })?)?;
         config.verify(&keys)?;
         let catalog = Catalog::open(&dir.join("catalog.db"))?;
-        let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
-        v.sync_down(false).await?;
-        v.keep_local_name()?;
-        Ok(v)
+        Vault::assemble(home, dir, config, keys, catalog, backend, settings)
     }
 
     /// Set up this Mac from the printed recovery kit.
@@ -469,19 +518,27 @@ impl Vault {
     ) -> Result<Vault> {
         let seed = RecoverySeed::from_words(words)?;
         let name = config_name(&seed.kem_secret().public());
-        let b = retry(&settings.retry, "fetch vault config", || {
-            backend.get_named(ObjectKind::VaultConfig, &name)
+        let copies = retry(&settings.retry, "fetch vault config", || {
+            backend.get_copies(ObjectKind::VaultConfig, &name)
         })
-        .await?
-        .ok_or_else(|| {
-            Error::NotFound(format!(
+        .await?;
+        if copies.is_empty() {
+            return Err(Error::NotFound(format!(
                 "no vault for these recovery words was found in {}",
                 backend.describe()
-            ))
-        })?;
+            )));
+        }
         // The file's name is derived from the words, so finding it proves the words are right:
-        // failing to open it means the file is damaged.
-        let (config, keys) = VaultConfig::open_from_drive(&seed, &b).map_err(|e| match e {
+        // failing to open it means the file is damaged. While a damaged one is being replaced
+        // there are two; the good one opens.
+        let mut opened = Err(Error::Integrity(String::new()));
+        for (_, b) in copies {
+            opened = VaultConfig::open_from_drive(&seed, &b).map(|(c, k)| (c, k, b));
+            if opened.is_ok() {
+                break;
+            }
+        }
+        let (config, keys, b) = opened.map_err(|e| match e {
             Error::BadRecoveryKit(_) | Error::Json(_) | Error::Integrity(_) => {
                 Error::Integrity(format!(
                     "the vault settings file for these words is in {} but it is damaged (the \
@@ -517,6 +574,7 @@ impl Vault {
             "catalog.db-shm",
             "tail.bin",
             "state.json",
+            crate::control_files::SIGNED_COPY,
         ] {
             let _ = std::fs::remove_file(dir.join(f));
         }
@@ -546,6 +604,7 @@ impl Vault {
                 "tail.bin",
                 "state.json",
                 "name",
+                crate::control_files::SIGNED_COPY,
             ] {
                 let _ = std::fs::remove_file(dir.join(f));
             }
@@ -583,6 +642,7 @@ impl Vault {
             tail_cache: None,
             lease: None,
             gate: None,
+            setting_up: false,
             hold: false,
             claim_writer: false,
             in_txn: false,
@@ -690,6 +750,9 @@ impl Vault {
     }
 
     pub(crate) async fn begin_write_checked(&mut self, allow_pending: bool) -> Result<()> {
+        if self.state.kit_pending && !self.setting_up {
+            return Err(Error::KitPending);
+        }
         self.acquire_lease().await?;
         if let SyncOutcome::LocalAheadReadOnly(v) = self.sync_down(false).await?
             && !allow_pending
@@ -1031,24 +1094,28 @@ impl Vault {
         Ok(out)
     }
 
-    /// Moves every file of this vault in the LockTight folder to the provider's trash, then
-    /// forgets the vault on this Mac. Only files whose names decode with this vault's keys, and
-    /// the config sealed to this vault's recovery kit, are touched: other vaults' files and the
-    /// user's own files stay. Until Drive empties its trash (30 days), restoring the files and
-    /// running `recover` with the recovery kit brings the vault back.
-    ///
-    /// Blobs and snapshots go first, then the config, then the lease, so an interrupted run
-    /// leaves a vault that `destroy` can finish (the local state is removed last).
-    pub async fn destroy(mut self, home: &Home) -> Result<DestroyReport> {
-        self.check_writer()?;
-        self.acquire_lease().await?;
+    /// This vault's files in the LockTight folder, for the person to review before
+    /// [`Vault::destroy`]: only files whose names decode with this vault's keys, and the settings
+    /// file sealed to its recovery kit.
+    pub async fn destroy_plan(&self) -> Result<Vec<ObjectInfo>> {
+        Ok(self
+            .own_objects()
+            .await?
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect())
+    }
+
+    /// Every object of this vault, in the order in which `destroy` removes them (0: blobs and
+    /// file lists, 1: settings, 2: the lease).
+    async fn own_objects(&self) -> Result<Vec<(u8, ObjectInfo)>> {
         let cfg = config_name(&self.config.recovery_public);
         let names = self.keys.names();
         let listed = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
         let mut ours: Vec<(u8, ObjectInfo)> = listed
             .into_iter()
             .filter_map(|o| {
-                let rank = if o.name == cfg {
+                let rank = if o.name == cfg || self.state.old_configs.contains(&o.name) {
                     1
                 } else {
                     match names.decode(&o.name)? {
@@ -1060,6 +1127,29 @@ impl Vault {
             })
             .collect();
         ours.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+        Ok(ours)
+    }
+
+    /// Moves the vault's files to the provider's trash, then forgets the vault on this Mac.
+    /// Other vaults' files and the user's own files are not touched. Until Drive empties its
+    /// trash (30 days), restoring the files and running `recover` with the recovery kit brings
+    /// the vault back.
+    ///
+    /// `approved` is the [`Vault::destroy_plan`] the person saw. Holding the lease, this looks
+    /// again: if another Mac has become the vault's writer, or the files are not exactly those
+    /// (the lease aside, which taking it writes), nothing is removed.
+    ///
+    /// Blobs and snapshots go first, then the config, then the lease, so an interrupted run
+    /// leaves a vault that `destroy` can finish (the local state is removed last).
+    pub async fn destroy(mut self, home: &Home, approved: &[ObjectInfo]) -> Result<DestroyReport> {
+        self.acquire_lease().await?;
+        let ours = match self.recheck_destroy(approved).await {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = self.release().await;
+                return Err(e);
+            }
+        };
 
         let lease = self.lease.take();
         let mut report = DestroyReport::default();
@@ -1094,6 +1184,37 @@ impl Vault {
         drop(self);
         home.forget_vault(&id)?;
         Ok(report)
+    }
+
+    async fn recheck_destroy(&mut self, approved: &[ObjectInfo]) -> Result<Vec<(u8, ObjectInfo)>> {
+        match self.sync_down(false).await {
+            // No readable file list: an earlier `destroy` was cut off, or the vault is damaged.
+            // Both can still be removed; this Mac's own copy says who writes.
+            Ok(_) | Err(Error::Rollback(_)) | Err(Error::Integrity(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.check_writer()?;
+        let ours = self.own_objects().await?;
+        let key = |o: &ObjectInfo| (o.id.clone(), o.name.clone(), o.size);
+        let lock = self.keys.names().lock();
+        let seen: std::collections::BTreeSet<_> = approved
+            .iter()
+            .filter(|o| o.name != lock)
+            .map(key)
+            .collect();
+        let now: std::collections::BTreeSet<_> = ours
+            .iter()
+            .filter(|(r, _)| *r < 2)
+            .map(|(_, o)| key(o))
+            .collect();
+        if seen != now {
+            return Err(Error::Invalid(
+                "the vault's files changed since you reviewed them, so nothing was removed. \
+                 Look at them again and repeat the deletion"
+                    .into(),
+            ));
+        }
+        Ok(ours)
     }
 
     /// This vault's blobs in the LockTight folder.
@@ -1132,34 +1253,44 @@ impl Vault {
             .collect())
     }
 
-    /// Reconcile the local catalog with the newest snapshot on the backend.
     pub(crate) async fn download_snapshot(&self, r: u64) -> Result<Vec<u8>> {
-        let snap_name = self.keys.names().snapshot(r);
-        let data = retry(&self.settings.retry, "download catalog", || {
-            self.backend.get_named(ObjectKind::Catalog, &snap_name)
-        })
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("catalog snapshot v{r}")))?;
-        let keys = self.keys.clone();
-        let damaged = |why: String| {
-            Error::Integrity(format!(
-                "catalog snapshot v{r} on storage is damaged ({why}). On a Mac that still has \
-                 this vault, `locktight check` and then `locktight repair` upload a fresh copy"
-            ))
-        };
-        let (info, sqlite) = tokio::task::spawn_blocking(move || decode_snapshot(&keys, &data))
-            .await
-            .map_err(|e| Error::Backend(e.to_string()))?
-            .map_err(|e| damaged(e.to_string()))?;
-        if info.version != r {
-            return Err(damaged(format!(
-                "the file contains version {}",
-                info.version
-            )));
-        }
-        Ok(sqlite)
+        Ok(self.fetch_snapshot(r).await?.1)
     }
 
+    /// Download snapshot `r`: the signed file as it is, and the catalog in it. `Integrity` means
+    /// that every copy of it was read and none verifies.
+    pub(crate) async fn fetch_snapshot(&self, r: u64) -> Result<(Bytes, Vec<u8>)> {
+        let snap_name = self.keys.names().snapshot(r);
+        let copies = retry(&self.settings.retry, "download catalog", || {
+            self.backend.get_copies(ObjectKind::Catalog, &snap_name)
+        })
+        .await?;
+        let mut why = None;
+        for (_, data) in copies {
+            let keys = self.keys.clone();
+            let (data, decoded) = tokio::task::spawn_blocking(move || {
+                let d = decode_snapshot(&keys, &data);
+                (data, d)
+            })
+            .await
+            .map_err(|e| Error::Backend(e.to_string()))?;
+            why = Some(match decoded {
+                Ok((info, sqlite)) if info.version == r => return Ok((data, sqlite)),
+                Ok((info, _)) => format!("the file contains version {}", info.version),
+                Err(e @ Error::NewerVersion(_)) => return Err(e),
+                Err(e) => e.to_string(),
+            });
+        }
+        let Some(why) = why else {
+            return Err(Error::NotFound(format!("catalog snapshot v{r}")));
+        };
+        Err(Error::Integrity(format!(
+            "catalog snapshot v{r} on storage is damaged ({why}). On a Mac that still has \
+             this vault, `locktight check` and then `locktight repair` upload a fresh copy"
+        )))
+    }
+
+    /// Reconcile the local catalog with the newest snapshot on the backend.
     pub async fn sync_down(&mut self, writable: bool) -> Result<SyncOutcome> {
         let remote = self.remote_versions().await?;
         let r = remote.last().copied().unwrap_or(0);
@@ -1167,9 +1298,10 @@ impl Vault {
         if r == l && r > 0 && self.state.uploaded_version < l {
             // Our commit v{l} was never confirmed as uploaded (crash between upload and state
             // save, or before the upload). Drive's v{l} is either ours or another Mac's.
-            let sqlite = self.download_snapshot(r).await?;
+            let (signed, sqlite) = self.fetch_snapshot(r).await?;
             let theirs = Catalog::meta_from_bytes(&sqlite, "commit_id")?;
             if theirs.is_some() && theirs == self.catalog.meta_get("commit_id")? {
+                self.keep_signed(r, &signed);
                 self.state.uploaded_version = l;
                 self.state.high_water = self.state.high_water.max(l);
                 self.save_state()?;
@@ -1178,7 +1310,7 @@ impl Vault {
             // Another Mac published first: our unpublished commit is discarded (its blobs are
             // unreferenced on Drive and are removed by the next `gc`).
             tracing::warn!("discarding unpublished local catalog v{l}: Drive has a different v{r}");
-            self.adopt_remote(&sqlite, r)?;
+            self.adopt_remote(&signed, &sqlite, r)?;
             return Ok(SyncOutcome::Downloaded(r));
         }
         if r > l {
@@ -1188,8 +1320,8 @@ impl Vault {
                     self.state.high_water
                 )));
             }
-            let sqlite = self.download_snapshot(r).await?;
-            self.adopt_remote(&sqlite, r)?;
+            let (signed, sqlite) = self.fetch_snapshot(r).await?;
+            self.adopt_remote(&signed, &sqlite, r)?;
             return Ok(SyncOutcome::Downloaded(r));
         }
         if r < l {
@@ -1205,21 +1337,33 @@ impl Vault {
                     "this Mac uploaded catalog v{l}, but {} holds no catalog for this vault at \
                      all: the LockTight folder may have been emptied, moved or deleted (check \
                      the Drive trash). Nothing was changed. If only the catalog is gone, \
-                     `locktight repair --catalog-from-mac` reviews publishing this Mac's copy",
+                     Restore File List (`locktight repair --catalog-from-mac`) reviews putting \
+                     this Mac's copy back",
                     self.backend.describe()
                 )));
             }
             return Err(Error::Rollback(format!(
                 "this Mac uploaded catalog v{l} but Drive's newest is v{r}; snapshots were removed \
-                 or rolled back. Nothing was changed. `locktight repair --catalog-from-mac` reviews \
-                 publishing this Mac's verified copy of v{l}"
+                 or rolled back. Nothing was changed. Restore File List (`locktight repair \
+                 --catalog-from-mac`) reviews putting this Mac's verified copy of v{l} back"
             )));
+        }
+        if r > 0 && self.state.signed_copy != Some(r) {
+            // From before this Mac kept it, or it could not be written. Opening does not depend
+            // on it: damage to storage's copy is for `check` to report.
+            match self.fetch_snapshot(r).await {
+                Ok((signed, _)) => {
+                    self.keep_signed(r, &signed);
+                    self.save_state()?;
+                }
+                Err(e) => tracing::warn!("keeping a copy of the published file list: {e}"),
+            }
         }
         Ok(SyncOutcome::UpToDate)
     }
 
     /// Replace the local catalog with a verified remote snapshot of version `r`.
-    fn adopt_remote(&mut self, sqlite: &[u8], r: u64) -> Result<()> {
+    fn adopt_remote(&mut self, signed: &[u8], sqlite: &[u8], r: u64) -> Result<()> {
         if Catalog::meta_from_bytes(sqlite, "vault_id")?.as_deref()
             != Some(&hex::encode(self.vault_id()))
         {
@@ -1237,6 +1381,7 @@ impl Vault {
             ));
         }
         self.replace_catalog(sqlite)?;
+        self.keep_signed(r, signed);
         self.state.uploaded_version = r;
         self.state.high_water = self.state.high_water.max(r);
         self.tail_cache = None;
@@ -1244,7 +1389,7 @@ impl Vault {
         self.keep_local_name()
     }
 
-    fn replace_catalog(&mut self, sqlite: &[u8]) -> Result<()> {
+    pub(crate) fn replace_catalog(&mut self, sqlite: &[u8]) -> Result<()> {
         let path = self.dir.join("catalog.db");
         let tmp = self.dir.join("catalog.db.download");
         // On disk for good before it takes the old one's place: a power cut or a full disk must
@@ -1330,16 +1475,7 @@ impl Vault {
                 "another Mac published catalog v{newest} concurrently"
             )));
         }
-        let sqlite = self.catalog.serialize()?;
-        let keys = self.keys.clone();
-        let parent = version.checked_sub(1).filter(|&p| p > 0);
-        let level = self.settings.zstd_level;
-        let (data, sig) = tokio::task::spawn_blocking(move || {
-            encode_snapshot(&keys, version, parent, now_unix(), &sqlite, level)
-        })
-        .await
-        .map_err(|e| Error::Backend(e.to_string()))??;
-        let data = Bytes::from(data);
+        let (data, sig) = self.sign_catalog(version).await?;
         let name = self.keys.names().snapshot(version);
         let id = retry(&self.settings.retry, "upload catalog", || {
             self.backend
@@ -1347,6 +1483,7 @@ impl Vault {
         })
         .await?;
         self.catalog.set_snapshot_uploaded(version, &sig, &id)?;
+        self.keep_signed(version, &data);
         self.state.uploaded_version = version;
         self.state.high_water = self.state.high_water.max(version);
         self.save_state()?;
@@ -1508,6 +1645,16 @@ impl Vault {
         Ok(())
     }
 
+    /// To read every byte from storage, for checks. The copy of the newest blob on this Mac says
+    /// nothing about the one on storage.
+    fn read_ctx_storage_only(&self) -> Result<ReadCtx> {
+        let mut ctx = self.read_ctx(None)?;
+        for b in Arc::make_mut(&mut ctx.blobs).values_mut() {
+            b.local = None;
+        }
+        Ok(ctx)
+    }
+
     /// Everything needed to read file data (blob locations, keys, backend), as of now.
     pub fn read_ctx(&self, extra_local: Option<([u8; 16], Arc<LocalBlob>)>) -> Result<ReadCtx> {
         let mut map = HashMap::new();
@@ -1632,9 +1779,24 @@ impl Vault {
         plan_put_files_in(&self.catalog, self.version(), items, label)
     }
 
+    /// Plan catalog changes and the files that go with them, to be published as one version. The
+    /// files are planned against the catalog as it is after `ops`.
+    pub fn plan_changes(
+        &mut self,
+        ops: Vec<CatalogOp>,
+        items: &[(PathBuf, String)],
+        label: &str,
+    ) -> Result<PutPlan> {
+        let after = self.catalog_copy()?;
+        after.apply_ops(&ops)?;
+        let mut plan = plan_put_files_in(&after, self.version(), items, label)?;
+        plan.ops = ops;
+        Ok(plan)
+    }
+
     /// Execute a confirmed put plan.
     pub async fn execute_put(&mut self, plan: PutPlan) -> Result<PutReport> {
-        if plan.changes.is_empty() {
+        if plan.changes.is_empty() && plan.ops.is_empty() {
             return Ok(PutReport {
                 version: self.version(),
                 left_out: plan.changes.left_out,
@@ -1703,6 +1865,7 @@ impl Vault {
                 key: i as u64,
                 source: PackSource::File {
                     path: plan.entries[i].local.clone(),
+                    reviewed: plan.entries[i].reviewed,
                 },
             })
             .collect();
@@ -1765,7 +1928,7 @@ impl Vault {
             (PutAction::Unchanged | PutAction::ExistingDir, _) => false,
             (_, kind) => !matches!(kind, EntryKind::File),
         });
-        if out.is_none() && !other_changes {
+        if out.is_none() && !other_changes && plan.ops.is_empty() {
             return Ok(PutReport {
                 version: self.version(),
                 left_out,
@@ -1814,7 +1977,9 @@ impl Vault {
         self.progress.set_phase("committing");
         self.txn_begin()?;
         let applied = self
-            .apply_put(&plan, out.as_ref(), old_tail.as_ref())
+            .catalog
+            .apply_ops(&plan.ops)
+            .and_then(|_| self.apply_put(&plan, out.as_ref(), old_tail.as_ref()))
             .and_then(|_| match &ptxn {
                 Some(t) if t.any_changes() => self.apply_parity(t, &uploaded, &new_ids),
                 _ => Ok(HashMap::new()),
@@ -2133,11 +2298,13 @@ impl Vault {
     }
 
     pub async fn mkdir(&mut self, path: &str) -> Result<()> {
-        if self.catalog.resolve(path)?.is_some() {
-            return Err(Error::Exists(path.to_string()));
-        }
-        self.simple_mutation(|c| c.mkdirs(path, now_unix()).map(|_| ()))
-            .await
+        self.simple_mutation(|c| {
+            if c.resolve(path)?.is_some() {
+                return Err(Error::Exists(path.to_string()));
+            }
+            c.mkdirs(path, now_unix()).map(|_| ())
+        })
+        .await
     }
 
     /// Apply catalog-only operations (folders, moves, soft deletes) in order, in one commit.
@@ -2155,27 +2322,49 @@ impl Vault {
     }
 
     /// Rename or move within the vault (catalog only; no data is rewritten).
+    ///
+    /// What moves and where to is worked out again after the newest file list has arrived, while
+    /// no other Mac can change it. If the same words now mean another file or folder than before,
+    /// nothing moves.
     pub async fn mv(&mut self, src: &str, dst: &str) -> Result<String> {
-        let n = self.catalog.resolve_required(src)?;
+        let meant = Self::plan_mv(&self.catalog, src, dst).ok();
+        let mut moved = None;
+        self.simple_mutation(|c| {
+            let now = Self::plan_mv(c, src, dst)?;
+            if meant.is_some_and(|m| m != now) {
+                return Err(Error::Invalid(format!(
+                    "the vault changed on another Mac, and {src} or {dst} is something else now. \
+                     Nothing was moved; look again"
+                )));
+            }
+            let (node, parent, name) = &now;
+            c.rename(*node, *parent, name)?;
+            moved = Some(c.path_of(*node)?);
+            Ok(())
+        })
+        .await?;
+        moved.ok_or_else(|| Error::Invalid("nothing was moved".into()))
+    }
+
+    /// What `mv` means in this file list: the item, its new folder and its new name.
+    fn plan_mv(c: &Catalog, src: &str, dst: &str) -> Result<(i64, i64, String)> {
+        let n = c.resolve_required(src)?;
         if n.parent_id.is_none() {
             return Err(Error::Invalid("cannot move the root".into()));
         }
-        let (new_parent, new_name) = match self.catalog.resolve(dst)? {
+        let (new_parent, new_name) = match c.resolve(dst)? {
             Some(d) if d.is_dir() => (d.node_id, n.name.clone()),
             Some(_) => return Err(Error::Exists(format!("{dst} already exists"))),
             None => {
                 let (pp, nm) = parent_of(dst);
-                let p = self
-                    .catalog
-                    .resolve(&pp)?
-                    .ok_or_else(|| Error::NotFound(pp.clone()))?;
+                let p = c.resolve(&pp)?.ok_or_else(|| Error::NotFound(pp.clone()))?;
                 if !p.is_dir() {
                     return Err(Error::Invalid(format!("{pp} is not a folder")));
                 }
                 (p.node_id, nm)
             }
         };
-        if self.catalog.child(new_parent, &new_name)?.is_some() {
+        if c.child(new_parent, &new_name)?.is_some() {
             return Err(Error::Exists(format!(
                 "{new_name} already exists in the destination"
             )));
@@ -2186,12 +2375,20 @@ impl Vault {
             if id == n.node_id {
                 return Err(Error::Invalid("cannot move a folder into itself".into()));
             }
-            cur = self.catalog.node(id)?.and_then(|x| x.parent_id);
+            cur = c.node(id)?.and_then(|x| x.parent_id);
         }
-        let nid = n.node_id;
-        self.simple_mutation(move |c| c.rename(nid, new_parent, &new_name))
-            .await?;
-        self.catalog.path_of(nid)
+        Ok((n.node_id, new_parent, new_name))
+    }
+
+    /// A change to an empty vault's settings, which its recovery kit does not have to wait for.
+    pub(crate) async fn settings_change(
+        &mut self,
+        f: impl FnOnce(&Catalog) -> Result<()>,
+    ) -> Result<()> {
+        self.setting_up = true;
+        let r = self.simple_mutation(f).await;
+        self.setting_up = false;
+        r
     }
 
     pub(crate) async fn simple_mutation(
@@ -2490,7 +2687,6 @@ impl Vault {
             .map(|p| p.to_string())
             .collect();
         if full {
-            self.ensure_tail_cache().await?;
             let mut files = Vec::new();
             let mut paths = HashMap::new();
             for (path, n) in self.catalog.subtree(ROOT_ID, false)? {
@@ -2499,7 +2695,7 @@ impl Vault {
                     files.push(self.read_file_of(&n)?);
                 }
             }
-            let ctx = self.read_ctx(None)?;
+            let ctx = self.read_ctx_storage_only()?;
             let sink = crate::reader::verify_files(&ctx, files).await?;
             rep.files_verified = sink.ok.len() as u64;
             rep.files_corrupt = sink.bad.iter().map(|k| paths[k].clone()).collect();
@@ -2612,6 +2808,9 @@ fn resolve_put(
                     }
                     Err(err) => return Err(err),
                 };
+                if let Some(r) = &mut e.reviewed {
+                    r.sha512 = Some(new_sha);
+                }
                 if n.size_bytes == e.size && n.sha512.as_deref() == Some(&new_sha[..]) {
                     if attrs_differ(&e, n.node_id)? {
                         PutAction::UpdateAttrs { node: n.node_id }
@@ -2674,6 +2873,7 @@ fn resolve_put(
         entries,
         changes,
         strict,
+        ops: Vec::new(),
     })
 }
 
@@ -2725,6 +2925,10 @@ impl Scan {
             mode: md.mode(),
             attrs: found.attrs,
             action: PutAction::Add,
+            reviewed: ft.is_file().then(|| crate::stable::Reviewed {
+                stamp: md.into(),
+                sha512: None,
+            }),
         });
         Ok(true)
     }

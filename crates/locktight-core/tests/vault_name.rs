@@ -57,6 +57,7 @@ async fn a_name_follows_the_vault_and_stays_encrypted() {
     )
     .await
     .unwrap();
+    a.accept_unconfirmed_kit().unwrap();
     assert_eq!(a.name().unwrap(), None);
     a.set_name(&format!("  {NAME} ")).await.unwrap();
     assert_eq!(a.name().unwrap().as_deref(), Some(NAME));

@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 pub struct FaultState {
     transient_rate: Mutex<f64>,
     fail_put_kind: Mutex<Option<ObjectKind>>,
+    fail_blobs: std::sync::atomic::AtomicBool,
+    damage_created: std::sync::atomic::AtomicBool,
     rng: Mutex<u64>,
     crash_after: AtomicI64,
     pub injected: AtomicU64,
@@ -51,6 +53,8 @@ impl FaultyBackend {
             state: Arc::new(FaultState {
                 transient_rate: Mutex::new(transient_rate),
                 fail_put_kind: Mutex::new(None),
+                fail_blobs: Default::default(),
+                damage_created: Default::default(),
                 rng: Mutex::new(seed | 1),
                 crash_after: AtomicI64::new(i64::MAX),
                 injected: AtomicU64::new(0),
@@ -69,6 +73,16 @@ impl FaultyBackend {
     /// a crash between the local commit and publishing the snapshot.
     pub fn set_fail_put_kind(&self, kind: Option<ObjectKind>) {
         *self.state.fail_put_kind.lock().unwrap() = kind;
+    }
+
+    /// Make every new blob upload fail permanently, while everything else works.
+    pub fn set_fail_blobs(&self, on: bool) {
+        self.state.fail_blobs.store(on, Ordering::SeqCst);
+    }
+
+    /// Damage every object made by `create_named` on its way to storage.
+    pub fn set_damage_created(&self, on: bool) {
+        self.state.damage_created.store(on, Ordering::SeqCst);
     }
 
     /// Calls left before the simulated crash (for measuring how many calls an operation makes).
@@ -106,11 +120,33 @@ impl Backend for FaultyBackend {
         self.state.gate("get_named")?;
         self.inner.get_named(kind, name).await
     }
+    async fn create_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        if *self.state.fail_put_kind.lock().unwrap() == Some(kind) {
+            return Err(Error::Backend(format!(
+                "simulated crash before uploading {name}"
+            )));
+        }
+        self.state.gate("create_named")?;
+        let mut data = data;
+        if self.state.damage_created.load(Ordering::SeqCst) {
+            let mut b = data.to_vec();
+            b[100] ^= 1;
+            data = b.into();
+        }
+        self.inner.create_named(kind, name, data).await
+    }
+    async fn get_copies(&self, kind: ObjectKind, name: &str) -> Result<Vec<(String, Bytes)>> {
+        self.state.gate("get_copies")?;
+        self.inner.get_copies(kind, name).await
+    }
     async fn list(&self) -> Result<Vec<ObjectInfo>> {
         self.state.gate("list")?;
         self.inner.list().await
     }
     async fn begin_blob(&self, blob_id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
+        if self.state.fail_blobs.load(Ordering::SeqCst) {
+            return Err(Error::Backend("simulated failure of a blob upload".into()));
+        }
         self.state.gate("begin_blob")?;
         let inner = self.inner.begin_blob(blob_id, total).await?;
         Ok(Box::new(FaultyUpload {

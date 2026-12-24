@@ -2101,6 +2101,37 @@ impl Backup {
         }
     }
 
+    /// What the damage found by this run cost the older version `v`: files that only it had. The
+    /// rest was written again from this Mac, or is whole in the new version.
+    fn lost_in(&self, v: &VersionRow, rep: &RunReport) -> Result<Option<String>> {
+        let damaged: HashSet<&String> = rep.damaged_blobs.iter().collect();
+        let bad: HashSet<i64> = (self.db.pieces()?.into_values())
+            .filter(|p| p.segs.iter().any(|s| damaged.contains(&s.0)))
+            .map(|p| p.id)
+            .collect();
+        let new: HashSet<String> = (self.db.files(rep.version)?.into_iter())
+            .map(|f| f.sha512)
+            .collect();
+        let lost: Vec<String> = (self.db.files(v.version)?.into_iter())
+            .filter(|f| f.ext.iter().any(|e| bad.contains(&e.0)) && !new.contains(&f.sha512))
+            .map(|f| f.path)
+            .collect();
+        if lost.is_empty() {
+            return Ok(None);
+        }
+        let more = match lost.len() {
+            0..=3 => String::new(),
+            n => format!(" and {} more", n - 3),
+        };
+        Ok(Some(format!(
+            "damaged on the backup and no longer on this Mac as they were: {} file(s) of the \
+             backup made {} ({}{more}). The new backup is complete",
+            lost.len(),
+            key::local_date(v.created_at),
+            lost.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        )))
+    }
+
     async fn retire(
         &mut self,
         remote_versions: &BTreeMap<u64, ObjectInfo>,
@@ -2147,6 +2178,13 @@ impl Backup {
             }
         }
         rep.versions_kept = keep.iter().rev().copied().collect();
+        if !rep.damaged_blobs.is_empty() {
+            for v in versions.iter().filter(|v| v.version != rep.version) {
+                if keep.contains(&v.version) {
+                    rep.warnings.extend(self.lost_in(v, rep)?);
+                }
+            }
+        }
 
         let mut used_pieces = HashSet::new();
         for v in &keep {

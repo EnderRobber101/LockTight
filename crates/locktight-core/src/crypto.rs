@@ -1,6 +1,7 @@
 //! Cryptographic primitives for LockTight (suite v1).
 //!
-//! * Master key: 256-bit CSPRNG secret held in `mlock`ed memory and zeroized on drop.
+//! * Master key: 256-bit CSPRNG secret, zeroized on drop, in memory that macOS is asked to keep
+//!   out of swap (best effort, see [`SecretKey32`]).
 //! * Subkeys: HKDF-SHA-512 with fixed protocol labels.
 //! * Bulk encryption: AES-256-GCM over 64 KiB frames (see [`FrameCipher`]).
 //! * Key wrapping / recovery: hybrid ML-KEM-1024 + X25519 ([`HybridKemSecret`], [`hybrid_seal`]).
@@ -21,6 +22,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
+/// The algorithms that `what` was made with are the ones this build has. Checked before anything
+/// is opened, so that a vault from a newer LockTight is never mistaken for a wrong passphrase.
+pub fn check_suite(what: &str, suite: u16) -> Result<()> {
+    match suite {
+        SUITE_V1 => Ok(()),
+        n => Err(Error::Crypto(format!(
+            "{what} uses encryption that this LockTight does not know (suite {n}). Update LockTight"
+        ))),
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Randomness and secret key storage
 // ------------------------------------------------------------------------------------------------
@@ -36,9 +48,23 @@ pub fn random_array<const N: usize>() -> [u8; N] {
     b
 }
 
-/// A 256-bit secret pinned in RAM with `mlock` (best effort) and zeroized on drop.
+/// A 256-bit secret, zeroized on drop.
+///
+/// Its memory is locked with `mlock`, so that macOS does not write it to the swap file. That is
+/// best effort: macOS can refuse (its limit on locked memory), which is counted
+/// ([`unlocked_secrets`]) and logged once; the key is used all the same. Values that the
+/// algorithms compute from a key (AES round keys, the ML-KEM and ML-DSA private keys) are wiped
+/// after use, but not locked. macOS encrypts its swap file.
 pub struct SecretKey32 {
     inner: Box<[u8; 32]>,
+    locked: bool,
+}
+
+static UNLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many secrets of this process macOS refused to lock into memory.
+pub fn unlocked_secrets() -> u64 {
+    UNLOCKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl SecretKey32 {
@@ -54,13 +80,32 @@ impl SecretKey32 {
         s
     }
 
+    /// From a decrypted buffer, with no copy in between; `None` if it is not 32 bytes.
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        let mut s = Self::zeroed();
+        if bytes.len() != s.inner.len() {
+            return None;
+        }
+        s.inner.copy_from_slice(bytes);
+        Some(s)
+    }
+
     fn zeroed() -> Self {
         let inner = Box::new([0u8; 32]);
         // SAFETY: the box is a valid 32-byte allocation that lives as long as `self`.
-        unsafe {
-            libc::mlock(inner.as_ptr() as *const libc::c_void, 32);
+        let locked = unsafe { libc::mlock(inner.as_ptr().cast(), inner.len()) } == 0;
+        if !locked && UNLOCKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                "macOS did not lock a key's memory ({}); it could reach the encrypted swap file",
+                std::io::Error::last_os_error()
+            );
         }
-        SecretKey32 { inner }
+        SecretKey32 { inner, locked }
+    }
+
+    /// Whether macOS keeps this secret out of the swap file.
+    pub fn is_locked(&self) -> bool {
+        self.locked
     }
 
     pub fn expose(&self) -> &[u8; 32] {
@@ -71,9 +116,13 @@ impl SecretKey32 {
 impl Drop for SecretKey32 {
     fn drop(&mut self) {
         self.inner.zeroize();
-        // SAFETY: same allocation that was locked in `zeroed`.
-        unsafe {
-            libc::munlock(self.inner.as_ptr() as *const libc::c_void, 32);
+        // macOS counts the locks of a memory page: this gives back ours only, so another secret
+        // on the same page stays locked. One that was never taken must not be given back.
+        if self.locked {
+            // SAFETY: same allocation that was locked in `zeroed`.
+            unsafe {
+                libc::munlock(self.inner.as_ptr().cast(), self.inner.len());
+            }
         }
     }
 }
@@ -410,14 +459,14 @@ pub fn hybrid_seal(
         ml_kem::Key::<ml_kem::EncapsulationKey<MlKem1024>>::try_from(&recipient.mlkem_ek[..])
             .map_err(|_| Error::Crypto("bad ML-KEM-1024 public key length".into()))?;
     let ek = ml_kem::EncapsulationKey::<MlKem1024>::new(&ek_arr).map_err(crypto_err)?;
-    let (ct, ss_mlkem) = ek.encapsulate();
+    let (ct, mut ss_mlkem) = ek.encapsulate();
 
     let x_pk_bytes: [u8; 32] = recipient
         .x25519_pk
         .as_slice()
         .try_into()
         .map_err(|_| Error::Crypto("bad X25519 public key length".into()))?;
-    let eph = x25519_dalek::StaticSecret::from(random_array::<32>());
+    let eph = x25519_dalek::StaticSecret::from(*Zeroizing::new(random_array::<32>()));
     let eph_pub = x25519_dalek::PublicKey::from(&eph);
     let ss_x = eph.diffie_hellman(&x25519_dalek::PublicKey::from(x_pk_bytes));
     if !ss_x.was_contributory() {
@@ -434,6 +483,7 @@ pub fn hybrid_seal(
         recipient,
         aad,
     );
+    ss_mlkem.as_mut_slice().zeroize();
     Ok(HybridEnvelope {
         suite: SUITE_V1,
         mlkem_ct: ct.to_vec(),
@@ -447,15 +497,10 @@ pub fn hybrid_open(
     env: &HybridEnvelope,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if env.suite != SUITE_V1 {
-        return Err(Error::Crypto(format!(
-            "unsupported crypto suite {}",
-            env.suite
-        )));
-    }
+    check_suite("this sealed key", env.suite)?;
     let ct = ml_kem::Ciphertext::<MlKem1024>::try_from(&env.mlkem_ct[..])
         .map_err(|_| Error::Crypto("bad ML-KEM-1024 ciphertext length".into()))?;
-    let ss_mlkem = secret.mlkem.decapsulate(&ct);
+    let mut ss_mlkem = secret.mlkem.decapsulate(&ct);
     let eph: [u8; 32] = env
         .x25519_eph
         .as_slice()
@@ -472,6 +517,7 @@ pub fn hybrid_open(
         &secret.public(),
         aad,
     );
+    ss_mlkem.as_mut_slice().zeroize();
     open_once(&kek, aad, &env.sealed)
 }
 
@@ -586,11 +632,9 @@ impl RecoverySeed {
         let m = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &normalized)
             .map_err(|e| Error::BadRecoveryKit(e.to_string()))?;
         let entropy = Zeroizing::new(m.to_entropy());
-        let arr: [u8; 32] = entropy
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::BadRecoveryKit("expected 24 words".into()))?;
-        Ok(RecoverySeed(SecretKey32::from_bytes(&arr)))
+        SecretKey32::from_slice(&entropy)
+            .map(RecoverySeed)
+            .ok_or_else(|| Error::BadRecoveryKit("expected 24 words".into()))
     }
 
     pub fn to_words(&self) -> Zeroizing<String> {
@@ -738,6 +782,57 @@ mod tests {
             .unwrap();
         assert_eq!(a.expose(), b.expose());
         assert_ne!(a.expose(), c.expose());
+    }
+
+    /// Every type that holds a private key wipes itself. This does not compile if a library loses
+    /// that (or its `zeroize` feature is turned off).
+    #[test]
+    fn private_keys_wipe_themselves() {
+        fn wipes<T: zeroize::ZeroizeOnDrop>() {}
+        wipes::<ml_dsa::SigningKey<MlDsa87>>();
+        wipes::<ml_dsa::ExpandedSigningKey<MlDsa87>>();
+        wipes::<ml_kem::DecapsulationKey<MlKem1024>>();
+        wipes::<ed25519_dalek::SigningKey>();
+        wipes::<x25519_dalek::StaticSecret>();
+        wipes::<x25519_dalek::SharedSecret>();
+        wipes::<Aes256Gcm>();
+        wipes::<Sha512>();
+    }
+
+    /// And it really happens: the bytes of the keys are gone from where they were.
+    #[test]
+    fn dropped_signing_keys_leave_nothing_behind() {
+        /// The bytes of a value where it lives, before and after it is dropped.
+        fn around_drop<T>(value: T) -> (Vec<u8>, Vec<u8>) {
+            let mut place = Box::new(std::mem::MaybeUninit::<T>::zeroed());
+            place.write(value);
+            let look = |p: *const T| -> Vec<u8> {
+                // SAFETY: reads the bytes of an allocation of this size that is still ours, one
+                // by one and volatile, so the compiler cannot assume what they are.
+                (0..std::mem::size_of::<T>())
+                    .map(|i| unsafe { std::ptr::read_volatile(p.cast::<u8>().add(i)) })
+                    .collect()
+            };
+            let before = look(place.as_ptr());
+            // SAFETY: it was written above and is not used as a value again.
+            unsafe { std::ptr::drop_in_place(place.as_mut_ptr()) };
+            (before, look(place.as_ptr()))
+        }
+
+        let seed = [0x5Cu8; 32];
+        let has = |b: &[u8]| b.windows(32).any(|w| w == seed);
+        let (before, after) = around_drop(ed25519_dalek::SigningKey::from_bytes(&seed));
+        assert!(has(&before) && !has(&after));
+
+        // ML-DSA-87: 23 secret polynomials of 256 numbers (4 bytes each), kept in two forms, and
+        // a 32-byte key. What may stay is public (the matrix A, rho and tr).
+        let secret = 2 * 23 * 256 * 4 + 32;
+        let zeros = |b: &[u8]| b.iter().filter(|&&x| x == 0).count();
+        #[allow(deprecated)]
+        let key = ml_dsa::ExpandedSigningKey::<MlDsa87>::from_seed(&[0xA7u8; 32].into());
+        let (before, after) = around_drop(key);
+        assert!(zeros(&before) < secret, "{}", zeros(&before));
+        assert!(zeros(&after) >= secret, "{}", zeros(&after));
     }
 
     #[test]

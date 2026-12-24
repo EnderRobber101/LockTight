@@ -4,6 +4,8 @@
 //! written (`--yes` skips the prompt for scripting; the diff is always printed).
 
 mod backup_cmd;
+#[cfg(feature = "test-tools")]
+mod test_tools;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
@@ -12,7 +14,7 @@ use locktight_core::backend::drive::{
     login_interactive,
 };
 use locktight_core::backend::local::LocalBackend;
-use locktight_core::backend::{Backend, BackendSpec, DynBackend, ObjectInfo};
+use locktight_core::backend::{Backend, BackendSpec, DynBackend};
 use locktight_core::catalog::NodeType;
 use locktight_core::check::{CheckOptions, CheckOutcome, CheckReport};
 use locktight_core::consts::{APP_NAME, PRODUCTION_BLOB_SIZE};
@@ -23,7 +25,7 @@ use locktight_core::preflight::{ChangeSet, fmt_bytes};
 use locktight_core::progress::Progress;
 use locktight_core::vault::{Settings, SyncOutcome, Vault, new_vault_id};
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -86,6 +88,17 @@ enum UploadCmd {
     Stop,
 }
 
+/// Say where files really go when the chosen folder is reached through a link.
+pub(crate) fn note_link(dest: &Path) {
+    if let Some(real) = locktight_core::safe_write::behind_link(dest) {
+        eprintln!(
+            "Note: {} is reached through a link. The files go to {}",
+            dest.display(),
+            real.display()
+        );
+    }
+}
+
 /// Items whose names this disk sees as the same as another's.
 pub(crate) fn print_renamed(renamed: &[locktight_core::preflight::Rename]) {
     if !renamed.is_empty() {
@@ -125,6 +138,15 @@ enum Cmd {
         /// A name for the vault (encrypted on Drive, shown on your Macs)
         #[arg(long)]
         name: Option<String>,
+        /// For tests: take files at once, although nobody has shown that they have the recovery
+        /// words. A vault whose words are lost opens on no other Mac
+        #[arg(long, hide = true)]
+        no_kit_check: bool,
+    },
+    /// The recovery kit of a new vault, which takes no files until its kit is confirmed
+    Kit {
+        #[command(subcommand)]
+        cmd: KitCmd,
     },
     /// Set up this Mac from the 24-word recovery kit
     Recover {
@@ -160,10 +182,11 @@ enum Cmd {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Test tool (only in builds with `--features test-tools`): damage one object on a backend,
-    /// for live repair tests. Actions: list (name, size, id), account (the signed-in Google
-    /// account's permission id), flip, randfill, truncate, remove (to the trash), copy (NAME
-    /// gets OTHER's bytes), swap.
+    /// Test tool (only in builds with `--features test-tools`): damage one object that this test
+    /// run created, for live repair tests (see test_tools.rs). Actions: list (name, size, id),
+    /// mine (the same, only this run's objects), account (the signed-in Google account's
+    /// permission id), flip, randfill, truncate, remove (to the trash), copy (NAME gets OTHER's
+    /// bytes), swap, drop-folder (trash the empty test folder).
     #[cfg(feature = "test-tools")]
     #[command(hide = true)]
     TestDamage {
@@ -176,10 +199,6 @@ enum Cmd {
         /// Byte to flip one bit of (flip)
         #[arg(long, default_value_t = 300_000)]
         offset: u64,
-        /// A file of object ids (one per line) this run created: every object an action reads
-        /// or writes must be in it. Required on Google Drive.
-        #[arg(long)]
-        only_ids: Option<PathBuf>,
     },
     /// Stage a new file of SIZE random bytes at the top of the vault, as if Finder had written
     /// it, without mounting (tests the app's automatic upload). The vault must not be mounted.
@@ -285,10 +304,13 @@ enum Cmd {
     Repair {
         #[command(flatten)]
         confirm: ConfirmArgs,
-        /// The current catalog on storage is missing or damaged: publish this Mac's last
-        /// verified copy instead (shows its version and date and checks storage first)
+        /// The current catalog on storage is missing or damaged: put this Mac's last verified
+        /// copy back (shows its version and date and checks storage first)
         #[arg(long)]
         catalog_from_mac: bool,
+        /// With --catalog-from-mac --yes: only if the preview that gave this token still holds
+        #[arg(long, requires = "catalog_from_mac")]
+        token: Option<u64>,
     },
     /// Finish an upload or clean-up that an interruption left (shows what will be published
     /// or removed first). Opening and syncing never do this on their own.
@@ -368,6 +390,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UploadCmd,
     },
+    /// Keep what is left of a Finder edit that was cut off, so it can be uploaded (`changes` lists
+    /// them; to go back to the vault's version, use `discard`)
+    KeepIncomplete { path: String },
     /// Throw away changes made in Finder that are not uploaded yet
     Discard {
         /// Only this item (and everything below it); default: everything
@@ -455,6 +480,26 @@ enum DriveCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum KitCmd {
+    /// Finish setting up: show that you have the 24 words
+    Confirm {
+        /// Read them from the recovery kit text file instead of typing them
+        #[arg(long, value_name = "FILE")]
+        kit_file: Option<PathBuf>,
+    },
+    /// New words, when the setup was cut off before the kit was confirmed. The earlier words
+    /// open nothing any more
+    New {
+        /// Also save the recovery kit as a text file (never replaces a file)
+        #[arg(long, value_name = "FILE")]
+        save_kit: Option<PathBuf>,
+        /// Allow --save-kit inside a cloud-synced folder
+        #[arg(long)]
+        allow_synced: bool,
+    },
+}
+
 #[derive(Args, Clone)]
 struct ConfirmArgs {
     /// Skip the confirmation prompt (the Pre-Flight Diff is still printed)
@@ -505,12 +550,29 @@ fn main() {
             }
             std::process::exit(SIGNED_OUT_EXIT);
         }
+        if matches!(
+            e.downcast_ref::<locktight_core::error::Error>(),
+            Some(locktight_core::error::Error::Rollback(_))
+        ) {
+            std::process::exit(FILE_LIST_LOST_EXIT);
+        }
+        if matches!(
+            e.downcast_ref::<locktight_core::error::Error>(),
+            Some(locktight_core::error::Error::KitPending)
+        ) {
+            std::process::exit(KIT_PENDING_EXIT);
+        }
         std::process::exit(1);
     }
 }
 
 /// The exit code when Google refused this Mac's sign-in. The app then offers to sign in.
 const SIGNED_OUT_EXIT: i32 = 3;
+/// The exit code when storage lost the vault's newest file list, or went back to an older one.
+/// The app then offers Restore File List.
+const FILE_LIST_LOST_EXIT: i32 = 4;
+/// The exit code when the vault takes no files yet because its recovery kit was never confirmed.
+const KIT_PENDING_EXIT: i32 = 5;
 
 fn settings(p: &PerfArgs) -> Settings {
     Settings {
@@ -767,7 +829,7 @@ fn drive_endpoints() -> DriveEndpoints {
 /// The refresh token lives in the login Keychain. Test builds may keep it in a file instead.
 fn token_store() -> TokenStore {
     #[cfg(feature = "test-tools")]
-    if let Ok(p) = std::env::var("LOCKTIGHT_TOKEN_FILE") {
+    if let Some(p) = std::env::var_os("LOCKTIGHT_TOKEN_FILE").filter(|p| !p.is_empty()) {
         return TokenStore::File(PathBuf::from(p));
     }
     TokenStore::Keychain
@@ -808,103 +870,19 @@ fn drive_layout_cache(home: &Home) -> std::path::PathBuf {
     home.drive_dir().join("folder.json")
 }
 
-#[cfg(feature = "test-tools")]
-async fn test_damage(
-    b: DynBackend,
-    action: &str,
-    name: Option<&str>,
-    other: Option<&str>,
-    offset: u64,
-    allowed: Option<&std::collections::HashSet<String>>,
-) -> Result<()> {
-    use locktight_core::backend::ObjectKind;
-    // The listing is data from storage: it only picks objects by exact name, and every object
-    // touched must be one this test created.
-    let listing = b.list().await?;
-    if action == "list" {
-        for o in &listing {
-            println!("{} {} {}", o.name, o.size, o.id);
-        }
-        return Ok(());
-    }
-    let find = |n: Option<&str>| -> Result<ObjectInfo> {
-        let n = n.ok_or_else(|| anyhow!("{action} needs an object name"))?;
-        let mut hits = listing.iter().filter(|o| o.name == n);
-        let o = hits
-            .next()
-            .cloned()
-            .ok_or_else(|| anyhow!("no object named {n}"))?;
-        anyhow::ensure!(
-            hits.next().is_none(),
-            "more than one object is named {n}; refusing"
-        );
-        if let Some(a) = allowed {
-            anyhow::ensure!(
-                a.contains(&o.id),
-                "{n} was not created by this test run; refusing to touch it"
-            );
-        }
-        Ok(o)
-    };
-    let a = find(name)?;
-    let read = |o: ObjectInfo| {
-        let b = b.clone();
-        async move { b.read_range(&o.id, 0, o.size).await.map(|d| d.to_vec()) }
-    };
-    let write = |n: String, d: Vec<u8>| {
-        let b = b.clone();
-        async move { b.put_named(ObjectKind::Blob, &n, d.into()).await }
-    };
-    match action {
-        "flip" => {
-            let mut d = read(a.clone()).await?;
-            let i = usize::try_from(offset)?;
-            anyhow::ensure!(
-                i < d.len(),
-                "offset {offset} is past the end ({} bytes)",
-                d.len()
-            );
-            d[i] ^= 1;
-            write(a.name, d).await?;
-        }
-        "randfill" => {
-            let mut d = Vec::with_capacity(a.size as usize);
-            while (d.len() as u64) < a.size {
-                d.extend_from_slice(&locktight_core::crypto::random_array::<4096>());
-            }
-            d.truncate(a.size as usize);
-            write(a.name, d).await?;
-        }
-        "truncate" => {
-            let mut d = read(a.clone()).await?;
-            d.truncate(d.len() / 2);
-            write(a.name, d).await?;
-        }
-        "remove" => b.trash(&a.id).await?,
-        "copy" => {
-            let d = read(find(other)?).await?;
-            write(a.name, d).await?;
-        }
-        "swap" => {
-            let o = find(other)?;
-            let (da, db) = (read(a.clone()).await?, read(o.clone()).await?);
-            write(a.name, db).await?;
-            write(o.name, da).await?;
-        }
-        _ => bail!("unknown action {action}"),
-    }
-    println!("done: {action} {}", name.unwrap_or_default());
-    Ok(())
-}
-
 fn make_backend(home: &Home, spec: &BackendSpec, s: &Settings) -> Result<DynBackend> {
-    Ok(match spec {
+    let b: DynBackend = match spec {
         BackendSpec::Local { path } => Arc::new(LocalBackend::new(path)),
         BackendSpec::Drive => Arc::new(drive_backend(home, s)?),
-    })
+    };
+    #[cfg(feature = "test-tools")]
+    let b = test_tools::recorded(b);
+    Ok(b)
 }
 
 fn drive_backend(home: &Home, s: &Settings) -> Result<DriveBackend> {
+    #[cfg(feature = "test-tools")]
+    test_tools::check_sign_in_source()?;
     let client = load_oauth_client(home)?;
     let refresh = token_store()
         .load(&client.client_id)?
@@ -920,32 +898,70 @@ fn drive_with(
     client: OAuthClient,
     refresh: String,
 ) -> Result<DriveBackend> {
+    #[cfg(feature = "test-tools")]
+    test_tools::check_sign_in_source()?;
     let http = http_client()?;
     let tokens = TokenProvider::new(http.clone(), drive_endpoints(), client, refresh);
     let tokens = Arc::new(tokens.with_store(token_store()));
-    Ok(DriveBackend::new(
+    let d = DriveBackend::new(
         http,
         tokens,
         drive_endpoints(),
         Some(drive_layout_cache(home)),
         s.retry,
-    ))
+    );
+    #[cfg(feature = "test-tools")]
+    let d = match test_tools::drive_folder()? {
+        Some(f) => d.with_folder(&f),
+        None => d,
+    };
+    Ok(d)
+}
+
+/// The key that Touch ID guards, if the app gave it.
+fn quick_key() -> Result<Option<locktight_core::crypto::SecretKey32>> {
+    let Some(k) = secret("QUICK_KEY") else {
+        return Ok(None);
+    };
+    let mut b = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(k.trim(), &mut b[..])
+        .map_err(|_| anyhow!("the quick-unlock key must be 64 hex digits"))?;
+    Ok(Some(locktight_core::crypto::SecretKey32::from_bytes(&b)))
 }
 
 async fn open_vault(cli: &Cli, home: &Home) -> Result<Vault> {
     let (id, entry) = home.select_vault(cli.vault.as_deref())?;
     let s = settings(&cli.perf);
     let backend = make_backend(home, &entry.backend, &s)?;
-    if let Some(k) = secret("QUICK_KEY") {
-        let mut b = Zeroizing::new([0u8; 32]);
-        hex::decode_to_slice(k.trim(), &mut b[..])
-            .map_err(|_| anyhow!("the quick-unlock key must be 64 hex digits"))?;
-        let key = locktight_core::crypto::SecretKey32::from_bytes(&b);
+    if let Some(key) = quick_key()? {
         return Ok(Vault::unlock_quick(home, id, backend, &key, s).await?);
     }
     let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
     let v = Vault::unlock(home, id, backend, pw.as_bytes(), s).await?;
     Ok(v)
+}
+
+/// Open the vault only to put its lost catalog back.
+fn open_for_catalog_recovery(
+    cli: &Cli,
+    home: &Home,
+) -> Result<locktight_core::writer::CatalogRecovery> {
+    use locktight_core::writer::{CatalogRecovery, UnlockWith};
+    let (id, entry) = home.select_vault(cli.vault.as_deref())?;
+    let s = settings(&cli.perf);
+    let backend = make_backend(home, &entry.backend, &s)?;
+    if let Some(k) = quick_key()? {
+        return Ok(CatalogRecovery::open(
+            home,
+            id,
+            backend,
+            UnlockWith::QuickKey(&k),
+            s,
+        )?);
+    }
+    let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
+    let key = UnlockWith::Passphrase(pw.as_bytes());
+    Ok(CatalogRecovery::open(home, id, backend, key, s)?)
 }
 
 /// The mount as run by the Mac app: JSON events on stdout, and lock (unmount and exit) when
@@ -1100,6 +1116,115 @@ fn fmt_time(ts: i64) -> String {
             tm.tm_min
         )
     }
+}
+
+/// Whether a recovery kit file can go there, before anything is created.
+fn check_kit_place(p: &Path, allow_synced: bool) -> Result<()> {
+    if p.exists() {
+        bail!("{} already exists; choose another name", p.display());
+    }
+    let dir = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !dir.is_dir() {
+        bail!("the folder {} does not exist", dir.display());
+    }
+    if !allow_synced && let Some(service) = locktight_core::backup::key::synced_location(&dir) {
+        bail!(
+            "{} syncs to {service}: the recovery kit would go online. Choose another folder, or pass --allow-synced.",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// The 24 words: from a kit file, from the app, or typed.
+fn recovery_words(kit_file: Option<&Path>) -> Result<Zeroizing<String>> {
+    if let Some(p) = kit_file {
+        let text = Zeroizing::new(
+            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
+        );
+        return Ok(locktight_core::kit::words_from_text(&text)?);
+    }
+    match secret("RECOVERY_WORDS") {
+        Some(w) => Ok(w),
+        None => ask_secret("Enter the 24 recovery words (separated by spaces): "),
+    }
+}
+
+/// Give the person the recovery kit of a new vault, and make sure that they have it. The vault
+/// takes files only once that is shown: by the saved file, read back, or by typing three words.
+/// The Mac app and scripts do it with `kit confirm`.
+async fn hand_over_kit(
+    cli: &Cli,
+    v: &mut Vault,
+    words: &str,
+    save_kit: Option<&Path>,
+) -> Result<()> {
+    let id = v.vault_id();
+    let kit = locktight_core::kit::kit_text(
+        words,
+        &locktight_core_hex(&id),
+        locktight_core::catalog::now_unix(),
+    );
+    if let Some(p) = save_kit {
+        if let Err(e) = locktight_core::kit::write_private_file(p, &kit) {
+            // Nobody has seen the words, and they are not kept anywhere.
+            bail!(
+                "the recovery kit could not be saved ({e}). The vault takes no files until it has \
+                 one. Make a new one with `locktight kit new --save-kit FILE`"
+            );
+        }
+        v.confirm_recovery_kit(&recovery_words(Some(p))?).await?;
+        eprintln!(
+            "Recovery kit saved to {}. Move it to a USB drive, or print it and delete it.",
+            p.display()
+        );
+    }
+    if cli.json {
+        // For the Mac app, which shows, prints and saves the kit; the words are written only to
+        // this pipe, never to a file unless --save-kit asked for one.
+        println!(
+            "{}",
+            serde_json::json!({
+                "vault_id": locktight_core_hex(&id),
+                "words": words,
+                "kit_text": kit.to_string(),
+                "version": v.version(),
+                "kit_pending": v.kit_pending(),
+            })
+        );
+        return Ok(());
+    }
+    print_recovery_kit(words, &id);
+    if !v.kit_pending() {
+        return Ok(());
+    }
+    if !interactive() {
+        println!("The vault takes files once you run `locktight kit confirm` with these words.");
+        return Ok(());
+    }
+    let list: Vec<&str> = words.split(' ').collect();
+    eprintln!("Write the words down. Then type three of them, to be sure you have them.");
+    for i in locktight_core::kit::positions_to_ask() {
+        loop {
+            eprint!("Word {}: ", i + 1);
+            let mut s = Zeroizing::new(String::new());
+            if std::io::stdin().read_line(&mut s)? == 0 {
+                bail!("not confirmed. Run `locktight kit confirm`, or `locktight kit new`");
+            }
+            if s.trim().eq_ignore_ascii_case(list[i]) {
+                break;
+            }
+            eprintln!(
+                "That is not word {}. Look at your copy and try again.",
+                i + 1
+            );
+        }
+    }
+    v.confirm_recovery_kit(words).await?;
+    Ok(())
 }
 
 fn print_recovery_kit(words: &str, vault_id: &[u8; 16]) {
@@ -1328,29 +1453,13 @@ async fn run(cli: Cli) -> Result<()> {
             save_kit,
             allow_synced,
             name,
+            no_kit_check,
         } => {
             let (pk, pm) = parse_parity(parity)?;
             let name = locktight_core::vault_name::clean(name.as_deref().unwrap_or_default())?;
             // Check where the kit file goes before creating anything.
             if let Some(p) = save_kit {
-                if p.exists() {
-                    bail!("{} already exists; choose another name", p.display());
-                }
-                let dir = match p.parent() {
-                    Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-                    _ => PathBuf::from("."),
-                };
-                if !dir.is_dir() {
-                    bail!("the folder {} does not exist", dir.display());
-                }
-                if !allow_synced
-                    && let Some(service) = locktight_core::backup::key::synced_location(&dir)
-                {
-                    bail!(
-                        "{} syncs to {service}: the recovery kit would go online. Choose another folder, or pass --allow-synced.",
-                        dir.display()
-                    );
-                }
+                check_kit_place(p, *allow_synced)?;
             }
             let spec = BackendSpec::parse(backend)?;
             let size = parse_size(blob_size)?;
@@ -1391,45 +1500,41 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("note: the vault was created without its name ({e}). Name it later.");
             }
-            let words = seed.to_words();
-            let kit = locktight_core::kit::kit_text(
-                &words,
-                &locktight_core_hex(&v.vault_id()),
-                locktight_core::catalog::now_unix(),
-            );
-            if let Some(p) = save_kit {
-                locktight_core::kit::write_private_file(p, &kit)?;
-                eprintln!(
-                    "Recovery kit saved to {}. Move it to a USB drive, or print it and delete it.",
-                    p.display()
-                );
+            if *no_kit_check {
+                v.accept_unconfirmed_kit()?;
             }
-            if cli.json {
-                // For the Mac app, which shows, prints and saves the kit; the words are written
-                // only to this pipe, never to a file unless --save-kit asked for one.
+            hand_over_kit(&cli, &mut v, &seed.to_words(), save_kit.as_deref()).await?;
+            if !cli.json {
                 println!(
-                    "{}",
-                    serde_json::json!({
-                        "vault_id": locktight_core_hex(&v.vault_id()),
-                        "words": words.to_string(),
-                        "kit_text": kit.to_string(),
-                        "version": v.version(),
-                    })
+                    "Vault {} created (catalog v{}).",
+                    locktight_core_hex(&v.vault_id()),
+                    v.version()
                 );
-                return Ok(());
             }
-            print_recovery_kit(&seed.to_words(), &v.vault_id());
-            if interactive() {
-                eprint!("Press Enter once the recovery kit is written down… ");
-                let mut s = String::new();
-                std::io::stdin().read_line(&mut s)?;
-            }
-            println!(
-                "Vault {} created (catalog v{}).",
-                locktight_core_hex(&v.vault_id()),
-                v.version()
-            );
         }
+        Cmd::Kit { cmd } => match cmd {
+            KitCmd::Confirm { kit_file } => {
+                let words = recovery_words(kit_file.as_deref())?;
+                let mut v = open_vault(&cli, &home).await?;
+                v.confirm_recovery_kit(&words).await?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "confirmed": true }));
+                } else {
+                    println!("The recovery kit opens this vault. The vault is ready for files.");
+                }
+            }
+            KitCmd::New {
+                save_kit,
+                allow_synced,
+            } => {
+                if let Some(p) = save_kit {
+                    check_kit_place(p, *allow_synced)?;
+                }
+                let mut v = open_vault(&cli, &home).await?;
+                let seed = v.new_recovery_kit().await?;
+                hand_over_kit(&cli, &mut v, &seed.to_words(), save_kit.as_deref()).await?;
+            }
+        },
         Cmd::Recover {
             backend,
             kdf_memory_mib,
@@ -1439,17 +1544,7 @@ async fn run(cli: Cli) -> Result<()> {
             let s = settings(&cli.perf);
             // The recovery words identify the vault; no vault id is needed.
             let b = make_backend(&home, &spec, &s)?;
-            let words = if let Some(p) = kit_file {
-                let text = Zeroizing::new(
-                    std::fs::read_to_string(p)
-                        .with_context(|| format!("reading {}", p.display()))?,
-                );
-                Zeroizing::new(locktight_core::kit::words_from_text(&text)?.to_string())
-            } else if let Some(w) = secret("RECOVERY_WORDS") {
-                w
-            } else {
-                ask_secret("Enter the 24 recovery words (separated by spaces): ")?
-            };
+            let words = recovery_words(kit_file.as_deref())?;
             let pw = new_passphrase(true)?;
             let v = Vault::recover(
                 &home,
@@ -1667,6 +1762,7 @@ async fn run(cli: Cli) -> Result<()> {
                         serde_json::json!({
                             "id": id,
                             "name": dir.as_deref().and_then(locktight_core::vault_name::local),
+                            "kit_pending": dir.as_deref().is_some_and(Vault::kit_pending_in),
                             "backend": e.backend.display().to_string(),
                             "created_at": e.created_at,
                             "default": c.default_vault.as_deref() == Some(id.as_str()),
@@ -1709,39 +1805,22 @@ async fn run(cli: Cli) -> Result<()> {
             name,
             other,
             offset,
-            only_ids,
         } => {
             let spec = BackendSpec::parse(backend)?;
-            if action == "account" {
-                let d = drive_backend(&home, &settings(&cli.perf))?;
-                println!("{}", d.account_id().await?.unwrap_or_default());
-                return Ok(());
-            }
-            let allowed = match only_ids {
-                Some(p) => Some(
-                    std::fs::read_to_string(p)?
-                        .lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect::<std::collections::HashSet<_>>(),
-                ),
-                None if matches!(spec, BackendSpec::Drive) && action != "list" => {
-                    bail!(
-                        "on Google Drive, pass --only-ids with the ids of objects this test created"
-                    )
-                }
-                None => None,
+            let set = settings(&cli.perf);
+            let drive = match spec {
+                BackendSpec::Drive => Some(drive_backend(&home, &set)?),
+                _ => None,
             };
-            let b = make_backend(&home, &spec, &settings(&cli.perf))?;
-            test_damage(
-                b,
-                action,
-                name.as_deref(),
-                other.as_deref(),
-                *offset,
-                allowed.as_ref(),
-            )
-            .await?;
+            match (action.as_str(), &drive) {
+                ("account", Some(d)) => println!("{}", test_tools::account(d).await?),
+                ("drop-folder", Some(d)) => test_tools::drop_folder(d).await?,
+                _ => {
+                    let b = make_backend(&home, &spec, &set)?;
+                    let (name, other) = (name.as_deref(), other.as_deref());
+                    test_tools::damage(drive.as_ref(), b, action, name, other, *offset).await?;
+                }
+            }
         }
         #[cfg(feature = "test-tools")]
         Cmd::TestStage { name, size } => {
@@ -1762,13 +1841,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Destroy { yes } => {
             let (_, entry) = home.select_vault(cli.vault.as_deref())?;
             let v = open_vault(&cli, &home).await?;
-            let ours: Vec<ObjectInfo> = v
-                .inspect_remote()
-                .await?
-                .into_iter()
-                .filter(|(_, what)| what.is_some())
-                .map(|(o, _)| o)
-                .collect();
+            let ours = v.destroy_plan().await?;
             let bytes: u64 = ours.iter().map(|o| o.size).sum();
             let drive = matches!(entry.backend, BackendSpec::Drive);
             println!(
@@ -1787,7 +1860,7 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             if *yes || confirm("Move this vault to the trash?")? {
-                let r = v.destroy(&home).await?;
+                let r = v.destroy(&home, &ours).await?;
                 println!(
                     "Moved {} files ({}) to the trash. The vault is no longer on this Mac.",
                     r.files,
@@ -1999,6 +2072,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Get { path, dest, force } => {
+            note_link(dest);
             let mut v = open_vault(&cli, &home).await?;
             let p = v.progress.clone();
             let t = Instant::now();
@@ -2210,15 +2284,33 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Repair {
             confirm: c,
             catalog_from_mac: true,
+            token,
         } => {
-            let mut v = open_vault(&cli, &home).await?;
-            let plan = v.plan_catalog_recovery().await?;
+            // An ordinary unlock refuses in exactly this situation.
+            let mut v = open_for_catalog_recovery(&cli, &home)?;
+            let plan = v.plan().await?;
+            if cli.json {
+                let v2 = match (c.yes, token) {
+                    (false, _) => None,
+                    (true, Some(t)) => Some(v.publish(*t).await?),
+                    (true, None) => bail!("--yes with --json needs the preview's --token"),
+                };
+                let mut out = serde_json::to_value(&plan)?;
+                out["published"] = serde_json::to_value(v2)?;
+                println!("{out}");
+                return Ok(());
+            }
             println!(
-                "This Mac's copy   v{}{}",
+                "This Mac's copy   v{}{}, {}",
                 plan.local_version,
                 match plan.local_created {
                     Some(t) => format!(", made {}", fmt_time(t)),
                     None => String::new(),
+                },
+                if plan.signed_copy {
+                    "the signed file as it was published"
+                } else {
+                    "to be signed again"
                 }
             );
             println!(
@@ -2238,7 +2330,16 @@ async fn run(cli: Cli) -> Result<()> {
                     ""
                 }
             );
-            println!("Missing blobs    {}", plan.missing_blobs);
+            println!(
+                "Missing files    {} blob(s), {} parity",
+                plan.missing_blobs, plan.missing_parity
+            );
+            for f in plan.affected_files.iter().take(c.diff_lines) {
+                println!("  needs a missing blob: {f}");
+            }
+            if plan.affected_files.len() > c.diff_lines {
+                println!("  … and {} more", plan.affected_files.len() - c.diff_lines);
+            }
             if !plan.allowed {
                 bail!("{}", plan.reason);
             }
@@ -2252,14 +2353,17 @@ async fn run(cli: Cli) -> Result<()> {
                     bail!("refusing to proceed without confirmation (pass --yes in scripts)");
                 }
                 if !confirm(&format!(
-                    "Publish this Mac's catalog v{}?",
+                    "Put this Mac's catalog v{} back?",
                     plan.local_version
                 ))? {
                     return Ok(());
                 }
             }
-            let v2 = v.recover_catalog_from_local(plan.token).await?;
-            println!("Published catalog v{v2} from this Mac.");
+            let v2 = v.publish(token.unwrap_or(plan.token)).await?;
+            println!("Catalog v{v2} is back, from this Mac.");
+            if plan.missing_blobs + plan.missing_parity > 0 {
+                println!("Run `locktight repair` to rebuild what is missing.");
+            }
         }
         Cmd::Resume { confirm: c } => {
             let mut v = open_vault(&cli, &home).await?;
@@ -2378,6 +2482,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Repair {
             confirm: c,
             catalog_from_mac: false,
+            token: _,
         } => {
             let mut v = open_vault(&cli, &home).await?;
             let plan = v.plan_repair().await?;
@@ -2485,6 +2590,9 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             let v = open_vault(&cli, &home).await?;
+            if v.kit_pending() {
+                return Err(locktight_core::Error::KitPending.into());
+            }
             // This command runs for hours. It needs the vault's keys, not the passphrase.
             forget_secrets();
             let opts = MountOptions {
@@ -2595,6 +2703,15 @@ async fn run(cli: Cli) -> Result<()> {
             };
             mount_request(&cli, &home, req).await?;
             println!("{done}");
+        }
+        Cmd::KeepIncomplete { path } => {
+            use locktight_mount::control::Request;
+            let r =
+                mount_request(&cli, &home, Request::KeepIncomplete { path: path.clone() }).await?;
+            println!(
+                "Kept what is left of {path} ({}). `locktight commit` uploads it.",
+                fmt_bytes(r["bytes"].as_u64().unwrap_or(0))
+            );
         }
         Cmd::Discard { path, yes } => {
             use locktight_mount::control::Request;

@@ -8,7 +8,7 @@
 
 use crate::data::{PageId, Store};
 use crate::ino::{Ino, OVERLAY_BASE, ZIP_BASE};
-use crate::stage::{Kind, Overlay, Row};
+use crate::stage::{Kind, LOST_SHORT, Overlay, Row};
 use crate::zip::{self, Directory, Inflater, ZipIndex};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, NodeRow, NodeType, ROOT_ID};
@@ -35,7 +35,7 @@ fn normalize(p: &str) -> String {
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Suffix of the virtual folder shown next to each `.zip` file.
@@ -209,6 +209,8 @@ impl View {
 /// Catalog copy + overlay + aliases, behind one lock.
 pub struct State {
     pub cat: Catalog,
+    /// Goes up when `cat` is replaced: what was looked up before may be somewhere else now.
+    generation: u64,
     pub ov: Overlay,
     /// node id -> file id the client knows it by (after a commit re-created it).
     n2i: HashMap<i64, u64>,
@@ -249,6 +251,7 @@ impl State {
     pub fn new(cat: Catalog, ov: Overlay) -> State {
         State {
             cat,
+            generation: 0,
             ov,
             n2i: HashMap::new(),
             i2n: HashMap::new(),
@@ -257,6 +260,37 @@ impl State {
             epoch: (0, 0),
             tags: RefCell::new(TagCache::default()),
         }
+    }
+
+    /// Store a row, with the identity of the catalog items it refers to.
+    pub fn put(&mut self, r: Row) -> Result<u64> {
+        for k in [r.key, r.parent] {
+            self.note_uid(k)?;
+        }
+        self.ov.put(r)
+    }
+
+    /// Remember which item number `key` means now. Rows are brought in line with the catalog
+    /// whenever it changes (`reconcile`), so what the catalog says is right for them.
+    pub fn note_uid(&mut self, key: u64) -> Result<()> {
+        if key < OVERLAY_BASE {
+            let uid = self.cat.uid_of(key as i64)?;
+            self.ov.set_base_uid(key, uid)?;
+        }
+        Ok(())
+    }
+
+    /// Is number `key` still the live item that a row meant by it?
+    fn same_item(&self, key: u64) -> Result<bool> {
+        let live = self
+            .cat
+            .node(key as i64)?
+            .is_some_and(|n| n.deleted_at.is_none());
+        Ok(live
+            && match self.ov.base_uid(key) {
+                Some(was) => self.cat.uid_of(key as i64)? == Some(was),
+                None => true, // from before identities were kept
+            })
     }
 
     // ---- Finder tags and other extended attributes ------------------------------------------
@@ -356,11 +390,12 @@ impl State {
         };
         let mut r = MountFs::new_row(self, dir, name, Kind::File, 0o644)?;
         let data = attrs.to_apple_double();
+        self.ov.will_change(r.key)?;
         std::fs::write(self.ov.data_path(r.key), &data)?;
         r.size = data.len() as u64;
         r.mtime = v.mtime();
         let key = r.key;
-        self.ov.put(r)?;
+        self.put(r)?;
         self.ov.set_tag_base(key, &attrs)?;
         Ok(Some(key))
     }
@@ -394,6 +429,7 @@ impl State {
                     continue;
                 }
                 let data = vault.to_apple_double();
+                self.ov.will_change(r.key)?;
                 std::fs::write(self.ov.data_path(r.key), &data)?;
                 self.ov.touch(r.key, data.len() as u64, now());
             }
@@ -429,6 +465,16 @@ impl State {
 
     pub fn canon(&self, ino: u64) -> u64 {
         self.i2n.get(&ino).map(|&n| n as u64).unwrap_or(ino)
+    }
+
+    /// The same, for something that will be changed. An item gets another key when its upload
+    /// ends, so a key is good only while the state stays locked: after the lock was let go, ask
+    /// again.
+    fn key(&self, ino: u64) -> std::result::Result<u64, nfsstat3> {
+        if ino >= ZIP_BASE {
+            return Err(nfsstat3::NFS3ERR_ROFS);
+        }
+        Ok(self.canon(ino))
     }
 
     /// Remember that catalog node `node` is what the client knows as `ino`.
@@ -586,6 +632,7 @@ impl State {
     /// folder's time so the client re-reads listings.
     pub fn set_catalog(&mut self, cat: Catalog, changed_remotely: bool) {
         self.cat = cat;
+        self.generation += 1;
         self.chunks.clear();
         let mut c = self.tags.borrow_mut();
         c.vault = None;
@@ -611,15 +658,26 @@ impl State {
     /// and rows left without a parent move to the top folder.
     pub fn reconcile(&mut self) -> Result<Vec<String>> {
         let mut notes = Vec::new();
-        let base: Vec<Row> = self.ov.rows().filter(|r| r.is_base()).cloned().collect();
+        let gone: Vec<u64> = self
+            .ov
+            .referenced()
+            .into_iter()
+            .map(|k| Ok((k, self.same_item(k)?)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(k, same)| (!same).then_some(k))
+            .collect();
+        // A removed item's number may already be another item's: nothing here may touch that one.
+        for k in &gone {
+            self.ov.set_cleared(*k, false)?;
+        }
+        let base: Vec<Row> = self
+            .ov
+            .rows()
+            .filter(|r| gone.contains(&r.key))
+            .cloned()
+            .collect();
         for r in base {
-            let alive = self
-                .cat
-                .node(r.key as i64)?
-                .is_some_and(|n| n.deleted_at.is_none());
-            if alive {
-                continue;
-            }
             if r.deleted || (!r.staged && r.kind != Kind::Dir) {
                 self.ov.remove(r.key, false)?;
             } else {
@@ -631,10 +689,12 @@ impl State {
                 self.ov.rekey(r.key, k)?;
             }
         }
+        // A folder changed here got a new number above, and what is in it went along. For the rest,
+        // the folder is gone.
         let orphans: Vec<Row> = self
             .ov
             .rows()
-            .filter(|r| !r.deleted && self.view(r.parent).is_none())
+            .filter(|r| !r.deleted && (self.view(r.parent).is_none() || gone.contains(&r.parent)))
             .cloned()
             .collect();
         for mut r in orphans {
@@ -653,8 +713,12 @@ impl State {
                 "{base}: its folder is gone; moved to the top as {}",
                 r.name
             ));
-            self.ov.put(r)?;
+            self.put(r)?;
         }
+        for k in self.ov.referenced() {
+            self.note_uid(k)?;
+        }
+        self.ov.prune_base_uids()?;
         Ok(notes)
     }
 }
@@ -672,14 +736,22 @@ pub struct MountFs {
     session_key: [u8; 32],
     mount_window: AtomicBool,
     pub zip_folders: AtomicBool,
-    /// The running commit has recorded its renames, moves and deletions.
-    pub first_step_done: AtomicBool,
     zips: Mutex<HashMap<i64, Arc<ZipIndex>>>,
     zip_pos: Mutex<HashMap<(i64, u32), ZipEntryPos>>,
     inflaters: Mutex<HashMap<(i64, u32), Inflater>>,
     locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     fds: Mutex<HashMap<u64, Arc<File>>>,
+    /// Where staged contents are (known without the state's lock).
+    data_dir: std::path::PathBuf,
+    /// Held shared while a write changes a staged file and its row, and alone while a file is
+    /// resized or the changes are captured for an upload: so a write is in the captured version
+    /// as a whole or not at all, and never lands in a file that was just uploaded and removed.
+    /// Taken before the state's lock, and never held across a wait.
+    writes: RwLock<()>,
     prefetched: Mutex<(HashSet<i64>, HashSet<i64>)>,
+    /// A job runs that moves files to other blobs and deletes the old ones (Clean Up, repair).
+    /// The new places are known here when it ends.
+    pub moving_data: AtomicBool,
     /// When a file was last refused for lack of room (0: not since there was room).
     refused_at: AtomicI64,
     /// Tests pretend this much is free (`u64::MAX`: ask the disk).
@@ -689,7 +761,10 @@ pub struct MountFs {
 impl MountFs {
     pub fn new(st: State, store: Arc<Store>, uid: u32, gid: u32) -> MountFs {
         let session_key: [u8; 32] = random_array();
+        let data_dir = st.ov.dir().join("data");
         MountFs {
+            data_dir,
+            writes: RwLock::new(()),
             st: Mutex::new(st),
             store,
             uid,
@@ -698,13 +773,13 @@ impl MountFs {
             session_key,
             mount_window: AtomicBool::new(false),
             zip_folders: AtomicBool::new(true),
-            first_step_done: AtomicBool::new(false),
             zips: Mutex::new(HashMap::new()),
             zip_pos: Mutex::new(HashMap::new()),
             inflaters: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             fds: Mutex::new(HashMap::new()),
             prefetched: Mutex::new((HashSet::new(), HashSet::new())),
+            moving_data: AtomicBool::new(false),
             refused_at: AtomicI64::new(0),
             pretend_free: AtomicU64::new(u64::MAX),
         }
@@ -798,17 +873,21 @@ impl MountFs {
         self.fds.lock().unwrap().clear();
     }
 
+    /// Stop changes to staged files while they are captured for an upload.
+    pub fn hold_writes(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.writes.write().unwrap()
+    }
+
+    /// The open staged file. It must exist: a missing one is an error, never an empty file. Takes
+    /// no other lock, so it can be used with the state locked.
     fn fd(&self, key: u64) -> std::result::Result<Arc<File>, nfsstat3> {
         if let Some(f) = self.fds.lock().unwrap().get(&key) {
             return Ok(f.clone());
         }
-        let path = self.st.lock().unwrap().ov.data_path(key);
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
+            .open(self.data_dir.join(key.to_string()))
             .map_err(|e| disk_err("open staged file", e))?;
         let f = Arc::new(f);
         let mut fds = self.fds.lock().unwrap();
@@ -898,15 +977,17 @@ impl MountFs {
         }
     }
 
-    /// Canonical key for a client file id (zip ids are not accepted here).
-    fn key(&self, ino: u64) -> std::result::Result<u64, nfsstat3> {
-        if ino >= ZIP_BASE {
-            return Err(nfsstat3::NFS3ERR_ROFS);
-        }
-        Ok(self.st.lock().unwrap().canon(ino))
-    }
-
     // ------------------------------------------------------------------- base file reads
+
+    /// Why a catalog file could not be read, for the client. While its data is being moved, the
+    /// client asks again later.
+    fn read_err(&self, what: &str, e: Error) -> nfsstat3 {
+        if matches!(e, Error::NotFound(_)) && self.moving_data.load(Ordering::SeqCst) {
+            tracing::info!("{what}: {e}; its data is being moved");
+            return nfsstat3::NFS3ERR_JUKEBOX;
+        }
+        io_err(what, e)
+    }
 
     /// Read a catalog file's bytes.
     async fn read_node(
@@ -916,15 +997,22 @@ impl MountFs {
         off: u64,
         len: u32,
     ) -> Result<(Vec<u8>, bool)> {
-        let (chunks, size) = {
-            let mut st = self.st.lock().unwrap();
-            let n = st
-                .cat
-                .node(node)?
-                .ok_or_else(|| Error::NotFound(format!("node {node}")))?;
-            (st.chunks(node)?, n.size_bytes)
-        };
-        self.store.read(file_key, &chunks, size, off, len).await
+        loop {
+            let (chunks, size, generation) = {
+                let mut st = self.st.lock().unwrap();
+                let n = st
+                    .cat
+                    .node(node)?
+                    .ok_or_else(|| Error::NotFound(format!("node {node}")))?;
+                (st.chunks(node)?, n.size_bytes, st.generation)
+            };
+            let r = self.store.read(file_key, &chunks, size, off, len).await;
+            // The vault changed while it was read: its data may be somewhere else now.
+            if r.is_err() && self.st.lock().unwrap().generation != generation {
+                continue;
+            }
+            return r;
+        }
     }
 
     /// After a file was read to its end, fetch the next files of its folder in the background.
@@ -980,12 +1068,16 @@ impl MountFs {
     }
 
     /// Download a catalog file into the staging area so it can be modified (copy-on-write).
-    async fn materialize(&self, key: u64) -> std::result::Result<(), nfsstat3> {
+    async fn materialize(&self, id: fileid3) -> std::result::Result<(), nfsstat3> {
+        let key = self.st.lock().unwrap().key(id)?;
         let lock = self.lock_for(key);
         let _g = lock.lock().await;
-        let (node, sha, size, chunks, path) = {
+        let (node, sha, size, chunks, path, generation) = {
             let mut st = self.st.lock().unwrap();
-            let v = st.view(key).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            if st.key(id)? != key {
+                return Ok(()); // an upload ended while waiting: the caller looks again
+            }
+            let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
             let Some(node) = v.base_data() else {
                 return Ok(()); // already staged
             };
@@ -1001,6 +1093,7 @@ impl MountFs {
                 n.size_bytes,
                 chunks,
                 st.ov.data_path(key),
+                st.generation,
             )
         };
         self.check_room(size, size)?;
@@ -1010,11 +1103,16 @@ impl MountFs {
         let mut h = Sha512::new();
         let mut off = 0u64;
         while off < size {
-            let (buf, _) = self
+            let r = self
                 .store
                 .read(key, &chunks, size, off, 4 * 1024 * 1024)
-                .await
-                .map_err(|e| io_err("download for editing", e))?;
+                .await;
+            let buf = match r {
+                Ok((buf, _)) => buf,
+                // The vault changed meanwhile: the caller looks again.
+                Err(_) if self.st.lock().unwrap().generation != generation => return Ok(()),
+                Err(e) => return Err(self.read_err("download for editing", e)),
+            };
             if buf.is_empty() {
                 return Err(io_err("download for editing", "unexpected end of file"));
             }
@@ -1032,13 +1130,17 @@ impl MountFs {
             ));
         }
         drop(f);
+        let mut st = self.st.lock().unwrap();
+        if st.key(id)? != key || st.view(key).and_then(|v| v.base_data()) != Some(node) {
+            return Ok(()); // it changed during the download: the caller looks again
+        }
+        st.ov.will_change(key).map_err(|e| nfs_err(&e))?;
         std::fs::rename(&tmp, &path).map_err(|e| disk_err("staging", e))?;
         part.0 = None;
-        let mut st = self.st.lock().unwrap();
         let mut r = st.row_of(key).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         r.staged = true;
         r.size = size;
-        st.ov.put(r).map_err(|e| nfs_err(&e))?;
+        st.put(r).map_err(|e| nfs_err(&e))?;
         Ok(())
     }
 
@@ -1309,6 +1411,7 @@ impl MountFs {
             st.ov.remove(key, false).map_err(|e| nfs_err(&e))?;
             if let Some(x) = untagged {
                 st.ov.set_cleared(x, true).map_err(|e| nfs_err(&e))?;
+                st.note_uid(x).map_err(|e| nfs_err(&e))?;
             }
             return Ok(());
         }
@@ -1318,22 +1421,32 @@ impl MountFs {
         }
         r.staged = false;
         r.deleted = true;
-        st.ov.put(r).map_err(|e| nfs_err(&e))?;
+        st.ov.clear_incomplete(key).map_err(|e| nfs_err(&e))?;
+        st.put(r).map_err(|e| nfs_err(&e))?;
         Ok(())
     }
 
+    /// Called with writes held and the state locked.
     fn set_size(
         &self,
         st: &mut State,
         r: &mut Row,
         size: u64,
     ) -> std::result::Result<(), nfsstat3> {
-        if !r.staged {
-            if size != 0 {
-                // Uploaded in this very moment, so it is no longer staged: the client asks again.
-                return Err(nfsstat3::NFS3ERR_JUKEBOX);
-            }
+        let incomplete = st.ov.incomplete().contains_key(&r.key);
+        if incomplete && size != 0 {
+            return Err(io_err("resize", "the staged file is incomplete"));
+        }
+        if !r.staged && size != 0 {
+            // Uploaded in this very moment, so it is no longer staged: the client asks again.
+            return Err(nfsstat3::NFS3ERR_JUKEBOX);
+        }
+        st.ov.will_change(r.key).map_err(|e| nfs_err(&e))?;
+        if !r.staged || incomplete {
+            // Emptied on purpose, usually by an app that writes the whole file again.
+            self.drop_fd(r.key);
             File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
+            st.ov.clear_incomplete(r.key).map_err(|e| nfs_err(&e))?;
             r.staged = true;
         } else {
             self.fd(r.key)?
@@ -1510,22 +1623,49 @@ impl MountFs {
         if let Ino::Zip { node, entry } = Ino::from_u64(id) {
             return self.zip_read(node, entry, offset, count).await;
         }
-        let (key, v) = {
-            let st = self.st.lock().unwrap();
-            let key = st.canon(id);
-            (key, st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?)
-        };
-        match v.kind() {
-            Kind::Dir => return Err(nfsstat3::NFS3ERR_ISDIR),
-            Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
-            Kind::File => {}
+        loop {
+            let (key, v) = {
+                let st = self.st.lock().unwrap();
+                let key = st.canon(id);
+                if let Some(why) = st.ov.incomplete().get(&key) {
+                    return Err(io_err("read staged file", why));
+                }
+                (key, st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?)
+            };
+            match v.kind() {
+                Kind::Dir => return Err(nfsstat3::NFS3ERR_ISDIR),
+                Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
+                Kind::File => {}
+            }
+            let r = self.read_view(id, key, &v, offset, count).await;
+            if r.is_err() {
+                // When its upload ended meanwhile, the contents are somewhere else now.
+                let st = self.st.lock().unwrap();
+                let now = st.canon(id);
+                let base = st.view(now).and_then(|v| v.base_data());
+                if now != key || base != v.base_data() {
+                    continue;
+                }
+            }
+            return r;
         }
+    }
+
+    /// Read a file from where `v` says that its contents are.
+    async fn read_view(
+        &self,
+        id: fileid3,
+        key: u64,
+        v: &View,
+        offset: u64,
+        count: u32,
+    ) -> std::result::Result<(Vec<u8>, bool), nfsstat3> {
         match v.base_data() {
             Some(node) => {
                 let r = self
                     .read_node(node, id, offset, count)
                     .await
-                    .map_err(|e| io_err("read", e))?;
+                    .map_err(|e| self.read_err("read", e))?;
                 if r.1 {
                     self.folder_prefetch(node);
                 }
@@ -1545,7 +1685,13 @@ impl MountFs {
                         .read_at(&mut buf[got..], offset + got as u64)
                         .map_err(|e| io_err("read staged file", e))?;
                     if k == 0 {
-                        break; // file shorter than recorded: zeros
+                        // Shorter than recorded: truncated in this very moment, or damaged.
+                        let now = self.st.lock().unwrap().view(key).map_or(0, |v| v.size());
+                        if now == size {
+                            return Err(io_err("read staged file", LOST_SHORT));
+                        }
+                        buf.truncate(got);
+                        return Ok((buf, true));
                     }
                     got += k;
                 }
@@ -1560,38 +1706,137 @@ impl MountFs {
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<fattr3, nfsstat3> {
-        let key = self.key(id)?;
-        loop {
-            let need = {
-                let st = self.st.lock().unwrap();
-                let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
-                if v.kind() != Kind::File {
-                    return Err(nfsstat3::NFS3ERR_ISDIR);
-                }
-                v.base_data().is_some()
-            };
-            if !need {
-                break;
-            }
-            self.materialize(key).await?;
-        }
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(nfsstat3::NFS3ERR_FBIG)?;
-        let f = self.fd(key)?;
-        let m = f.metadata().map_err(|e| disk_err("staged file", e))?;
-        // Writing over what is already on disk takes no more room.
-        let in_place = end <= m.len() && m.blocks() * 512 >= m.len();
-        if !in_place {
-            self.check_room(data.len() as u64, m.len().max(end))?;
+        loop {
+            {
+                let _shared = self.writes.read().unwrap();
+                let (key, staged) = {
+                    let mut st = self.st.lock().unwrap();
+                    let key = st.key(id)?;
+                    let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
+                    if v.kind() != Kind::File {
+                        return Err(nfsstat3::NFS3ERR_ISDIR);
+                    }
+                    if let Some(why) = st.ov.incomplete().get(&key) {
+                        return Err(io_err("write staged file", why));
+                    }
+                    let staged = v.base_data().is_none();
+                    if staged {
+                        st.ov.will_change(key).map_err(|e| nfs_err(&e))?;
+                    }
+                    (key, staged)
+                };
+                if staged {
+                    // It stays staged, under this key, until the lock is released.
+                    let f = self.fd(key)?;
+                    let m = f.metadata().map_err(|e| disk_err("staged file", e))?;
+                    // Writing over what is already on disk takes no more room.
+                    let in_place = end <= m.len() && m.blocks() * 512 >= m.len();
+                    if !in_place {
+                        self.check_room(data.len() as u64, m.len().max(end))?;
+                    }
+                    f.write_all_at(data, offset)
+                        .map_err(|e| disk_err("write staged file", e))?;
+                    let mut st = self.st.lock().unwrap();
+                    let size = st.ov.get(key).map(|r| r.size).unwrap_or(0).max(end);
+                    st.ov.touch(key, size, now());
+                    let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
+                    return Ok(self.attr(&st, &v));
+                }
+            }
+            self.materialize(id).await?;
         }
-        f.write_all_at(data, offset)
-            .map_err(|e| disk_err("write staged file", e))?;
-        let mut st = self.st.lock().unwrap();
-        let size = st.ov.get(key).map(|r| r.size).unwrap_or(0).max(end);
-        st.ov.touch(key, size, now());
-        let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
-        Ok(self.attr(&st, &v))
+    }
+
+    /// Put a file's staged contents and its row on the disk for good (NFS `COMMIT`, and writes
+    /// that ask for it). Only after this does the mount call them stable.
+    pub async fn op_commit(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
+        loop {
+            let key = self.st.lock().unwrap().key(id)?;
+            self.settle(&[key]).map_err(|e| match e {
+                Error::Io(e) => disk_err("save staged file", e),
+                e => nfs_err(&e),
+            })?;
+            // When an upload ended meanwhile, what was written since is under another key.
+            if self.st.lock().unwrap().key(id)? == key {
+                return self.op_getattr(id).await;
+            }
+        }
+    }
+
+    /// Put the contents of these staged files, and their rows, on the disk for good.
+    pub fn settle(&self, keys: &[u64]) -> Result<()> {
+        let versions: Vec<(u64, u64)> = {
+            let st = self.st.lock().unwrap();
+            keys.iter()
+                .filter(|k| st.ov.unsynced().contains(k))
+                .filter(|k| !st.ov.incomplete().contains_key(k))
+                .map(|k| (*k, st.ov.get(*k).map_or(0, |r| r.version)))
+                .collect()
+        };
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let sync = |f: &File| -> std::io::Result<()> {
+            // To the disk; recording it (`settled`) then empties the disk's own cache once for
+            // all of them.
+            // SAFETY: an open file.
+            match unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(f)) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        };
+        let mut done = Vec::with_capacity(versions.len());
+        for (key, version) in versions {
+            match File::open(self.data_dir.join(key.to_string())) {
+                Ok(f) => {
+                    sync(&f)?;
+                    done.push((key, version));
+                }
+                // Removed or uploaded in this very moment. A file that is really missing keeps
+                // its mark, and is found before the next upload.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if self.st.lock().unwrap().ov.get(key).is_none() {
+                        done.push((key, version));
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        sync(&File::open(&self.data_dir)?)?;
+        self.st.lock().unwrap().ov.settled(&done)
+    }
+
+    /// Settle files nobody has written to since the last call (`last`: their versions then), so
+    /// that little is at risk even when an app never asks for it.
+    pub fn settle_idle(&self, last: &mut HashMap<u64, u64>) -> Result<()> {
+        let now: HashMap<u64, u64> = {
+            let st = self.st.lock().unwrap();
+            let marked = st.ov.unsynced().iter();
+            marked
+                .map(|k| (*k, st.ov.get(*k).map_or(0, |r| r.version)))
+                .collect()
+        };
+        let idle: Vec<u64> = now
+            .iter()
+            .filter(|(k, v)| last.get(k) == Some(v))
+            .map(|(k, _)| *k)
+            .take(2000)
+            .collect();
+        *last = now;
+        self.settle(&idle)
+    }
+
+    /// Settle everything (before the mount ends).
+    pub fn settle_all(&self) -> Result<()> {
+        let keys: Vec<u64> = {
+            let mut st = self.st.lock().unwrap();
+            st.ov.flush()?;
+            st.ov.unsynced().iter().copied().collect()
+        };
+        self.settle(&keys)
     }
 
     pub async fn op_setattr(
@@ -1599,11 +1844,10 @@ impl MountFs {
         id: fileid3,
         sa: sattr3,
     ) -> std::result::Result<fattr3, nfsstat3> {
-        let key = self.key(id)?;
         if let set_size3::size(sz) = sa.size {
             let (need, grows) = {
                 let st = self.st.lock().unwrap();
-                let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
+                let v = st.view(st.key(id)?).ok_or(nfsstat3::NFS3ERR_STALE)?;
                 match v.kind() {
                     Kind::Dir => return Err(nfsstat3::NFS3ERR_ISDIR),
                     Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
@@ -1618,10 +1862,12 @@ impl MountFs {
                 self.check_room(grows, sz)?;
             }
             if need {
-                self.materialize(key).await?;
+                self.materialize(id).await?;
             }
         }
+        let _alone = matches!(sa.size, set_size3::size(_)).then(|| self.hold_writes());
         let mut st = self.st.lock().unwrap();
+        let key = st.key(id)?;
         let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         let mut r = st.row_of(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         let mut changed = false;
@@ -1632,7 +1878,7 @@ impl MountFs {
             changed = true;
         }
         if let set_size3::size(sz) = sa.size
-            && sz != r.size
+            && (sz != r.size || st.ov.incomplete().contains_key(&key))
         {
             self.set_size(&mut st, &mut r, sz)?;
             changed = true;
@@ -1652,7 +1898,7 @@ impl MountFs {
             set_mtime::DONT_CHANGE => {}
         }
         if changed {
-            st.ov.put(r).map_err(|e| nfs_err(&e))?;
+            st.put(r).map_err(|e| nfs_err(&e))?;
         }
         let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         Ok(self.attr(&st, &v))
@@ -1664,13 +1910,17 @@ impl MountFs {
         filename: &filename3,
         sa: Option<sattr3>,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let dir = self.key(dirid)?;
         let name = Self::name_of(filename)?;
-        let existing = {
+        let ino = {
             let mut st = self.st.lock().unwrap();
+            let dir = st.key(dirid)?;
             Self::check_dir(&st, dir)?;
             match st.lookup(dir, &name) {
-                Some(k) => Some(k),
+                Some(_) if sa.is_none() => return Err(nfsstat3::NFS3ERR_EXIST),
+                Some(k) if st.view(k).map(|v| v.kind()) != Some(Kind::File) => {
+                    return Err(nfsstat3::NFS3ERR_EXIST);
+                }
+                Some(k) => st.present(k),
                 None => {
                     let mode = match sa.map(|s| s.mode) {
                         Some(set_mode3::mode(m)) => m & 0o7777,
@@ -1678,9 +1928,10 @@ impl MountFs {
                     };
                     let r = Self::new_row(&mut st, dir, &name, Kind::File, mode)
                         .map_err(|e| nfs_err(&e))?;
+                    st.ov.will_change(r.key).map_err(|e| nfs_err(&e))?;
                     File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
                     let k = r.key;
-                    st.ov.put(r).map_err(|e| nfs_err(&e))?;
+                    st.put(r).map_err(|e| nfs_err(&e))?;
                     st.touch_dir(dir);
                     let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
                     let a = self.attr(&st, &v);
@@ -1688,17 +1939,6 @@ impl MountFs {
                 }
             }
         };
-        let k = existing.unwrap();
-        if sa.is_none() {
-            return Err(nfsstat3::NFS3ERR_EXIST);
-        }
-        let ino = self.st.lock().unwrap().present(k);
-        {
-            let st = self.st.lock().unwrap();
-            if st.view(k).map(|v| v.kind()) != Some(Kind::File) {
-                return Err(nfsstat3::NFS3ERR_EXIST);
-            }
-        }
         // UNCHECKED create of an existing file: apply the attributes (usually truncation).
         let a = self.op_setattr(ino, sa.unwrap()).await?;
         Ok((ino, a))
@@ -1709,16 +1949,16 @@ impl MountFs {
         dirid: fileid3,
         dirname: &filename3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let dir = self.key(dirid)?;
         let name = Self::name_of(dirname)?;
         let mut st = self.st.lock().unwrap();
+        let dir = st.key(dirid)?;
         Self::check_dir(&st, dir)?;
         if st.lookup(dir, &name).is_some() {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
         let r = Self::new_row(&mut st, dir, &name, Kind::Dir, 0o755).map_err(|e| nfs_err(&e))?;
         let k = r.key;
-        st.ov.put(r).map_err(|e| nfs_err(&e))?;
+        st.put(r).map_err(|e| nfs_err(&e))?;
         st.touch_dir(dir);
         let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
         let a = self.attr(&st, &v);
@@ -1731,10 +1971,10 @@ impl MountFs {
         linkname: &filename3,
         target: &nfspath3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let dir = self.key(dirid)?;
         let name = Self::name_of(linkname)?;
         let target = String::from_utf8(target.0.clone()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
         let mut st = self.st.lock().unwrap();
+        let dir = st.key(dirid)?;
         Self::check_dir(&st, dir)?;
         if st.lookup(dir, &name).is_some() {
             return Err(nfsstat3::NFS3ERR_EXIST);
@@ -1744,7 +1984,7 @@ impl MountFs {
         r.size = target.len() as u64;
         r.target = Some(target);
         let k = r.key;
-        st.ov.put(r).map_err(|e| nfs_err(&e))?;
+        st.put(r).map_err(|e| nfs_err(&e))?;
         st.touch_dir(dir);
         let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
         let a = self.attr(&st, &v);
@@ -1767,9 +2007,9 @@ impl MountFs {
         dirid: fileid3,
         filename: &filename3,
     ) -> std::result::Result<(), nfsstat3> {
-        let dir = self.key(dirid)?;
         let name = std::str::from_utf8(&filename.0).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
         let mut st = self.st.lock().unwrap();
+        let dir = st.key(dirid)?;
         let k = match st.lookup(dir, name) {
             Some(k) => k,
             None if name.ends_with(ZIP_SUFFIX) => return Err(nfsstat3::NFS3ERR_ROFS),
@@ -1785,11 +2025,11 @@ impl MountFs {
         to_dirid: fileid3,
         to: &filename3,
     ) -> std::result::Result<(), nfsstat3> {
-        let fd = self.key(from_dirid)?;
-        let td = self.key(to_dirid)?;
         let from = std::str::from_utf8(&from.0).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
         let to_name = Self::name_of(to)?;
         let mut st = self.st.lock().unwrap();
+        let fd = st.key(from_dirid)?;
+        let td = st.key(to_dirid)?;
         Self::check_dir(&st, td)?;
         let src = st.lookup(fd, from).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         let sv = st.view(src).ok_or(nfsstat3::NFS3ERR_NOENT)?;
@@ -1812,7 +2052,7 @@ impl MountFs {
         r.parent = td;
         r.name = to_name.clone();
         r.local_only = is_macos_clutter(&to_name);
-        st.ov.put(r).map_err(|e| nfs_err(&e))?;
+        st.put(r).map_err(|e| nfs_err(&e))?;
         st.touch_dir(fd);
         st.touch_dir(td);
         Ok(())
@@ -1822,6 +2062,7 @@ impl MountFs {
 
     /// Throw away staged changes (everything, or `path` and everything below it).
     pub fn discard(&self, path: Option<&str>) -> Result<usize> {
+        let _alone = self.hold_writes();
         let mut st = self.st.lock().unwrap();
         let below = |at: &str, p: &str| p == "/" || at == p || at.starts_with(&format!("{p}/"));
         let cleared: Vec<u64> = st
@@ -1883,6 +2124,35 @@ impl MountFs {
         drop(st);
         self.drop_all_fds();
         Ok(keys.len() + cleared.len())
+    }
+
+    /// The person looked at an incomplete file and wants what is left of it.
+    pub fn keep_incomplete(&self, path: &str) -> Result<u64> {
+        let path = normalize(path);
+        let _alone = self.hold_writes();
+        let mut st = self.st.lock().unwrap();
+        let key = st
+            .ov
+            .incomplete()
+            .keys()
+            .copied()
+            .find(|k| st.path_of(*k).as_deref() == Some(path.as_str()))
+            .ok_or_else(|| Error::NotFound(format!("{path} is not an incomplete file")))?;
+        let mut r = st
+            .row_of(key)
+            .ok_or_else(|| Error::NotFound(path.clone()))?;
+        let left = std::fs::symlink_metadata(st.ov.data_path(key)).map_err(|_| {
+            Error::NotFound(format!(
+                "nothing is left of {path} on this Mac; discard the edit or save the file again"
+            ))
+        })?;
+        r.size = left.len();
+        st.ov.clear_incomplete(key)?;
+        st.put(r)?;
+        st.bump_epoch();
+        drop(st);
+        self.drop_fd(key);
+        Ok(left.len())
     }
 
     /// Every catalog file at or below `path` in the mount's view.
@@ -2050,6 +2320,9 @@ impl NFSFileSystem for NfsFs {
         data: &[u8],
     ) -> std::result::Result<fattr3, nfsstat3> {
         self.0.op_write(id, offset, data).await
+    }
+    async fn commit(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
+        self.0.op_commit(id).await
     }
     async fn create(
         &self,

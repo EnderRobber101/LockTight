@@ -27,8 +27,13 @@ cleanup() {
     if [ -n "$MPID" ] && kill -0 "$MPID" 2>/dev/null; then
         kill "$MPID" 2>/dev/null
         sleep 2
-        mount | grep -q " on $MNT " && diskutil unmount force "$MNT" >/dev/null 2>&1
     fi
+    # Whatever a failed check left mounted in this test's own folder, and nothing else.
+    local real m
+    real=$(cd "$W" 2>/dev/null && pwd -P) || return 0
+    mount | sed -n 's/^.* on \(.*\) (.*$/\1/p' | while IFS= read -r m; do
+        case "$m" in "$W"/* | "$real"/*) diskutil unmount force "$m" >/dev/null 2>&1 ;; esac
+    done
     rm -rf "$W"
 }
 trap cleanup EXIT
@@ -91,6 +96,19 @@ VJ=$("$LT" --json vaults)
 check "vaults --json lists the vault, not mounted, no quick unlock" \
     [ "$(echo "$VJ" | jget vaults.0.quick_unlock)" = False ] && [ "$(echo "$VJ" | jget vaults.0.mounted)" = None ]
 check "drive status --json answers without Drive set up" [ "$(LOCKTIGHT_HOME="$W/home" "$LT" --json drive status | jget configured)" != "" ]
+check "vaults --json says that the recovery kit is not confirmed" [ "$(echo "$VJ" | jget vaults.0.kit_pending)" = True ]
+lt_s "PASSPHRASE=$PW" put "$W/src/docs" -y >/dev/null 2>"$W/err"
+check "before that, files are refused with exit code 5" [ $? -eq 5 ]
+check "and Finder does not get a folder either" bash -c "printf 'PASSPHRASE=%s\n\n' '$PW' | '$LT' --stdin-secrets mount --app --at '$W/none' --nobrowse >/dev/null 2>&1; [ \$? -eq 5 ]"
+NEW=$(lt_s "PASSPHRASE=$PW" --json kit new 2>/dev/null | jget words)
+lt_s "PASSPHRASE=$PW\nRECOVERY_WORDS=$WORDS" --json kit confirm >/dev/null 2>&1
+RC=$?
+check "after a restart new words replace the lost ones, which confirm nothing" [ $RC -ne 0 -a -n "$NEW" -a "$NEW" != "$WORDS" ]
+WORDS=$NEW
+check "the new words are not written to any file either" bash -c "! grep -rqF '$WORDS' '$W/home'"
+check "kit confirm takes the 24 words" \
+    [ "$(lt_s "PASSPHRASE=$PW\nRECOVERY_WORDS=$WORDS" --json kit confirm 2>/dev/null | jget confirmed)" = True ]
+check "and the vault is marked as ready" [ "$("$LT" --json vaults | jget vaults.0.kit_pending)" = False ]
 lt_s "PASSPHRASE=$PW" put "$W/src/docs" -y >/dev/null 2>&1
 check "a write with the passphrase on stdin works" [ $? -eq 0 ]
 lt_s "PASSPHRASE=wrong passphrase" ls / >/dev/null 2>"$W/err"
@@ -270,6 +288,18 @@ check "passwd changes it" [ "$(ctl "$J" | jget data.changed)" = True ]
 J=$(printf '{"cmd":"passwd","current":"Another-Pass-3!","new":"%s"}' "$PW")
 check "the new passphrase unlocks (checked by changing it back)" [ "$(ctl "$J" | jget data.changed)" = True ]
 
+section "Two vaults, one folder in Finder"
+OTHER="$W/home4"
+LOCKTIGHT_HOME="$OTHER" lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive4" --blob-size 1MiB \
+    --kdf-memory-mib 8 --no-kit-check >/dev/null 2>&1
+second() { LOCKTIGHT_HOME="$OTHER" lt_s "PASSPHRASE=$PW" mount --app --at "$1" --nobrowse >/dev/null 2>"$W/second.err"; }
+second "$MNT"
+check "a second vault cannot be opened at the same folder" grep -q "another vault is open at" "$W/second.err"
+second "$W/MNT"
+check "nor with the folder's name spelled another way" grep -q "another vault is open at" "$W/second.err"
+check "the first vault is still open and answers" [ "$(ctl '{"cmd":"status"}' | jget ok)" = True ]
+check "and still in the mount table" bash -c "mount | grep -q ' on $MNT '"
+
 section "Locking"
 ctl '{"cmd":"check_start","max_rate":500000,"restart":true}' >/dev/null
 sleep 0.5
@@ -285,6 +315,22 @@ check "the last event says why" grep -q '"reason":"app closed"' "$W/events"
 MPID=""
 check "the vault still verifies fully" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
 
+section "A folder left behind by a crash"
+mkfifo "$W/in2"
+"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in2" >"$W/events2" 2>/dev/null &
+MPID=$!
+exec 3>"$W/in2"
+printf 'QUICK_KEY=%s\n\n' "$QK" >&3
+for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events2" 2>/dev/null && break; sleep 0.25; done
+kill -9 "$MPID"
+wait "$MPID" 2>/dev/null
+check "the crashed process leaves its volume behind" bash -c "mount | grep -q ' on $MNT '"
+second "$MNT" # opens, and locks at once, because its stdin ends
+check "another vault may then use the folder" [ ! -s "$W/second.err" ]
+check "and leaves it empty" bash -c "! mount | grep -q ' on $MNT '"
+exec 3>&-
+MPID=""
+
 section "Memory of an open vault (full-size blobs and the real 1 GiB passphrase step)"
 # Whole MiB, as Activity Monitor counts it.
 mem() { footprint -p "$MPID" 2>/dev/null | python3 -I -c 'import re,sys
@@ -294,7 +340,7 @@ export LOCKTIGHT_HOME="$W/home3"
 MNT="$W/mnt3"
 mkdir -p "$W/src3" "$MNT"
 head -c 300000000 /dev/urandom >"$W/src3/big.bin"
-lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive3" >/dev/null 2>&1
+lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive3" --no-kit-check >/dev/null 2>&1
 mkfifo "$W/in3"
 "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in3" >"$W/events3" 2>/dev/null &
 MPID=$!

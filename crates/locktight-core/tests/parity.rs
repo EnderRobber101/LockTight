@@ -153,6 +153,7 @@ async fn fixture(k: usize, m: usize) -> Fx {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     v.set_parity(k, m).await.unwrap();
     let src = root.join("data");
     let mut files = BTreeMap::new();

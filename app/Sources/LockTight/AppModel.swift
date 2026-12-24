@@ -9,7 +9,7 @@ final class AppSettings {
 
     /// Minutes after unlocking; nil = never.
     var autoLockMinutes: Int? { didSet { d.set(autoLockMinutes ?? 0, forKey: "autoLockMinutes") } }
-    var lockOnSleep: Bool { didSet { d.set(lockOnSleep, forKey: "lockOnSleep") } }
+    var onSleep: SleepLock { didSet { d.set(onSleep.rawValue, forKey: "onSleep") } }
     var internetMode: InternetMode { didSet { d.set(internetMode.rawValue, forKey: "internetMode") } }
     var ssdCache: UInt64 { didSet { d.set(Double(ssdCache), forKey: "ssdCache") } }
     var ramCache: UInt64 { didSet { d.set(Double(ramCache), forKey: "ramCache") } }
@@ -44,10 +44,15 @@ final class AppSettings {
     var autoUploadsPausedUntil: Date? {
         didSet { d.set(autoUploadsPausedUntil?.timeIntervalSince1970 ?? 0, forKey: "autoUploadsPausedUntil") }
     }
-    /// When the last automatic upload started.
+    /// When an automatic upload last finished with everything in the vault.
     var lastAutoUpload: Date? {
         didSet { d.set(lastAutoUpload?.timeIntervalSince1970 ?? 0, forKey: "lastAutoUpload") }
     }
+    /// When one was last tried, and why it did not finish (nil if it did, or while it runs).
+    var lastAutoTry: Date? {
+        didSet { d.set(lastAutoTry?.timeIntervalSince1970 ?? 0, forKey: "lastAutoTry") }
+    }
+    var lastAutoProblem: String? { didSet { d.set(lastAutoProblem, forKey: "lastAutoProblem") } }
 
     var autoUpload: AutoUploadSchedule {
         AutoUploadSchedule(enabled: autoUploadEnabled, every: autoUploadChoice.every, unit: autoUploadChoice.unit,
@@ -70,7 +75,9 @@ final class AppSettings {
                               "autoUploadUnit": "days", "autoUploadStart": 12 * 60, "autoUploadAskAbove": 50])
         let m = d.integer(forKey: "autoLockMinutes")
         autoLockMinutes = m == 0 ? nil : m
-        lockOnSleep = d.bool(forKey: "lockOnSleep")
+        // `lockOnSleep` is the setting before there were three choices.
+        onSleep = SleepLock(rawValue: d.string(forKey: "onSleep") ?? "")
+            ?? (d.bool(forKey: "lockOnSleep") ? .afterJob : .never)
         // `slowMode` is the setting before the three modes existed.
         internetMode = InternetMode(rawValue: d.string(forKey: "internetMode") ?? "")
             ?? (d.bool(forKey: "slowMode") ? .slow : .normal)
@@ -97,6 +104,8 @@ final class AppSettings {
         autoUploadHandledThrough = Self.date(d.double(forKey: "autoUploadHandledThrough"))
         autoUploadsPausedUntil = Self.date(d.double(forKey: "autoUploadsPausedUntil"))
         lastAutoUpload = Self.date(d.double(forKey: "lastAutoUpload"))
+        lastAutoTry = Self.date(d.double(forKey: "lastAutoTry"))
+        lastAutoProblem = d.string(forKey: "lastAutoProblem")
     }
 
     /// Where the vault appears in Finder (`$LOCKTIGHT_MOUNTPOINT` overrides it for tests).
@@ -231,7 +240,7 @@ final class AppModel {
     var autoUploadHeld = false
 
     @ObservationIgnored private(set) var cli: CLI?
-    @ObservationIgnored private var daemon: MountDaemon?
+    @ObservationIgnored private(set) var daemon: MountDaemon?
     @ObservationIgnored private var socketPath: String?
     @ObservationIgnored private var ownsMount = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
@@ -425,7 +434,8 @@ final class AppModel {
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.macWillSleep() }
+            // At once, on the main thread: macOS waits with sleeping until this returns.
+            MainActor.assumeIsolated { self?.macWillSleep() }
         }
         let watcher = NetworkWatcher { [weak self] state in
             Task { @MainActor in self?.networkChanged(state) }
@@ -474,6 +484,24 @@ final class AppModel {
 
     // MARK: Unlock
 
+    /// Unlocking stopped because Drive lost the vault's newest file list (what LockTight said).
+    var fileListLost: String?
+
+    /// What Restore File List would do, from the locked vault.
+    func planFileListRestore(secrets: [String: String]) async throws -> CatalogRecoveryPlanReply {
+        guard let cli, let v = vault else { throw LTError.invalid("No vault is chosen.") }
+        return try await cli.json(CatalogRecoveryPlanReply.self, ["repair", "--catalog-from-mac"],
+                                  vault: v.id, secrets: secrets)
+    }
+
+    func restoreFileList(token: UInt64, secrets: [String: String]) async throws {
+        guard let cli, let v = vault else { return }
+        _ = try await cli.json(CatalogRecoveryPlanReply.self,
+                               ["repair", "--catalog-from-mac", "--yes", "--token", String(token)],
+                               vault: v.id, secrets: secrets)
+        fileListLost = nil
+    }
+
     func unlock(passphrase: String) async {
         guard !passphrase.isEmpty else { return }
         await startMount(secrets: ["PASSPHRASE": passphrase])
@@ -501,6 +529,7 @@ final class AppModel {
         guard daemon == nil else { return }
         phase = .unlocking
         banner = nil
+        fileListLost = nil
         // The daemon reports from a background thread; one main-actor task handles the events,
         // in order.
         let (events, sink) = AsyncStream<MountEvent>.makeStream()
@@ -551,6 +580,8 @@ final class AppModel {
             clearUnlocked()
             if status == CLIResult.signedOutStatus {
                 noteSignedOut()
+            } else if status == CLIResult.fileListLostStatus {
+                fileListLost = message ?? ""
             } else if status != 0, let message, wasUnlocking || banner == nil {
                 show(message, error: true)
             }
@@ -573,6 +604,7 @@ final class AppModel {
         checkWaitsForNetwork = false
         pausedByNetwork = false
         // An upload that locking cut off is still due.
+        if autoCommitRunning { settings.lastAutoProblem = "LockTight locked while it ran" }
         autoCommitRunning = false
         phase = vaults.isEmpty ? .setup : .locked
         for w in lockWaiters { w.resume() }
@@ -632,11 +664,18 @@ final class AppModel {
         banner = nil
     }
 
-    private func macWillSleep() {
-        guard settings.lockOnSleep, phase == .unlocked else { return }
-        if jobRunning {
-            lockWhenIdle = true
-        } else {
+    func macWillSleep() {
+        guard phase == .unlocked else { return }
+        switch settings.onSleep.action(jobRunning: jobRunning) {
+        case .nothing: break
+        case .lockWhenIdle: lockWhenIdle = true
+        case .lock:
+            // The keys are gone from memory before the Mac sleeps. Unmounting takes a second or
+            // two; if Finder holds it up longer, the lock finishes after waking up.
+            if ownsMount, let d = daemon {
+                phase = .locking
+                _ = d.closeAndWait(15)
+            }
             Task { await lockNow() }
         }
     }
@@ -796,8 +835,9 @@ final class AppModel {
             // The upload time counts as handled when the upload ends, not when it starts: see
             // `autoCommitEnded`.
             autoCommitRunning = true
+            settings.lastAutoTry = Date()
+            settings.lastAutoProblem = nil
             try await c.send(.commit(token: plan.token, maxReplacedOrDeleted: settings.autoUploadAskAbove))
-            settings.lastAutoUpload = Date()
             await poll()
         } catch {
             autoCommitRunning = false
@@ -808,6 +848,8 @@ final class AppModel {
     /// Tried again in 15 minutes (or at the next upload time).
     private func autoUploadFailed(_ why: String) {
         autoUploadAttempt = Date()
+        settings.lastAutoTry = Date()
+        settings.lastAutoProblem = why
         autoUploadFailure = "the last try failed, and the next is within 15 minutes. \(why)"
         autoUploadWaiting = autoUploadFailure
     }
@@ -816,6 +858,11 @@ final class AppModel {
     /// again. One the person stopped is not started again behind their back.
     private func autoCommitEnded(_ j: JobResult) {
         autoCommitRunning = false
+        if j.ok {
+            settings.lastAutoUpload = Date()
+        } else if j.stopped == true {
+            settings.lastAutoProblem = "you stopped it"
+        }
         if j.ok || j.stopped == true {
             settings.autoUploadHandledThrough = Date()
             autoUploadFailure = nil
@@ -856,6 +903,11 @@ final class AppModel {
             }
             if let d = st.disk, d.isFull, d.refusedAt != nil, previous?.disk?.refusedAt == nil {
                 Notifier.post(d.title, d.advice(staged: st.stagedBytes, items: st.stagedItems), force: true)
+            }
+            if let n = st.incompleteItems, n > (previous?.incompleteItems ?? 0) {
+                Notifier.post(n == 1 ? "A Finder edit was cut off" : "\(n) Finder edits were cut off",
+                              "Part of the file is missing on this Mac, so it is not uploaded. The vault keeps its last version. See LockTight → Finder Changes.",
+                              force: true)
             }
             if let lj = st.lastJob {
                 if let seen = lastJobSeen, seen != lj.finished { announce(lj) }
@@ -1176,6 +1228,38 @@ final class AppModel {
                                   secrets: ["NEW_PASSPHRASE": passphrase])
     }
 
+    /// A setup that was cut off before its recovery kit was confirmed, now going on with new words.
+    struct ResumedSetup {
+        let kit: InitReply
+        let passphrase: String
+    }
+
+    var resumedSetup: ResumedSetup?
+
+    /// New recovery words for the chosen vault, which takes no files yet. The earlier ones were
+    /// never stored, so nobody can show them again.
+    func resumeSetup(passphrase: String) async {
+        guard let cli, let v = vault else { return }
+        phase = .unlocking
+        do {
+            let kit = try await cli.json(InitReply.self, ["kit", "new"], vault: v.id,
+                                         secrets: ["PASSPHRASE": passphrase])
+            banner = nil
+            resumedSetup = ResumedSetup(kit: kit, passphrase: passphrase)
+        } catch {
+            show(error)
+        }
+        phase = .locked
+    }
+
+    /// The person showed that they have the words. LockTight checks that these words open the
+    /// vault from Drive; only then does it take files.
+    func confirmKit(_ kit: InitReply, passphrase: String) async throws {
+        guard let cli else { throw LTError.notFound("the locktight tool is missing") }
+        try await cli.check(["kit", "confirm"], vault: kit.vaultId,
+                            secrets: ["PASSPHRASE": passphrase, "RECOVERY_WORDS": kit.words])
+    }
+
     func recoverVault(backend: String, words: [String], passphrase: String) async throws {
         guard let cli else { throw LTError.notFound("the locktight tool is missing") }
         let r = try await cli.json(RecoverReply.self, ["recover", "--backend", backend],
@@ -1188,6 +1272,7 @@ final class AppModel {
     func finishSetup(vaultId: String, passphrase: String) async {
         settings.selectedVault = vaultId
         addingVault = false
+        resumedSetup = nil
         phase = .locked
         await refreshVaults()
         await unlock(passphrase: passphrase)

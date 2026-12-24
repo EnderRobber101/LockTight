@@ -13,12 +13,15 @@
 //!   Mac's last verified copy instead, after showing its version and date and checking what
 //!   storage holds.
 
+use crate::backend::{DynBackend, ObjectKind};
 use crate::catalog::{Catalog, NodeType, ROOT_ID};
-use crate::crypto::sha512;
+use crate::crypto::{SecretKey32, sha512};
 use crate::error::{Error, Result};
+use crate::home::Home;
 use crate::lease::current_holder;
+use crate::names::ObjectName;
 use crate::preflight::{ChangeSet, FileChange, Overwrite, Rename};
-use crate::vault::{SyncOutcome, Vault};
+use crate::vault::{Settings, SyncOutcome, Vault};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -109,8 +112,14 @@ pub struct CatalogRecoveryPlan {
     pub remote_versions: Vec<u64>,
     /// Storage holds version `local_version` but it does not open (damaged).
     pub remote_copy_damaged: bool,
-    /// Blobs the local catalog uses that storage does not hold (repair them afterwards).
+    /// The copy to publish is the signed file itself, kept when this Mac last published or
+    /// adopted it. Otherwise it is this Mac's working catalog, which is signed again.
+    pub signed_copy: bool,
+    /// Blobs the local catalog uses that storage does not hold (repair them afterwards), the
+    /// files that need them, and how many parity files are missing.
     pub missing_blobs: usize,
+    pub affected_files: Vec<String>,
+    pub missing_parity: usize,
     /// Whether publishing this Mac's copy is allowed, and if not, why.
     pub allowed: bool,
     pub reason: String,
@@ -350,101 +359,151 @@ impl Vault {
         Ok(rep)
     }
 
-    /// Preview publishing this Mac's catalog because storage lost (or damaged) the current one.
+    /// Preview putting this Mac's catalog back because storage lost (or damaged) the current one.
+    /// It goes back as the version it is: every other Mac already knows it by that number.
+    ///
+    /// Only what was read and does not verify counts as damaged. If storage cannot be read, this
+    /// fails and says so.
     pub async fn plan_catalog_recovery(&mut self) -> Result<CatalogRecoveryPlan> {
-        let l = self.version();
+        let own = self.catalog_integrity();
+        // The last version storage is known to have had from this Mac's point of view.
+        let l = match own {
+            Ok(()) => self.version(),
+            Err(_) => self.state.uploaded_version,
+        };
         let remote = self.remote_versions().await?;
         let newest = remote.last().copied().unwrap_or(0);
         let mut remote_copy_damaged = false;
         if newest == l && l > 0 {
-            remote_copy_damaged = self.download_snapshot(l).await.is_err();
+            remote_copy_damaged = match self.fetch_snapshot(l).await {
+                Ok(_) => false,
+                Err(Error::Integrity(_)) => true,
+                Err(e) => return Err(e),
+            };
         }
-        let local_created = self.catalog.snapshot_created_at(l)?;
-        let integrity: String =
-            self.catalog
-                .conn()
-                .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        let stored: std::collections::HashSet<[u8; 16]> = self
-            .remote_blobs()
-            .await?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        let missing_blobs = self
-            .catalog
-            .blobs()?
-            .into_iter()
-            .filter(|b| b.state != crate::catalog::BlobState::PendingGc)
-            .filter(|b| !stored.contains(&b.blob_id))
-            .count();
-        let (allowed, reason) = if integrity != "ok" {
-            (
-                false,
-                format!("this Mac's catalog does not pass its own check ({integrity})"),
-            )
-        } else if l == 0 {
-            (false, "this Mac has no catalog for the vault".to_string())
-        } else if newest > l {
-            (
-                false,
-                format!("storage holds a newer catalog (v{newest}); an ordinary sync uses it"),
-            )
-        } else if self.state.uploaded_version < l {
-            (
-                false,
-                format!("catalog v{l} on this Mac was never published; use Resume Upload instead"),
-            )
-        } else if l < self.state.high_water {
-            (
-                false,
-                format!(
-                    "this Mac has seen catalog v{} but holds only v{l}",
-                    self.state.high_water
-                ),
-            )
-        } else if newest == l && !remote_copy_damaged {
-            (
-                false,
-                format!("storage's catalog v{l} is present and opens"),
-            )
-        } else {
-            (
-                true,
-                format!(
-                    "storage {} catalog v{l}; this Mac's verified copy of it can be published",
-                    if remote_copy_damaged {
-                        "holds a damaged"
-                    } else {
-                        "is missing"
-                    }
-                ),
-            )
+        let signed = self.signed_copy(l);
+        let signed_catalog = match &signed {
+            Some(c) => Some(Catalog::from_serialized(&c.sqlite)?),
+            None => None,
         };
-        let cid = self.commit_id()?.unwrap_or_default();
+        let same_commit = match (&own, &signed_catalog) {
+            (Ok(()), Some(c)) => c.meta_get("commit_id")? == self.catalog.meta_get("commit_id")?,
+            _ => true,
+        };
+        let c = signed_catalog.as_ref().unwrap_or(&self.catalog);
+        let refused = match &own {
+            Err(why) if signed.is_none() => Some(format!(
+                "this Mac's catalog does not pass its own check ({why}), and there is no signed \
+                 copy of it"
+            )),
+            _ if l == 0 => Some("this Mac has no catalog for the vault".to_string()),
+            _ if newest > l => Some(format!(
+                "storage holds a newer catalog (v{newest}); an ordinary sync uses it"
+            )),
+            _ if self.state.uploaded_version < l => Some(format!(
+                "catalog v{l} on this Mac was never published; use Resume Upload instead"
+            )),
+            _ if l < self.state.high_water => Some(format!(
+                "this Mac has seen catalog v{} but holds only v{l}",
+                self.state.high_water
+            )),
+            _ if newest == l && !remote_copy_damaged => {
+                Some(format!("storage's catalog v{l} is present and opens"))
+            }
+            _ if !same_commit => Some(format!(
+                "this Mac's working catalog and its signed copy of v{l} are not the same; \
+                 nothing was changed"
+            )),
+            _ => None,
+        };
+        let (mut missing_blobs, mut missing_parity) = (0, 0);
+        let mut affected = std::collections::BTreeSet::new();
+        // A catalog that does not pass its check is not worth asking.
+        if own.is_ok() || signed.is_some() {
+            let mut stored = std::collections::HashSet::new();
+            let mut parity = std::collections::HashSet::new();
+            for (n, _) in self.remote_objects().await? {
+                match n {
+                    ObjectName::Blob(id) => stored.insert(id),
+                    ObjectName::Parity(id) => parity.insert(id),
+                    _ => false,
+                };
+            }
+            for b in c.blobs()? {
+                if b.state != crate::catalog::BlobState::PendingGc && !stored.contains(&b.blob_id) {
+                    missing_blobs += 1;
+                    affected.extend(crate::repair::files_in_blob(c, &b.blob_id)?);
+                }
+            }
+            missing_parity = c
+                .all_parity()?
+                .iter()
+                .filter(|p| !parity.contains(&p.object_id))
+                .count();
+        }
+        let local_created = match &signed {
+            Some(c) => Some(c.created_at),
+            None => self.catalog.snapshot_created_at(l).unwrap_or(None),
+        };
+        let cid = c.meta_get("commit_id").ok().flatten().unwrap_or_default();
         let versions: Vec<u8> = remote.iter().flat_map(|v| v.to_le_bytes()).collect();
         let token = token_of(&[
             b"catalog-recovery",
             &l.to_le_bytes(),
             cid.as_bytes(),
             &versions,
-            &[remote_copy_damaged as u8],
+            &[remote_copy_damaged as u8, signed.is_some() as u8],
+            &(missing_blobs as u64).to_le_bytes(),
+            &(missing_parity as u64).to_le_bytes(),
         ]);
+        let reason = refused.clone().unwrap_or_else(|| {
+            format!(
+                "storage {} catalog v{l}; {}",
+                if remote_copy_damaged {
+                    "holds a damaged"
+                } else {
+                    "is missing"
+                },
+                if signed.is_some() {
+                    "this Mac kept the signed file as it was published and can put it back"
+                } else {
+                    "this Mac's own catalog passes its check and can be signed and published again"
+                }
+            )
+        });
         Ok(CatalogRecoveryPlan {
             local_version: l,
             local_created,
             remote_versions: remote,
             remote_copy_damaged,
+            signed_copy: signed.is_some(),
             missing_blobs,
-            allowed,
+            affected_files: affected.into_iter().collect(),
+            missing_parity,
+            allowed: refused.is_none(),
             reason,
             token,
         })
     }
 
-    /// Publish this Mac's verified catalog as [`Vault::plan_catalog_recovery`] showed. Ordinary
+    /// Whether this Mac's working catalog passes its own check, and if not, what it says.
+    fn catalog_integrity(&self) -> std::result::Result<(), String> {
+        let r: std::result::Result<String, _> =
+            self.catalog
+                .conn()
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0));
+        match r {
+            Ok(s) if s == "ok" => Ok(()),
+            Ok(s) => Err(s),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Put this Mac's catalog back as [`Vault::plan_catalog_recovery`] showed. Storage, the plan
+    /// and the writer are checked again under the lock. The copy is created next to a damaged
+    /// one and read back before that one goes to the trash. Nothing else is cleaned up. Ordinary
     /// rollback checks stay in place for every other operation.
     pub async fn recover_catalog_from_local(&mut self, token: u64) -> Result<u64> {
-        self.check_writer()?;
         if let Err(e) = self.acquire_lease().await {
             let _ = self.release().await;
             return Err(e);
@@ -453,20 +512,82 @@ impl Vault {
             let plan = self.plan_catalog_recovery().await?;
             if plan.token != token {
                 return Err(Error::Stale(
-                    "storage changed since the preview; review the catalog recovery again".into(),
+                    "storage changed since the preview; review Restore File List again".into(),
                 ));
             }
             if !plan.allowed {
                 return Err(Error::Invalid(plan.reason));
             }
-            self.upload_snapshot().await?;
-            Ok(plan.local_version)
+            let v = plan.local_version;
+            let signed = self.signed_copy(v);
+            if signed.is_some() != plan.signed_copy {
+                return Err(Error::Stale(
+                    "this Mac's copy changed since the preview; review Restore File List again"
+                        .into(),
+                ));
+            }
+            if let Some(c) = &signed
+                && self.catalog_integrity().is_err()
+            {
+                // The working file is damaged as well: start again from the signed copy.
+                self.replace_catalog(&c.sqlite)?;
+            }
+            self.check_writer()?;
+            self.claim_writer = false;
+            let (data, sig) = match signed {
+                Some(c) => (c.data, c.signature),
+                None => self.sign_catalog(v).await?,
+            };
+            let damaged = self.snapshot_copies(v).await?.bad;
+            let name = self.keys.names().snapshot(v);
+            let id = self
+                .add_copy(ObjectKind::Catalog, &name, data.clone())
+                .await?;
+            self.catalog.set_snapshot_uploaded(v, &sig, &id)?;
+            self.keep_signed(v, &data);
+            self.state.uploaded_version = v;
+            self.state.high_water = self.state.high_water.max(v);
+            self.save_state()?;
+            self.retire_copies(&damaged).await?;
+            Ok(v)
         }
         .await;
         let rel = self.release().await;
         let v = r?;
         rel?;
         Ok(v)
+    }
+}
+
+/// What unlocks this Mac's key file.
+pub enum UnlockWith<'a> {
+    Passphrase(&'a [u8]),
+    QuickKey(&'a SecretKey32),
+}
+
+/// A vault that an ordinary unlock refuses, because storage lost the catalog this Mac published.
+/// It is opened from this Mac's files alone, and can do nothing but put that catalog back.
+pub struct CatalogRecovery(Vault);
+
+impl CatalogRecovery {
+    pub fn open(
+        home: &Home,
+        vault_id: [u8; 16],
+        backend: DynBackend,
+        key: UnlockWith<'_>,
+        settings: Settings,
+    ) -> Result<Self> {
+        Vault::open_for_recovery(home, vault_id, backend, key, settings).map(Self)
+    }
+
+    /// See [`Vault::plan_catalog_recovery`].
+    pub async fn plan(&mut self) -> Result<CatalogRecoveryPlan> {
+        self.0.plan_catalog_recovery().await
+    }
+
+    /// See [`Vault::recover_catalog_from_local`].
+    pub async fn publish(&mut self, token: u64) -> Result<u64> {
+        self.0.recover_catalog_from_local(token).await
     }
 }
 

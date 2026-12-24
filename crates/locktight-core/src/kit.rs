@@ -2,6 +2,9 @@
 //! `locktight init --save-kit` and by the Mac app ("Save as Text File…", from `init --json`'s
 //! `kit_text`); read by `locktight recover --kit-file` and the app's "Import Text File…"
 //! (`RecoveryKit.wordsFromKitText` in LockTightKit follows the same rules).
+//!
+//! A new vault takes no files until its kit is confirmed with the words themselves. The words are
+//! only ever shown or saved, never kept: if the setup is cut off, it continues with new ones.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -9,9 +12,14 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
+use crate::backend::{ObjectKind, retry};
 use crate::backup::key::local_date;
-use crate::crypto::RecoverySeed;
+use crate::crypto::{RecoverySeed, sha512};
 use crate::error::{Error, Result};
+use crate::names::config_name;
+use crate::vault::Vault;
+use crate::vaultfile::VaultConfig;
+use bytes::Bytes;
 
 /// The suggested file name, without `.txt`.
 pub const KIT_FILE_NAME: &str = "LockTight Recovery Kit";
@@ -49,6 +57,17 @@ pub fn kit_text(words: &str, vault_id_hex: &str, created_ts: i64) -> Zeroizing<S
     t += "  - Choose a passphrase for that Mac.\n";
     t += "  On the command line: locktight recover --kit-file \"LockTight Recovery Kit.txt\"\n";
     Zeroizing::new(t)
+}
+
+/// Which three of the 24 words to ask for (0-based, in order).
+pub fn positions_to_ask() -> [usize; 3] {
+    loop {
+        let mut p = crate::crypto::random_array::<3>().map(|b| b as usize % 24);
+        p.sort_unstable();
+        if p[0] != p[1] && p[1] != p[2] {
+            return p;
+        }
+    }
 }
 
 /// A BIP-39 English word: 3 to 8 lower-case letters.
@@ -114,7 +133,8 @@ pub fn words_from_text(text: &str) -> Result<Zeroizing<String>> {
 }
 
 /// Write a private text file that never replaces an existing one: readable only by this user
-/// and left out of Time Machine (the mark travels with the file when it is moved).
+/// and left out of Time Machine (the mark travels with the file when it is moved). It is read
+/// back before this returns. If anything fails, no part of it stays.
 pub fn write_private_file(path: &Path, text: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -127,10 +147,141 @@ pub fn write_private_file(path: &Path, text: &str) -> Result<()> {
             }
             _ => e.into(),
         })?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    crate::home::keep_out_of_time_machine(path);
-    Ok(())
+    let written = (|| -> Result<()> {
+        crate::home::keep_out_of_time_machine(path);
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        let back = Zeroizing::new(std::fs::read(path)?);
+        if back.as_slice() != text.as_bytes() {
+            return Err(Error::Integrity(format!(
+                "{} does not read back as written",
+                path.display()
+            )));
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+impl Vault {
+    /// The vault takes no files yet, because its recovery kit was never confirmed.
+    pub fn kit_pending(&self) -> bool {
+        self.state.kit_pending
+    }
+
+    /// The same, for a locked vault on this Mac.
+    pub fn kit_pending_in(vault_dir: &Path) -> bool {
+        std::fs::read(vault_dir.join("state.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v["kit_pending"] == true)
+    }
+
+    /// Finish creating the vault: someone shows that they have the recovery words, and the words
+    /// are proven to open the vault from what is on storage, as a new Mac would.
+    pub async fn confirm_recovery_kit(&mut self, words: &str) -> Result<()> {
+        let seed = RecoverySeed::from_words(words)?;
+        if seed.kem_secret().public() != self.config.recovery_public {
+            return Err(Error::BadRecoveryKit(
+                "these words do not belong to this vault".into(),
+            ));
+        }
+        let name = config_name(&self.config.recovery_public);
+        let copies = retry(&self.settings.retry, "download vault config", || {
+            self.backend.get_copies(ObjectKind::VaultConfig, &name)
+        })
+        .await?;
+        let opens = copies.iter().any(|(_, b)| {
+            VaultConfig::open_from_drive(&seed, b).is_ok_and(|(c, k)| {
+                c.vault_id == self.config.vault_id
+                    && k.master().expose() == self.keys.master().expose()
+            })
+        });
+        if !opens {
+            return Err(Error::Integrity(
+                "the words are right, but the vault's settings file on storage is missing or \
+                 damaged. Make a new recovery kit"
+                    .into(),
+            ));
+        }
+        self.trash_old_configs().await?;
+        self.state.kit_pending = false;
+        self.save_state()
+    }
+
+    /// Take files although nobody has shown that they have the recovery words. If this Mac is
+    /// lost, so is the vault. For tests.
+    pub fn accept_unconfirmed_kit(&mut self) -> Result<()> {
+        self.state.kit_pending = false;
+        self.save_state()
+    }
+
+    /// New recovery words for a vault that takes no files yet. The words are never stored, so
+    /// this is how a setup continues that was cut off after they were made. The earlier words
+    /// open nothing any more.
+    pub async fn new_recovery_kit(&mut self) -> Result<RecoverySeed> {
+        if !self.state.kit_pending {
+            return Err(Error::Invalid(
+                "this vault's recovery kit is confirmed; its words cannot be changed".into(),
+            ));
+        }
+        self.check_writer()?;
+        if let Err(e) = self.acquire_lease().await {
+            let _ = self.release().await;
+            return Err(e);
+        }
+        let r = async {
+            let seed = RecoverySeed::generate();
+            let config = VaultConfig::new(
+                &self.keys,
+                self.geometry,
+                &seed.kem_secret().public(),
+                self.config.created_at,
+            )?;
+            let sealed = Bytes::from(config.seal_for_drive()?);
+            let name = config_name(&config.recovery_public);
+            // Both names are noted first. Wherever this is cut off, the next attempt knows which
+            // files to remove: every one of these but the current one.
+            let old = config_name(&self.config.recovery_public);
+            self.state.old_configs.extend([old, name.clone()]);
+            self.save_state()?;
+            self.add_copy(ObjectKind::VaultConfig, &name, sealed.clone())
+                .await?;
+            crate::home::write_atomic(
+                &self.dir.join("vault.json"),
+                &serde_json::to_vec_pretty(&config)?,
+            )?;
+            self.config = config;
+            self.state.config_sha512 = Some(hex::encode(sha512(&sealed)));
+            self.save_state()?;
+            self.trash_old_configs().await?;
+            Ok::<_, Error>(seed)
+        }
+        .await;
+        let rel = self.release().await;
+        let seed = r?;
+        rel?;
+        Ok(seed)
+    }
+
+    async fn trash_old_configs(&mut self) -> Result<()> {
+        if self.state.old_configs.is_empty() {
+            return Ok(());
+        }
+        let current = config_name(&self.config.recovery_public);
+        let policy = self.settings.retry;
+        let listed = retry(&policy, "list folder", || self.backend.list()).await?;
+        for o in listed {
+            if o.name != current && self.state.old_configs.contains(&o.name) {
+                retry(&policy, "move to trash", || self.backend.trash(&o.id)).await?;
+            }
+        }
+        self.state.old_configs.clear();
+        self.save_state()
+    }
 }
 
 #[cfg(test)]

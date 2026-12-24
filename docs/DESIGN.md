@@ -1,6 +1,6 @@
 # LockTight design document
 
-**Status:** Phases 1 to 5 built and tested, as of 2026-12-21.
+**Status:** Phases 1 to 5 built and tested, as of 2026-12-23.
 
 This document explains how LockTight was designed and built: what is included, how each part
 works, and why each decision was made. It also records the changes made along the way and the
@@ -77,10 +77,10 @@ owner's other Drive files are never touched; Google itself enforces that.
 
 | Part | Language | Lines |
 |---|---|---|
-| `crates/locktight-core` (engine, with its tests) | Rust | about 32,000 |
-| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 9,400 |
-| `crates/locktight-cli` (command-line tool) | Rust | about 3,500 |
-| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 11,300 |
+| `crates/locktight-core` (engine, with its tests) | Rust | about 34,600 |
+| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 11,000 |
+| `crates/locktight-cli` (command-line tool) | Rust | about 4,000 |
+| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 12,300 |
 | `vendor/nfsserve` (patched NFS server library) | Rust | about 5,000 |
 
 ---
@@ -134,7 +134,7 @@ Added by the owner during the project:
 
 | Adversary | What they have | What LockTight does |
 |---|---|---|
-| Google, or anyone with the Drive data (now or years later) | Every byte in the LockTight folder, file names, sizes, timestamps | Uniform sizes, keyed random names, encryption of every byte, post-quantum key exchange and signatures |
+| Google, or anyone with the Drive data (now or years later) | Every byte in the LockTight folder, file names, sizes, timestamps | Files packed into blobs of one size, keyed random names, encryption of every byte, post-quantum key exchange and signatures |
 | A future quantum computer | The same data, stored now | ML-KEM-1024 and ML-DSA-87 (Category 5), AES-256 (Grover leaves about 128 bits) |
 | Someone who changes files on Drive | Write access to the folder | Every 64 KiB frame is authenticated, the catalog is signed, rollbacks are detected |
 | Another user account on the same Mac | Access to 127.0.0.1 | A 0700 mount folder, a secret per-session export path, HMAC-protected file handles, limits on connections and message sizes |
@@ -163,7 +163,10 @@ Added by the owner during the project:
 Anyone with the Drive data can see:
 
 - that LockTight is in use;
-- the number of 256 MiB files, so the stored volume to within 256 MiB;
+- the number of 256 MiB files, so the stored volume to within 256 MiB. This is the number of blobs, not
+  of the owner's files;
+- a few smaller files next to them: the settings, the lease and the file list, each padded to a fixed
+  size or to a power of two;
 - when uploads happen, and how many commits there have been;
 - the size bucket of the catalog snapshot (a power of two, at least 1 MiB).
 
@@ -254,7 +257,7 @@ on the Mac. On Drive it can only see files it created itself.
 | Job | Algorithm | Why |
 |---|---|---|
 | Data encryption | AES-256-GCM in 64 KiB frames | Hardware-accelerated on Apple Silicon (about 4.9 GB/s measured); AES-256 keeps about 128-bit strength against Grover's algorithm |
-| Key exchange (recovery kit, backups) | ML-KEM-1024 + X25519, combined | CNSA 2.0 Category 5, with a classical fallback |
+| Key exchange (recovery kit, backups) | ML-KEM-1024 + X25519, combined | CNSA 2.0 Category 5. Hybrid: both take part every time, and both would have to be broken |
 | Catalog and backup index signatures | ML-DSA-87 + Ed25519, both must verify | Same reasoning |
 | Key derivation | HKDF-SHA-512 | Standard, one input key gives many independent keys |
 | File integrity | SHA-512 of the plaintext | Catches compression bugs and cache corruption as well as tampering |
@@ -270,7 +273,9 @@ ciphertexts, both public keys and the context (the "X-Wing" style). Breaking one
 algorithms is not enough.
 
 **Algorithm agility.** Blob headers, catalog headers and key files carry a suite number (now 1).
-A future suite, for example with HQC (planned FIPS 207), can be added without rewriting old data.
+A future suite, for example with HQC (planned FIPS 207), can be added without rewriting old data. A
+file with a suite number that this version does not know is refused, with a message that asks for an
+update.
 
 ### Key hierarchy
 
@@ -315,7 +320,14 @@ MK ─ HKDF-SHA-512 ─┬─ blob key       (salt = blob id)
   Drive.
 - **KDF labels are fixed constants** (`locktight/blob/v1` and so on). The display name lives in one
   constant (`APP_NAME`) and renaming the app never changes a key.
-- **Keys in memory** are locked into RAM (`mlock`) and zeroed when dropped.
+- **Keys in memory, as far as possible.** LockTight's own 32-byte keys are wiped when they are no longer
+  needed. macOS is asked to keep them out of swap (`mlock`). It can refuse, and then LockTight says so
+  once in its log and carries on. The wiping of the libraries (ML-KEM, ML-DSA, AES-GCM, SHA-2, Argon2,
+  BIP-39) is switched on, and a test does not compile if one of the private key types loses it. Copies
+  that a compiler or a library makes for a moment, on the stack or in registers, cannot be ruled out.
+- **Checked against a second implementation.** Files made by version 1 of the format are kept in the
+  repository (`tests/fixtures/v1`). Every build must open them (`format_v1.rs`), and so must Apple's
+  CryptoKit, which shares no code with the Rust libraries (`FormatTests.swift`).
 - **Libraries.** The post-quantum code uses RustCrypto's `ml-kem` 0.3 and `ml-dsa` 0.1. They
   implement FIPS 203 and 204 in pure Rust but are **not independently audited**. All post-quantum
   calls are inside `crypto.rs`, so swapping in `aws-lc-rs` (FIPS-validated ML-KEM) is a contained
@@ -462,6 +474,9 @@ state before or the state after, never a mix.
 5. **Publish.** Upload the encrypted, signed snapshot.
 6. **Clean up.** Delete replaced blobs, replaced parity and snapshots beyond the two kept.
 
+A copy of the signed snapshot as it was published stays on the Mac (`snapshot.last`). If Drive loses the
+newest one, this copy goes back byte for byte (§19, F2).
+
 **Sync-down rules** (`l` = local version, `r` = newest on Drive, `uploaded` = newest this Mac
 published):
 
@@ -469,7 +484,7 @@ published):
 |---|---|
 | `r > l` | Download, check signature and vault id, use it. Refuse if `r` is below this Mac's high-water mark. |
 | `r < l` and `uploaded < l` | Our commit never reached Drive (crash between steps 4 and 5). Since fix 1 (§19), opening and syncing only report it; **Resume Upload** publishes it after a review. |
-| `r < l` and `uploaded = l` | Refuse: snapshots on Drive were removed or rolled back. |
+| `r < l` and `uploaded = l` | Refuse: snapshots on Drive were removed or rolled back. **Restore File List…** can put this Mac's copy back (§19, F2). |
 | `r = l` and `uploaded < l` | Download Drive's copy and compare commit ids. Same: it is ours (crash after upload). Different: another Mac won; adopt theirs, and our blobs become orphans. |
 
 The last row was added after the chaos tests found a hole. Without it, a Mac that crashed before
@@ -484,6 +499,9 @@ publishing could keep building on its own catalog and quietly drop another Mac's
 - For Finder uploads the token covers the commit id, every staged change and the identity of every
   destination, and it is checked again under the write lock (§19, fix 1). For other plans it is
   the first 8 bytes of the SHA-512 of the Pre-Flight Diff.
+- **What was reviewed is what is sent.** For files dropped on the Upload page the plan also remembers
+  which version of each file was reviewed. If the file has changed since, it is left out and named, and
+  the file in the vault stays (§19, F4).
 - Tokens use the full 64-bit range, and the app's JSON code keeps all 64 bits (tested).
 
 ### Several Macs
@@ -847,6 +865,9 @@ blob is checked against the blob's own tags.
    interrupted one (§19, fix 3). Before that fix, the damaged copy was trashed first, and a crash
    in between left the blob missing.
 
+**The settings file and the file list** follow the same rule. The replacement is made next to the damaged
+copy, read back by its own id, and only then does the damaged one go to the trash (§19, F8).
+
 **Why the original name.** Encryption is deterministic for a blob id, so the rebuilt blob is
 byte-for-byte the original. Its name, its parity and every file's pieces stay valid, and nothing
 else has to change. Rebuilt parity gets a fresh name instead, and the old one goes to the trash.
@@ -907,7 +928,8 @@ and which of them parity can repair. Repair is a separate step with its own prev
 
 `verify` without `--full` checks the control files and the listing without downloading data. The
 Full Check replaced the old `verify --full` as the deep check. `verify --full` still exists, now
-with the same damage reporting.
+with the same damage reporting. Both read every byte from storage. The copy of the newest blob on this
+Mac is never used for a check, because it says nothing about the one on Drive (§19, F5).
 
 ---
 
@@ -1235,7 +1257,9 @@ patches are listed in its README).
   - The owner sees exactly what will change first.
   - Finder never waits on the network.
 - **Details:**
-  - staged changes survive unmounting, crashes and restarts;
+  - staged changes survive unmounting, a crash of LockTight and a restart. After a power loss, an edit
+    that was not completely on the disk is held back and shown (§19, F1);
+  - an upload publishes everything as one version: moves, deletions, folders and files (§19, F7);
   - a partial write to a vault file first downloads it and checks its SHA-512 (copy-on-write);
     cutting a file to zero needs no download;
   - macOS clutter (`.DS_Store`, `.Spotlight-V100` and others) stays on the Mac and is never
@@ -1338,7 +1362,9 @@ patches are listed in its README).
 
 - **Crash leftovers.** If the process dies, the kernel keeps a dead mount. The next mount finds it
   in the kernel's mount table (which reads nothing on the mount, so it cannot hang), recognizes it
-  as LockTight's, force-unmounts it in about 10 seconds and mounts again.
+  as LockTight's, force-unmounts it in about 10 seconds and mounts again. A lock per folder and per
+  vault shows whether a process still stands behind a mount, so a mount that is in use is never removed
+  (`place.rs`; §19, F11).
 - **Unmounting** tries `unmount(2)`, then `umount`, then `diskutil unmount`. The last one works
   through Disk Arbitration.
 - **Discovered while building:** macOS treats the mount as a network volume. Finder can open it
@@ -1392,8 +1418,12 @@ patches are listed in its README).
 
 - **Auto-lock** after 15 minutes to 24 hours, or never, counted from unlocking (the plan's
   re-authentication timer).
-- **On sleep:** locks when the Mac sleeps (on by default).
-- **Running jobs:** a running upload, check or repair postpones any lock until it ends, because
+- **On sleep** there are three choices in **Settings → General** (2026-12-23):
+  - *Lock, but let a running job finish first* (the default). If a job runs, the vault stays unlocked
+    while the Mac sleeps, and locks when the job has ended after waking up. The settings say so.
+  - *Lock, and stop a running job.* The keys are out of memory before the Mac sleeps.
+  - *Stay unlocked.*
+- **Running jobs:** a running upload, check or repair postpones the timed lock until it ends, because
   locking stops the job. A paused upload counts as running (§12).
 - **Quitting** asks first if a job would stop, then locks.
 - **A mount started in Terminal** shows as unlocked and is locked through its control socket.
@@ -1416,7 +1446,9 @@ patches are listed in its README).
   - **Save as Text File…** (owner, 2026-12-20): readable only by the owner, left out of Time
     Machine, with a warning before saving into iCloud Drive, Google Drive or Dropbox;
   - the owner confirms the words were saved, then types 3 random words back;
-  - the words are not stored and cannot be shown again.
+  - the words are not stored and cannot be shown again;
+  - **the vault takes no files before that** (2026-12-23, §19, F3). If the setup is cut off, the lock
+    screen offers **Finish Setting Up**, which makes new words.
 - **More than one vault (2026-12-22).** The lock screen has **Create or Recover Another Vault…**. It
   opens the same pages as the first run, and the vaults already on the Mac stay as they are. With
   two or more vaults, the lock screen and the menu show which one to unlock. Before, a second vault
@@ -1553,7 +1585,8 @@ notified once. An upload that the owner stopped is not started again until its n
    changes wait in Finder Changes, and a notification asks the owner to review them.
 
 **Status:** a line in the menu bar window, on the Overview and on Finder Changes says when the
-next upload is, or why it is waiting.
+next upload is, or why it is waiting. Settings shows the last upload that finished, and separately the last
+try with its reason if it did not (§19, F10).
 
 **A break in automatic uploads (owner, 2026-12-21).** **Pause Automatic Uploads** holds them for 1
 hour, until 6:00 AM tomorrow, or until they are resumed. It is on Finder Changes, in the menu bar
@@ -1724,7 +1757,9 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 3. The owner chooses a passphrase that meets the rule.
 4. The core makes the master key and the 24-word recovery kit. It seals the config to the recovery
    key and uploads it under its derived name, and writes the passphrase-wrapped key file on the Mac.
-5. The app shows the kit. The owner saves it (paper, print or text file) and types 3 words back.
+5. The app shows the kit. The owner saves it (paper, print or text file) and types 3 words back. The core
+   then checks that the words open the settings on Drive, as a new Mac would. Only now does the vault
+   take files.
 6. The vault unlocks and opens in Finder at `~/LockTight`.
 
 ### Unlock and lock
@@ -1744,10 +1779,9 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 3. **Upload These Changes** sends the preview's token back:
    1. sync down;
    2. check the token;
-   3. apply folder changes and renames;
-   4. upload new and changed files in one batch;
-   5. publish the catalog;
-   6. delete what was replaced.
+   3. upload new and changed files;
+   4. publish one catalog with the files, the folder changes, the moves and the deletions;
+   5. delete what was replaced.
 4. Staged items turn into vault items, keeping their file ids.
 
 ### Automatic upload
@@ -1756,14 +1790,15 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
    for the Pre-Flight Diff.
 2. If it would delete or replace more than the set number of files, it stops and notifies the
    owner.
-3. Otherwise it commits with the preview's token, as above, and records the time.
+3. Otherwise it commits with the preview's token, as above. The time is recorded when the upload has
+   finished.
 
 ### Upload page (drag and drop)
 
 1. The owner drops files or folders from anywhere on the Mac.
 2. The app shows the Pre-Flight Diff of where they will go.
 3. On confirmation, they stream from where they are, through compression and encryption, to
-   Drive. Nothing is copied to the SSD first.
+   Drive. Nothing is copied to the SSD first. A file that changed after step 2 is left out and named.
 4. This page is refused while Finder changes are staged, so the two cannot conflict.
 
 ### Reading a file
@@ -1796,7 +1831,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
    will.
 3. The report lists damaged files and what parity can fix.
 4. **Repair** previews what it will rebuild and download, rebuilds, checks every tag and hash,
-   trashes the damaged copies and uploads.
+   uploads, reads the result back, and only then trashes the damaged copies.
 
 ### A new or replacement Mac
 
@@ -1807,24 +1842,28 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 4. The owner chooses a passphrase for this Mac. A key file is written, and the newest catalog is
    pulled.
 5. If the config or catalog on Drive is damaged, recovery stops with a message saying the words are
-   fine and naming `repair`, and leaves nothing half set up.
+   fine and naming `repair`, and leaves nothing half set up. If Drive holds a damaged and a good copy,
+   the good one is used.
 
 ### Backup run and restore
 
 1. **A run** reads changed files, compresses and encrypts them under a fresh run key, uploads
    them, and spot-checks 5% of blobs. It signs and uploads the version index last, then removes
-   the oldest version and frees space.
+   the oldest version and frees space. Damaged data is written again from this Mac. Files that only an
+   older version had, and that are gone from this Mac, are named in the result.
 2. **A restore** needs the key file and the Google account. It checks the signed index, downloads
    the pieces, and checks every file's SHA-512.
 
 ### Delete Vault
 
 1. The owner types the vault's short ID and the passphrase.
-2. The core takes the lease and trashes the vault's files: blobs and snapshots first, then the
-   config, then the lease.
-3. Only then is the vault removed from the Mac, so an interrupted run can be finished by running it
+2. The core lists the vault's files, takes the lease and looks again. If another Mac has become the
+   writer, or the files are not exactly the ones listed (in Terminal, the ones the owner saw), nothing is
+   removed.
+3. It trashes the vault's files: blobs and snapshots first, then the config, then the lease.
+4. Only then is the vault removed from the Mac, so an interrupted run can be finished by running it
    again.
-4. Restoring the files from the Drive trash and recovering with the 24 words brings the vault back.
+5. Restoring the files from the Drive trash and recovering with the 24 words brings the vault back.
 
 ---
 
@@ -1855,20 +1894,21 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 181 passed, 2 skipped by default (including the 650 MB production-blob test) |
+| Rust tests (`cargo test --workspace`) | 219 passed. 4 are skipped by default: the 650 MB production-blob test (passed when run on its own), a benchmark, and two helpers for other tests |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 48 passed, including the integration tests |
-| `scripts/feature-tests.sh` (damage and every command) | 138 of 138 |
+| Swift tests (`swift test`) | 55 passed, including the integration tests |
+| `scripts/feature-tests.sh` (damage and every command) | 154 of 154 |
 | `scripts/app-signin-test.sh` (Google's sign-out and a Drive API that is off, seen from the app) | 7 of 7 |
-| `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 70 of 70 |
+| `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 84 of 84 |
 | `scripts/build-dmg.sh` (the installer checks itself) | passed; the app installed from it opens its setup window on the first start |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, and a second vault recovered next to the first |
-| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23 with the audited build, including a Finder tag and the free space that Finder sees |
+| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review and again with its fixes, which changed the way writes are answered |
 | `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 |
 | `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22 |
 | `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, and again on 2026-12-23 with the audited build |
-| `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before the fixes; 58 of 58 as a local dry run after them |
-| `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before the fixes; 26 of 26 as a local dry run after them |
+| `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before both reviews; 58 of 58 against the stand-in for Google after them |
+| `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before both reviews; 26 of 26 against the stand-in for Google after them |
+| `scripts/live-repair-selftest.sh` (the safety of those two) | 22 of 22 |
 
 ### What each suite covers
 
@@ -1877,12 +1917,16 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | Core unit tests | Google's request budget and the shared pause; frame cipher and tamper detection, hybrid KEM and signatures, recovery words, blob header, keyed names, catalog, snapshots, sealed config, key file, best-fit order |
 | `roundtrip` | Every command on a local backend; two vaults and user files in one folder; damage pinned to exactly the files touched; damaged control files noticed and repaired |
 | `chaos` | 4 seeds × 120 random operations with 3% failures and random crashes; parity audited after every step; a fresh Mac recovers at the end. 4,400 operations with 114 crashes were run during development. |
+| `reaudit` (core) | The second review: a lost file list put back by a new process, a repair of the settings and the file list cut off at every point, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage |
+| `reaudit` (mount) | The second review: lost contents never empty a file, writes called safe only once they are, resizing, saving during uploads, a mixed batch as one version, a reused number, requests in the moment an upload ends |
+| `format_v1` and `FormatTests` | Files kept from version 1 of the format open with every later build, and with Apple's CryptoKit |
+| `locked_memory` | LockTight still works when macOS refuses to lock its keys in memory |
 | `multimac` | A recovered Mac is read-only until a confirmed takeover; a second operation on one Mac fails before writing; the lease never overwrites another holder; unpublished commits wait for Resume; the file list restored from this Mac; snapshots uploaded but not recorded |
 | `approval` (mount) | A stale Finder preview writes nothing and the fresh one names the replacement; the scheduled upload's limit is checked on the real plan; opening leaves an unfinished upload pending |
 | `safe_restore` and `safe_write` | Restore never follows links, never replaces a file it was not asked to, stays inside the folder, keeps existing folders' metadata, and leaves no partial plaintext |
 | `fake_drive` | The real Drive client against the fake: lifecycle, every failure mode, answers cut off part way, sign-in (including a forged redirect), a sign-out during an upload and a backup, another Google account, a Drive without enough room or that fills up half-way, an upload that Google dropped, coexistence with decoys, Delete Vault, old folders, stray cleanup, What Google Sees, and what Google can see (names, sizes, no markers, entropy above 7.99 bits per byte) |
 | `parity` | One and two losses rebuilt exactly with the predicted downloads; three refused; frame-level repair; damaged parity; the tail; pause and resume of the check; sampling; one repair interrupted at about 24 points |
-| `backup` | 11 tests: round trips, damage, swapped and rolled-back versions, lost index, new key, pinning, two targets, interrupted runs, freeing space |
+| `backup` | 12 tests: round trips, damage, swapped and rolled-back versions, lost index, new key, pinning, two targets, interrupted runs, freeing space |
 | `hostile` (mount) | What another program or a crafted file could do: vanishing clients, a huge message, false lengths, silent connections, a nearly full disk, positions past the end, crafted zip files |
 | Mount tests | The filesystem driven as NFS drives it: zip browsing, Finder-style edits, the exact Pre-Flight Diff, file ids kept after commit, restart, Slow mode, pins, kept-offline pages outside the cache limit, the adjustable download limit, a tampered SSD cache, a blob damaged while mounted |
 | `outage` | The connection cut during an upload and during a restore: a short cut is waited out with exact data and the app's waiting notice; a long cut stops cleanly with nothing published and no partial file, the same job runs again, and Clean Up removes what the cut-off upload left; Finder-style reads and server errors are not waited out; an upload with a Stop button waits out a longer outage, and stops when another Mac took over meanwhile |
@@ -2059,6 +2103,8 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
   1 GiB before each upload, uploads that wait out any outage (all in §12), and vault names (§14).
 - **Security audit and disk room (2026-12-23).** The owner asked for a last audit and a failsafe. It
   led to 12 fixes and to the rule that LockTight always leaves 5 GiB on this Mac's disk (§19).
+- **A second developer review (2026-12-23).** It covered commit `dc6ac3c` and led to 11 changes. The main
+  one is about edits in Finder that a power loss cuts off (§19).
 - **Ready for others as a beta (2026-12-23).** The owner decided that each person sets up their own
   Google Cloud project. That led to the setup guide, the steps in the app, the installer (§14), the
   license notices, and a README that says how AI was used.
@@ -2201,7 +2247,8 @@ inside the chosen folder and keeps existing files.
 - **Catalog recovery from this Mac.** If the current catalog on Drive is damaged or missing,
   **Restore File List…** (Check & Repair, or `locktight repair --catalog-from-mac`) shows the last
   checked catalog on this Mac, its version and date, and what Drive holds now. After a confirm it
-  publishes that catalog as the next version.
+  puts that catalog back as the version it is. (The first version of this fix could not start after a
+  restart. See F2 below.)
 
 **Why.** The vault only needs one active client. Making that rule explicit is simpler and safer
 than merging the work of two writers.
@@ -2241,15 +2288,59 @@ about 24 points and checks each outcome; unit tests of the lock.
   builds set.
 - **Live tests on a separate account.** `live-repair-test.sh` needs `LIVE_TOKEN_FILE`, the sign-in
   of a separate Google test account. It refuses to run if that is the same account as this Mac's
-  main sign-in; it compares Google's permission ids, never addresses. Every damage call passes
-  `--only-ids` with the ids of objects this run created. `test-damage` refuses any other object,
-  and any name that two objects share. The listing is treated as data: it only finds objects by
-  exact name.
+  main sign-in; it compares Google's permission ids, never addresses. The first version worked out which
+  files were its own from folder listings. The second review found that this was not safe enough, and F9
+  below describes what replaced it.
 
 **Tests.** 2 unit tests of the address rules; a fake-Drive test in which unapproved addresses send
 no request at all and a foreign upload address is refused; Swift tests of the environment and of
 the helper check (a link and an unsigned bundle are refused); a dry run of the live script on a
 local folder with the restricted damage tool (58 and 26 checks).
+
+### Second developer review (2026-12-23)
+
+The second developer reviewed commit `dc6ac3c`: they built it twice, compared the result with the app, and
+wrote extra tests. They found no hidden upload and no sign of a replaced program. They did find that
+three of the four fixes above were incomplete, and reported 11 findings, F1 to F11. F1 to F6 were
+reproduced with a test. Each one was confirmed in the code before it was changed, and each change has a
+test. The reviewer has not checked the changes yet.
+
+| # | What was found | What was changed |
+|---|---|---|
+| F1 | If the contents of a Finder edit were lost (a power cut, a disk error), LockTight made an empty file in their place and could upload it over the good one | Missing contents never become an empty file. Such an edit is marked *incomplete*: it cannot be read and is never uploaded, and the vault keeps its version. The owner keeps what is left, discards the edit, or saves the file again (`stage.rs`) |
+| F1 | The mount told macOS that a write was safely on the disk when it was not | Writes are answered as "not yet on the disk", and macOS's request to make them safe (`COMMIT`) is carried out with `fsync` |
+| F2 | After a restart, **Restore File List** could not start, because opening the vault refused first | It opens from this Mac's files alone, in the locked app and in Terminal, and can do nothing else. It puts back the signed copy that was published, as the version it was, after it has checked storage and the writer again |
+| F3 | A vault took files even if its recovery kit had never reached the owner | It takes files only after the words are shown to be there and to open the settings on Drive. A setup that was cut off continues with new words. The kit file is written to a private file first, read back, and then put in place |
+| F4 | The Upload page could send a newer version of a file than the one reviewed | The plan remembers which version was reviewed. A file that replaces another is compared by its contents, a new file by its identity, size and dates. If it changed, it is left out and named |
+| F5 | `verify --full` used the copy of the newest blob on this Mac, so damage on Drive could go unseen | Checks read every byte from storage |
+| F6 | Changing the size of a file in Finder could make the mount wait for itself for ever | The size change uses the file that is already open. Saving, resizing and the snapshot for an upload take turns |
+| F7 | An upload that was stopped could leave the moves and deletions published without the files | Everything in a batch is published as one version, or nothing is |
+| F8 | Repair could remove a damaged settings file or file list before the new one was safe | The new one is made next to it, read back by its own id, and only then does the damaged one go to the trash. Whoever reads these files tries every copy and uses one that verifies |
+| F9 | The live damage test worked out its own files from folder listings, and could take a stranger's file for its own | It uses a folder of its own, notes the id of every file when Google returns it, and refuses all others. It stops if an account or a listing is not clear. `scripts/live-repair-selftest.sh` tests this against a stand-in for Google |
+| F10 | During sleep the vault could stay unlocked without saying so, and "last automatic upload" was set before the upload had finished | The sleep setting has three choices and says what each one does. The last finished upload and the last try are shown separately (§14) |
+| F11 | A number that SQLite had used before could lead an edit to another file | Every item has a lasting identity, and an edit follows that |
+| F11 | A move was checked before the lock and not again under it | It is worked out again under the lock, and a folder can never end up inside itself |
+| F11 | Two vaults asking for the same folder could remove each other's mount | One lock per folder and per vault, held as long as the mount runs (`place.rs`) |
+| F11 | Delete Vault did not look again after it had taken the lease | It does, and removes nothing if the writer or the files are different |
+
+**Also from the review:** the wording about memory and about the hybrid algorithms (§5), a check of the
+suite number, kept files that every later build must open, a second implementation that opens them, the
+exact library versions in every build (`--locked`), a build that stops if a test command is in the app, and
+the minimum Rust version that the libraries really need (1.89). When a chosen restore folder leads
+somewhere else through a link, LockTight now says where the files will go.
+
+**Found while testing the changes, and fixed:**
+- **The moment an upload ends.** An upload gives the files in Finder new internal numbers. A request that
+  had looked up the old number just before could be told that the file no longer exists. It happened in 5
+  of about 990 runs under load. Numbers are now looked up only while nothing can change them. More than
+  1,000 runs since then had no failure.
+- **Clean Up and repair while a file is being read.** The data can move between the lookup and the read.
+  The mount now answers "ask again later", and macOS does.
+- **Backups:** when damage was found in data that only the older version had, the result did not name the
+  files. It does now.
+
+**What was not changed.** The reviewer recommends signed releases, a Developer ID and automatic tests on
+every change. Those are steps for the owner ([RELEASE.md](RELEASE.md)).
 
 ### What changed for the owner
 
@@ -2258,6 +2349,9 @@ local folder with the restricted damage tool (58 and 26 checks).
 - An unfinished upload is never published without a review.
 - An upload whose preview went stale is refused, and the app shows a fresh preview.
 - The live damage test needs a separate Google test account.
+- A new vault asks for three of the recovery words before it takes files.
+- A Finder edit that a power loss cut off is shown under Finder Changes, and is not uploaded.
+- A file that changes between the review and the upload is left out and named.
 
 ### Security audit (2026-12-23)
 
@@ -2343,8 +2437,11 @@ parity, 1,280 MiB went up at 22.4 MiB/s and the file came down at 34.3 MiB/s. Th
 
 - On the real Google Drive: Clean Up of duplicate and odd-sized strays (tested against the fake
   Drive).
-- Most developer-review fixes on the real Google Drive. The upload address check did run there in
-  the speed tests (2026-12-21), and Google's upload addresses passed it.
+- Most developer-review fixes on the real Google Drive, those of the second review included. The upload
+  address check did run there in the speed tests (2026-12-21), and Google's upload addresses passed it.
+- The live damage test with its new safety rules. It has only run against the stand-in for Google.
+- A real power cut while a file is being saved. The tests take the contents away and pretend a restart.
+- Rust 1.89, the oldest version the libraries accept. The builds use 1.100.
 - Wi-Fi or the router really switched off during a transfer. The live test cuts LockTight's own
   connection to Google for 20 seconds, and the rest of the Mac stays online.
 - Pausing and stopping a backup on the real Google Drive.
@@ -2399,8 +2496,14 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **Each upload that touches the Active Tail sends 256 MiB.** Batching and the daily default
   limit it.
 - **The newest small files are not covered by parity** until the tail fills.
-- **Staged changes are unencrypted on the Mac and not fsync'd.** A power cut can lose the last few
-  seconds of writes. Automatic upload limits how long they wait.
+- **Staged changes are unencrypted on the Mac**, and a power cut can lose the last seconds of what was
+  being saved. LockTight then holds that file back and says so. It never uploads a damaged or empty file
+  in its place (§19, F1). Automatic upload limits how long changes wait.
+- **An upload can leave a file out.** A new file on the Upload page whose contents, date or tags change
+  between the review and the upload is left out and named. A file that something writes to all the time
+  can therefore not be uploaded there directly. Backups are not affected.
+- **By default the vault stays unlocked while the Mac sleeps if a job is running.** Settings has a choice
+  that locks at once.
 - **A brand-new Mac can be shown an older catalog** without noticing.
 - **Only one Mac writes.** Moving the writer to another Mac needs the owner to confirm that
   LockTight has stopped on the old one.

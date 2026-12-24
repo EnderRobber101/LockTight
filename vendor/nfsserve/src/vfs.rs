@@ -131,6 +131,10 @@ pub trait NFSFileSystem: Sync {
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3>;
 
+    /// LockTight: put everything written to the file so far on stable storage, and return only
+    /// when it is there.
+    async fn commit(&self, id: fileid3) -> Result<fattr3, nfsstat3>;
+
     /// Creates a file with the following attributes.
     /// If not supported due to readonly file system
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)

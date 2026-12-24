@@ -62,6 +62,10 @@ impl Backend for Line {
         up(&self.down)?;
         self.inner.put_named(kind, name, data).await
     }
+    async fn create_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        up(&self.down)?;
+        self.inner.create_named(kind, name, data).await
+    }
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
         up(&self.down)?;
         self.inner.get_named(kind, name).await
@@ -141,7 +145,7 @@ impl Fx {
             ms_per_piece: AtomicU64::new(0),
             down: Arc::new(AtomicBool::new(false)),
         });
-        let (v, seed) = Vault::create(
+        let (mut v, seed) = Vault::create(
             &Home::new(tmp.path().join("home")).unwrap(),
             BackendSpec::Local { path: drive },
             line.clone(),
@@ -153,6 +157,7 @@ impl Fx {
         )
         .await
         .unwrap();
+        v.accept_unconfirmed_kit().unwrap();
         Fx { tmp, line, seed, v }
     }
 
@@ -323,24 +328,27 @@ impl Drop for Busy {
     }
 }
 
-fn steps(b: &[u8]) -> usize {
-    b.windows(2).filter(|w| w[0] != w[1]).count()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_file_that_changes_is_stored_as_it_was_at_one_moment() {
+async fn a_file_that_changes_is_never_stored_as_a_mix() {
     let mut fx = Fx::new().await;
     fx.write("D/other.bin", &noise(300_000));
     // One read in one go and one cloned up front (64 MiB and more).
-    for (i, size) in [9 << 20, 66 << 20].into_iter().enumerate() {
+    for size in [9 << 20, 66 << 20] {
         let p = fx.path("D/busy.bin");
         let busy = Busy::new(&p, size);
         let r = fx.put("D").await;
         drop(busy);
-        assert!(r.left_out.is_empty(), "{:?}", r.left_out);
+        // By the time it is read it is no longer what was reviewed.
+        assert_eq!(r.left_out.len(), 1, "{r:?}");
+        assert!(r.left_out[0].reason.contains("after you reviewed it"));
+        assert!(fx.v.read_to_memory("/D/busy.bin").await.is_err());
+        // At rest it goes up whole.
+        let r = fx.put("D").await;
+        assert_eq!((r.files, r.left_out.len()), (1, 0), "{r:?}");
         let got = fx.v.read_to_memory("/D/busy.bin").await.unwrap();
-        assert_eq!(got.len(), size);
-        assert!(steps(&got) <= 1, "round {i}: a mix of {}", steps(&got) + 1);
+        assert!(got == std::fs::read(&p).unwrap());
+        let plan = fx.v.plan_rm(&["/D/busy.bin".into()], false).unwrap();
+        fx.v.execute_rm(plan).await.unwrap();
     }
     assert_eq!(
         std::fs::read_dir(fx.v.dir().join("clones"))

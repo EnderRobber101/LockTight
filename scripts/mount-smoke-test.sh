@@ -50,7 +50,7 @@ echo "hello from the vault" >"$SRC/docs/readme.txt"
 seq 1 200000 >"$SRC/docs/sub/numbers.txt"
 head -c 3000000 /dev/urandom >"$SRC/photos/pic.raw"
 (cd "$SRC" && zip -q -r bundle.zip docs)
-"$LT" init --backend "local:$W/drive" --blob-size 1MiB --kdf-memory-mib 8 --parity 4+2 \
+"$LT" init --backend "local:$W/drive" --blob-size 1MiB --kdf-memory-mib 8 --parity 4+2 --no-kit-check \
     >"$W/init.out" 2>&1 || fail "init: $(tail -3 "$W/init.out")"
 "$LT" put "$SRC/docs" "$SRC/photos" "$SRC/bundle.zip" -y | tail -1
 

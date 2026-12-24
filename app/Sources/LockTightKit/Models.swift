@@ -98,15 +98,18 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     public var mounted: MountInfo?
     /// The name the person gave it, if any.
     public var name: String?
+    /// Its recovery kit was never confirmed, so it takes no files yet.
+    public var kitPending: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, backend, createdAt, dir, quickUnlock, mounted, name
+        case id, backend, createdAt, dir, quickUnlock, mounted, name, kitPending
         case isDefault = "default"
     }
 
     public init(id: String, backend: String, createdAt: Int64, isDefault: Bool, dir: String,
-                quickUnlock: Bool, mounted: MountInfo?, name: String? = nil) {
+                quickUnlock: Bool, mounted: MountInfo?, name: String? = nil, kitPending: Bool? = nil) {
         self.name = name
+        self.kitPending = kitPending
         self.id = id
         self.backend = backend
         self.createdAt = createdAt
@@ -326,6 +329,8 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var vaultVersion: UInt64
     public var stagedItems: Int
     public var stagedBytes: UInt64
+    /// Finder edits that were cut off: they are not uploaded until someone looks at them.
+    public var incompleteItems: Int?
     public var localOnlyItems: Int
     public var committing: Bool
     public var job: JobView?
@@ -427,7 +432,12 @@ public struct CatalogRecoveryPlanReply: Codable, Equatable, Sendable {
     public var localCreated: Int64?
     public var remoteVersions: [UInt64]
     public var remoteCopyDamaged: Bool
+    /// The signed file as this Mac last published it; otherwise its working copy, signed again.
+    public var signedCopy: Bool
     public var missingBlobs: Int
+    /// The files that need a missing blob.
+    public var affectedFiles: [String]
+    public var missingParity: Int
     public var allowed: Bool
     public var reason: String
     public var token: UInt64
@@ -495,12 +505,15 @@ public struct ChangeSet: Codable, Equatable, Sendable {
     public var attrsChanged: [String]
     /// Files that are not uploaded (they can't be read).
     public var leftOut: [LeftOut]
+    /// Finder edits that were cut off, so part of the file is missing on this Mac. They are not
+    /// uploaded, and the vault keeps the version it has.
+    public var incomplete: [LeftOut]
 
     public init(operation: String = "", renamed: [Rename] = [], added: [FileChange] = [],
                 overwritten: [Overwrite] = [], deleted: [FileChange] = [], purged: [FileChange] = [],
                 unchanged: [String] = [], dirsCreated: [String] = [], blobsDeleted: [BlobChange] = [],
                 blobsRewritten: [BlobChange] = [], notes: [String] = [],
-                attrsChanged: [String] = [], leftOut: [LeftOut] = []) {
+                attrsChanged: [String] = [], leftOut: [LeftOut] = [], incomplete: [LeftOut] = []) {
         self.operation = operation
         self.renamed = renamed
         self.added = added
@@ -514,6 +527,7 @@ public struct ChangeSet: Codable, Equatable, Sendable {
         self.notes = notes
         self.attrsChanged = attrsChanged
         self.leftOut = leftOut
+        self.incomplete = incomplete
     }
 
     public init(from decoder: Decoder) throws {
@@ -531,6 +545,7 @@ public struct ChangeSet: Codable, Equatable, Sendable {
         notes = try c.list(.notes)
         attrsChanged = try c.list(.attrsChanged)
         leftOut = try c.list(.leftOut)
+        incomplete = try c.list(.incomplete)
     }
 
     /// Nothing would change.

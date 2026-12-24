@@ -1,11 +1,13 @@
 # LockTight
 
-Post-quantum encrypted, zero-metadata storage on your own Google Drive, for macOS.
+Post-quantum encrypted storage on your own Google Drive, for macOS.
 
-Your files are packed into identically sized 256 MiB encrypted blobs with random names. Google
-sees a folder of same-size random-looking files: no file names, sizes, counts, folders or
-contents. Keys use ML-KEM-1024 + X25519 (hybrid, quantum-resistant), the catalog is signed with
-ML-DSA-87 + Ed25519, and data is encrypted with AES-256-GCM.
+LockTight encrypts the contents, names and folder structure of your files. Files are packed into
+256 MiB blobs with random names, so Google does not see the name, size or number of your files. It
+does see how much is stored, a few smaller helper files, and when LockTight uploads
+([what still leaks](docs/DESIGN.md#what-still-leaks)). Keys use ML-KEM-1024 + X25519 (hybrid,
+quantum-resistant), the file list is signed with ML-DSA-87 + Ed25519, and data is encrypted with
+AES-256-GCM.
 
 > **Status: beta.** No outside expert has reviewed the encryption yet, and the post-quantum libraries it
 > uses are not independently audited. Do not let LockTight hold the only copy of anything important.
@@ -43,7 +45,10 @@ documentation**. The owner of the project planned it, made the design decisions,
 tested the app on a real Mac and a real Google Drive.
 
 What that means for its security:
-- The owner and a second developer reviewed the project and reported four problems. All are fixed.
+- A second developer has reviewed the project twice. The first review reported four problems. The
+  second (2026-12-23, of commit `dc6ac3c`) found that three of the four fixes were incomplete, and
+  reported 11 findings, six of them reproduced. All 11 have been changed since, and each has a test. The
+  reviewer has not checked these changes yet.
 - The security audit of 2026-12-23 was done by the same AI that wrote the code. It found and fixed 12
   problems, but it does not count as an independent review.
 - The encryption uses published algorithms from existing libraries. The way LockTight combines them,
@@ -65,7 +70,7 @@ What that means for its security:
 
 ## Build
 
-Requires Rust 1.88+ (developed with 1.100) on macOS.
+Requires Rust 1.89 or later (developed with 1.100) on macOS.
 
 ```bash
 cargo build --release
@@ -107,7 +112,9 @@ through connecting Google Drive and creating a vault, or recovering one from you
 After that:
 - **Unlock** with your passphrase or Touch ID. The vault appears in Finder at `~/LockTight`.
 - **Lock** from the menu, automatically after 15 minutes to 24 hours (counted from unlocking), or
-  when the Mac sleeps. Quitting the app also locks. If the app crashes, the mount locks itself.
+  when the Mac sleeps. An upload, check or repair that is running finishes first, so the vault can stay
+  unlocked while the Mac sleeps. To lock at once every time, choose **Lock, and stop a running job** in
+  **Settings → General**. Quitting the app also locks. If the app crashes, the mount locks itself.
 
 Everything the CLI does for day-to-day use is in the main window. Its sidebar has three groups:
 
@@ -134,7 +141,11 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
 - **Pause, Resume and Stop** are under the progress bar of every upload and backup, in the window
   and in the menu bar. Pause keeps what was sent and continues from there; LockTight stays
   unlocked meanwhile. Stop removes what was sent, and the next upload starts over. Your files and
-  changes stay on the Mac either way.
+  changes stay on the Mac either way. A batch of Finder changes becomes one new version of the vault or
+  none, so a stopped upload leaves no half of it behind.
+- **Cut-off edits:** if the Mac loses power while a file is being saved in the LockTight folder,
+  part of that file can be missing. LockTight does not upload it, keeps the version in the vault, and
+  lists it under **Finder Changes**, where you keep what is left or discard the edit.
 - **Offline Files:** keeps chosen files in the encrypted SSD cache.
 - **Recently Deleted:** files and folders you deleted, newest first, each with **Restore**, until
   Clean Up removes them for good.
@@ -213,6 +224,7 @@ anything. `--yes` skips the question (the diff is still printed); `--dry-run` on
 | Command | What it does |
 |---|---|
 | `init [--backend drive\|local:PATH] [--parity 40+2] [--save-kit FILE]` | Create a vault and print the 24-word recovery kit (`--save-kit` also writes it to a text file) |
+| `kit confirm [--kit-file FILE]` / `kit new [--save-kit FILE]` | A new vault takes no files until you show that you have its 24 words. `init` asks for three of them; `kit confirm` does it later, and `kit new` makes new words if the setup was cut off |
 | `recover [--backend …] [--kit-file FILE]` | Set up this Mac from the recovery kit: typed, or read from the kit's text file (the 24 words find the vault) |
 | `storage` | Room left on Google Drive, the vault's size, wasted space, the last Full Check, and a warning when Drive is filling up |
 | `name [NEW]` | Show or change the vault's name (`init --name` sets it from the start). It is encrypted on Drive |
@@ -228,9 +240,9 @@ anything. `--yes` skips the question (the diff is still printed); `--dry-run` on
 | `mkdir PATH` / `mv SRC DST` | Folders and renames (catalog only, instant) |
 | `gc [--older-than 30d]` | Purge deleted files and free Drive space |
 | `defrag [--threshold 0.2] [--path DIR]` | Repack fragmented blobs, verified before commit |
-| `verify [--full]` | Check every blob and parity object exists (`--full`: download and hash every file) |
+| `verify [--full]` | Check every blob and parity object exists (`--full`: download every file from storage and hash it) |
 | `check [--sample 5%] [--max-rate 5MiB] [--restart] [--pause]` | Full Check of every blob, file and parity object, with a data-use notice first. Ctrl-C pauses; run it again to continue |
-| `repair [--catalog-from-mac]` | Rebuild missing or damaged blobs and parity from the rest of their group. Each rebuilt object is uploaded and checked before the damaged copy goes to the trash, and an interrupted repair is finished or undone next time. `--catalog-from-mac` restores the file list from this Mac's last checked copy when the one on Drive is damaged or missing |
+| `repair [--catalog-from-mac]` | Rebuild missing or damaged blobs and parity from the rest of their group. Each rebuilt object is uploaded and checked before the damaged copy goes to the trash, and an interrupted repair is finished or undone next time. `--catalog-from-mac` puts back the file list this Mac last published when the one on Drive is damaged or missing. It works while the vault cannot be opened |
 | `resume` | Finish an upload an interruption left unpublished, after showing what it will publish or remove. Opening and syncing never do this on their own |
 | `writer status` / `writer take-over --other-mac-stopped` | Which Mac may change the vault. A Mac set up from the recovery kit starts read-only; taking over needs you to confirm LockTight has stopped on the other Mac |
 | `parity [K+M\|off]` | Show or change parity (default 40+2: any 2 lost blobs per group of 42 rebuildable, 5% extra space) |
@@ -245,6 +257,7 @@ to run. You make changes in the folder instead and upload them with `commit`.
 | `unmount` | Unmount it. Changes not yet uploaded are kept on this Mac for the next mount |
 | `changes` | The Pre-Flight Diff of everything changed in the folder and not uploaded yet |
 | `commit [-y] [--dry-run]` | Show that diff and upload the changes |
+| `keep-incomplete PATH` | Keep what is left of an edit that was cut off by a power loss, so that `commit` uploads it (`changes` lists such edits) |
 | `discard [PATH] [-y]` | Throw away changes not yet uploaded (everything, or one item and what is below it) |
 | `pin PATH` / `unpin PATH` / `pins` | Keep a file or folder on this Mac for offline use (downloads it now), stop keeping it, list what is kept |
 | `mode slow\|normal\|fast` | Change the internet speed while mounted (`--slow` and `standard` still work) |
@@ -317,10 +330,12 @@ Step-by-step instructions for the two end-to-end scripts are in [docs/TESTING.md
 - `scripts/feature-tests.sh` runs every command, then damages a throwaway vault about 20 ways to
   check that LockTight notices and repairs.
 - `scripts/live-repair-test.sh vault|backup` does the same against the real Google Drive with
-  throwaway data, on a separate Google test account (`LIVE_TOKEN_FILE`). It damages only objects
-  the run created, with the hidden `test-damage` command of
-  `cargo build --release -p locktight-cli --features test-tools`, then deletes them to the Drive
+  throwaway data, on a separate Google test account (`LIVE_TOKEN_FILE`) and in a Drive folder of its
+  own. It damages only objects the run created, with the hidden `test-damage` command of
+  `cargo build --release -p locktight-cli --features test-tools`, then moves them to the Drive
   trash. `LIVE_TARGET=local:/path` dry-runs it on a folder.
+- `scripts/live-repair-selftest.sh` tests that script against a stand-in for Google: that it stops when
+  an account or a listing is not clear, and leaves other files alone.
 
 - `scripts/live-bigfile-test.py` uploads a 600 MB file to the real Google Drive with a throwaway
   vault, restores it on a simulated new Mac and compares the two.

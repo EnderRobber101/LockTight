@@ -35,6 +35,14 @@ pub enum ObjectKind {
     Lock,
 }
 
+/// The largest a real object of this kind can be. What claims to be larger is not read.
+pub(crate) fn max_size(kind: ObjectKind) -> u64 {
+    match kind {
+        ObjectKind::Catalog | ObjectKind::Blob => 4 << 30,
+        ObjectKind::VaultConfig | ObjectKind::Lock => 16 << 20,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ObjectInfo {
     pub name: String,
@@ -54,6 +62,26 @@ pub trait Backend: Send + Sync {
     async fn put_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String>;
 
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>>;
+
+    /// Create a small object called `name` next to any that already has that name, which stays
+    /// as it is. Returns the new object's own id.
+    async fn create_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String>;
+
+    /// Every object called `name`, each with its own id, oldest first. There are several while a
+    /// damaged one is being replaced, or after that was interrupted. One that is far larger than
+    /// it can be comes back empty.
+    async fn get_copies(&self, kind: ObjectKind, name: &str) -> Result<Vec<(String, Bytes)>> {
+        let mut out = Vec::new();
+        for o in self.list().await?.into_iter().filter(|o| o.name == name) {
+            let data = if o.size == 0 || o.size > max_size(kind) {
+                Bytes::new()
+            } else {
+                self.read_range(&o.id, 0, o.size).await?
+            };
+            out.push((o.id, data));
+        }
+        Ok(out)
+    }
 
     /// Every file in the LockTight folder (subfolders and partial uploads are skipped).
     async fn list(&self) -> Result<Vec<ObjectInfo>>;

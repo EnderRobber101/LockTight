@@ -88,6 +88,7 @@ async fn vault(root: &Path) -> Vault {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     let src = root.join("src/Project");
     write(&src.join("a.txt"), b"vault a");
     write(&src.join("sub/b.bin"), &rnd(2_500_000, 1));

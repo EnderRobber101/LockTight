@@ -207,12 +207,43 @@ struct TakeoverSheet: View {
     }
 }
 
-/// Publishes this Mac's verified catalog when Drive's current one is missing or damaged.
+/// On the locked page: an ordinary unlock refuses, because Drive lost the newest file list.
+struct FileListLostCard: View {
+    @Environment(AppModel.self) private var model
+    @State private var restoring = false
+
+    var body: some View {
+        Card("Drive lost the newest file list", symbol: "doc.badge.arrow.up", tint: .lavender) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("The vault's newest file list is missing on Drive, or an older one is in its place. LockTight does not open it, so that nothing is overwritten. This Mac kept a copy and can put it back.")
+                    .fixedSize(horizontal: false, vertical: true)
+                if let why = model.fileListLost, !why.isEmpty {
+                    Text(why).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Spacer()
+                    Button("Restore File List…") { restoring = true }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.phase != .locked)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .sheet(isPresented: $restoring) { CatalogRecoverySheet(shown: $restoring, locked: true) }
+    }
+}
+
+/// Puts this Mac's verified file list back when Drive's current one is missing or damaged. From
+/// the locked vault it asks for the passphrase first.
 struct CatalogRecoverySheet: View {
     @Environment(AppModel.self) private var model
     @Binding var shown: Bool
+    var locked = false
     @State private var plan: CatalogRecoveryPlanReply?
     @State private var failed: String?
+    @State private var working = false
+    @State private var passphrase = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -223,66 +254,116 @@ struct CatalogRecoverySheet: View {
             Text("Use this only when LockTight reports that the vault's newest file list is missing or was rolled back on Drive. This Mac's copy is checked first.")
                 .fixedSize(horizontal: false, vertical: true)
             if let p = plan {
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                    GridRow {
-                        Text("This Mac's copy").foregroundStyle(.secondary)
-                        Text("Version \(p.localVersion)\(p.localCreated.map { ", made " + Fmt.date($0) } ?? "")")
-                    }
-                    GridRow {
-                        Text("On Drive").foregroundStyle(.secondary)
-                        Text(p.remoteVersions.isEmpty ? "no copies"
-                            : p.remoteVersions.map { "version \($0)" }.joined(separator: ", ")
-                            + (p.remoteCopyDamaged ? " (this version's copy is damaged)" : ""))
-                    }
-                    GridRow {
-                        Text("Missing blobs").foregroundStyle(.secondary)
-                        Text("\(p.missingBlobs)")
-                    }
-                }
-                Label(p.reason, systemImage: p.allowed ? "checkmark.circle" : "xmark.octagon")
-                    .foregroundStyle(p.allowed ? Tint.mint.base : Tint.rose.base)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let f = failed {
+                details(p)
+            } else if working {
+                HStack { ProgressView().controlSize(.small); Text("Checking Drive…").foregroundStyle(.secondary) }
+            } else if locked {
+                SecureField("Passphrase", text: $passphrase)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await load() } }
+            }
+            if let f = failed {
                 Label(f, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(Tint.rose.base)
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
-                HStack { ProgressView().controlSize(.small); Text("Checking Drive…").foregroundStyle(.secondary) }
             }
             HStack {
                 Spacer()
                 Button("Cancel") { shown = false }
                     .keyboardShortcut(.cancelAction)
-                if let p = plan, p.allowed {
-                    Button("Publish This Mac's Copy") { Task { await run(p) } }
+                    .disabled(working && plan != nil)
+                if let p = plan {
+                    if p.allowed {
+                        Button("Put This Mac's Copy Back") { Task { await run(p) } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(working || model.jobRunning)
+                    }
+                } else if locked || failed != nil {
+                    Button(locked ? "Check This Mac's Copy" : "Try Again") { Task { await load() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.jobRunning)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working || (locked && passphrase.isEmpty))
                 }
             }
         }
         .padding(22)
         .frame(width: 500)
-        .task { await load() }
+        .task { if !locked { await load() } }
+        .onDisappear { passphrase = "" }
+    }
+
+    @ViewBuilder
+    func details(_ p: CatalogRecoveryPlanReply) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+            GridRow {
+                Text("This Mac's copy").foregroundStyle(.secondary)
+                Text("Version \(p.localVersion)\(p.localCreated.map { ", made " + Fmt.date($0) } ?? "")")
+            }
+            GridRow {
+                Text("Checked").foregroundStyle(.secondary)
+                Text(p.signedCopy ? "The signed file, as it was on Drive" : "This Mac's working copy, signed again")
+            }
+            GridRow {
+                Text("On Drive").foregroundStyle(.secondary)
+                Text(p.remoteVersions.isEmpty ? "no copies"
+                    : p.remoteVersions.map { "version \($0)" }.joined(separator: ", ")
+                    + (p.remoteCopyDamaged ? " (this version's copy is damaged)" : ""))
+            }
+            GridRow {
+                Text("Also missing").foregroundStyle(.secondary)
+                Text(p.missingBlobs + p.missingParity == 0 ? "nothing"
+                    : "\(p.missingBlobs) blobs and \(p.missingParity) parity files. Run Check & Repair afterwards.")
+            }
+        }
+        if !p.affectedFiles.isEmpty {
+            DisclosureGroup("\(p.affectedFiles.count) file\(p.affectedFiles.count == 1 ? " needs" : "s need") a missing blob") {
+                ScrollView {
+                    Text(p.affectedFiles.prefix(500).joined(separator: "\n"))
+                        .font(.caption).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 120)
+            }
+        }
+        Label(p.reason, systemImage: p.allowed ? "checkmark.circle" : "xmark.octagon")
+            .foregroundStyle(p.allowed ? Tint.mint.base : Tint.rose.base)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     func load() async {
-        guard let c = model.control else { return }
+        guard !working else { return }
+        working = true
+        defer { working = false }
+        failed = nil
         do {
-            plan = try await c.send(.catalogRecoveryPlan, as: CatalogRecoveryPlanReply.self, timeout: 300)
+            if locked {
+                plan = try await model.planFileListRestore(secrets: ["PASSPHRASE": passphrase])
+            } else if let c = model.control {
+                plan = try await c.send(.catalogRecoveryPlan, as: CatalogRecoveryPlanReply.self, timeout: 300)
+            }
         } catch {
+            plan = nil
             failed = error.localizedDescription
         }
     }
 
     func run(_ p: CatalogRecoveryPlanReply) async {
-        guard let c = model.control else { return }
+        working = true
         do {
-            try await c.send(.catalogRecovery(token: p.token))
-            shown = false
-            await model.poll()
+            if locked {
+                try await model.restoreFileList(token: p.token, secrets: ["PASSPHRASE": passphrase])
+                shown = false
+                model.show("The file list is back on Drive. Unlock the vault as usual.")
+            } else if let c = model.control {
+                try await c.send(.catalogRecovery(token: p.token))
+                shown = false
+                await model.poll()
+            }
+            working = false
         } catch {
-            model.show(error)
+            working = false
             await load()
+            failed = error.localizedDescription
         }
     }
 }

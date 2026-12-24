@@ -55,6 +55,10 @@ pub struct ChangeSet {
     /// Files (and folders) that could not be read. The rest is uploaded without them.
     #[serde(default)]
     pub left_out: Vec<LeftOut>,
+    /// Files edited in Finder whose contents went missing on this Mac. They are not uploaded, and
+    /// the vault keeps the version it has.
+    #[serde(default)]
+    pub incomplete: Vec<LeftOut>,
     pub blobs_deleted: Vec<BlobChange>,
     pub blobs_rewritten: Vec<BlobChange>,
     pub notes: Vec<String>,
@@ -136,6 +140,9 @@ impl ChangeSet {
         }
         if !self.left_out.is_empty() {
             parts.push(format!("{} left out", self.left_out.len()));
+        }
+        if !self.incomplete.is_empty() {
+            parts.push(format!("{} incomplete, held back", self.incomplete.len()));
         }
         if !self.blobs_rewritten.is_empty() {
             parts.push(format!("{} blobs rewritten", self.blobs_rewritten.len()));
@@ -245,6 +252,13 @@ impl ChangeSet {
             &mut out,
             "! Left out: LockTight could not read them",
             &self.left_out,
+            limit,
+            |l| format!("! {}  ({})", l.path, l.reason),
+        );
+        section(
+            &mut out,
+            "Incomplete on this Mac, not uploaded",
+            &self.incomplete,
             limit,
             |l| format!("! {}  ({})", l.path, l.reason),
         );

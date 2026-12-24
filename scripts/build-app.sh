@@ -23,7 +23,7 @@ echo "== Building the locktight CLI ($CONFIG)"
 # with them the user name.
 CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s' \
     "--remap-path-prefix=$HOME=/home" "--remap-path-prefix=$ROOT=/locktight")" \
-    cargo build "${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}" -p locktight-cli
+    cargo build --locked "${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}" -p locktight-cli
 
 echo "== Building the app ($CONFIG)"
 (cd app && swift build -c "$CONFIG" --product LockTight)
@@ -38,6 +38,19 @@ cp "$ROOT/target/$CONFIG/locktight" "$APP/Contents/Helpers/locktight"
 cp "$ROOT/app/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 python3 -I "$ROOT/scripts/make-notices.py" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+
+# The commands and settings for tests must not be in the app (crates/locktight-cli/src/test_tools.rs).
+HELPER="$APP/Contents/Helpers/locktight"
+for c in test-damage test-stage; do
+    if "$HELPER" "$c" --help >/dev/null 2>&1; then
+        echo "the test command $c is inside $HELPER" >&2
+        exit 1
+    fi
+done
+if LC_ALL=C grep -aqE 'LOCKTIGHT_(TOKEN_FILE|DRIVE_API_BASE|DRIVE_TOKEN_URL|DRIVE_FOLDER|TEST_[A-Z]+)' "$HELPER"; then
+    echo "settings for tests are inside $HELPER" >&2
+    exit 1
+fi
 
 VERSION=$("$ROOT/target/$CONFIG/locktight" --version | awk '{print $2}')
 # Which source this app was built from, so that a reviewer can match the two.

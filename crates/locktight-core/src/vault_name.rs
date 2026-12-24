@@ -55,7 +55,7 @@ impl Vault {
         if self.name()?.unwrap_or_default() == n {
             return self.keep_local_name();
         }
-        self.simple_mutation(|c| {
+        self.settings_change(|c| {
             if n.is_empty() {
                 c.meta_del(META)
             } else {

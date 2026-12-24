@@ -29,7 +29,12 @@ struct GeneralSettings: View {
             }
             Text("Counted from unlocking. If an upload, check or repair is running, LockTight locks when it finishes.")
                 .font(.caption).foregroundStyle(.secondary)
-            Toggle("Lock when the Mac goes to sleep", isOn: $settings.lockOnSleep)
+            Picker("When the Mac goes to sleep", selection: $settings.onSleep) {
+                ForEach(SleepLock.allCases) { Text($0.label).tag($0) }
+            }
+            Text(settings.onSleep.explanation)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if model.vaults.count > 1 {
                 VaultPicker()
             }
@@ -164,8 +169,15 @@ struct AutoUploadSettings: View {
                     Text(model.autoUploadsPaused ? "After the pause"
                          : model.nextAutoUpload.map { AutoUploadSchedule.whenText($0, now: model.now) } ?? "—")
                 }
-                LabeledContent("Last automatic upload") {
+                LabeledContent("Last finished automatic upload") {
                     Text(settings.lastAutoUpload.map { AutoUploadSchedule.whenText($0, now: model.now) } ?? "None yet")
+                }
+                if let t = settings.lastAutoTry, let why = settings.lastAutoProblem {
+                    LabeledContent("Last try") {
+                        Text("\(AutoUploadSchedule.whenText(t, now: model.now)), not finished: \(why)")
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if let w = model.autoUploadWaiting {
                     Label("Waiting: \(w).", systemImage: "clock.badge.exclamationmark")

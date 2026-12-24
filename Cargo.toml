@@ -6,6 +6,9 @@ exclude = ["vendor/nfsserve"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# The newest of what the libraries need (aes, keccak, ml-kem, rusqlite, uuid). Clippy checks
+# LockTight's own code against it.
+rust-version = "1.89"
 # Apache 2.0 with the Commons Clause. It has no short SPDX name, so the file is named instead.
 license-file = "LICENSE"
 

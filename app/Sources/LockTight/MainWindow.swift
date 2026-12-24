@@ -14,6 +14,8 @@ struct MainWindow: View {
                 SetupView()
             case .locked where model.addingVault:
                 SetupView()
+            case .locked where model.resumedSetup != nil:
+                SetupView(resuming: model.resumedSetup!)
             case .noCLI:
                 Page(title: "LockTight is damaged",
                      subtitle: "The locktight tool is missing from the app bundle. Rebuild the app with scripts/build-app.sh.") {}
@@ -48,6 +50,7 @@ struct MainWindow: View {
                 ProgressView("Locking…")
             } else {
                 SignInCard().frame(width: 420)
+                if model.fileListLost != nil { FileListLostCard().frame(width: 420) }
                 UnlockForm().frame(width: 320)
                 Button("Create or Recover Another Vault…") {
                     model.banner = nil

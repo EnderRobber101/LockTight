@@ -55,7 +55,7 @@ scripts/feature-tests.sh
 ```
 
 Each check prints ✓ or ✗, and the last line is the total, for example
-`Result: 138 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
+`Result: 154 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
 you can look at what the "Drive" folder holds.
 
 What it covers:
@@ -183,11 +183,18 @@ are the most useful things to send.
 
 ## 5. Live tests on your Google Drive (optional, about 15 minutes)
 
-These repeat the damage tests against the real Google Drive with throwaway data. They run on a
-**separate Google test account**, never your main sign-in: the script compares the two accounts
-and stops if they are the same. They upload about 25 MiB in all. They damage only files the run
-itself created (by Drive file id), move everything they made to the Drive trash at the end, and
-check that the rest of the test account's LockTight folder is exactly as it was.
+These repeat the damage tests against the real Google Drive with throwaway data. They upload about 25
+MiB in all. This is what keeps your own files safe:
+- **A separate Google test account**, never your main sign-in. Google must name both accounts, and they
+  must differ. If either answer is missing, the script stops. The damage tool asks again before every
+  damage.
+- **A folder of its own.** Each run makes a folder named `LockTight Test …` and never opens `LockTight`.
+- **Only its own files.** The script notes the id of every file it creates when Google returns it. The
+  damage tool refuses every other file.
+- **It stops when a listing fails**, and moves what it made to the Drive trash at the end.
+
+`scripts/live-repair-selftest.sh` checks all of this against a stand-in for Google (22 checks, about a
+minute and a half, no Google account needed).
 
 1. In the Google Cloud console, add the test account as a test user of your OAuth app (APIs &
    Services → OAuth consent screen → Test users).

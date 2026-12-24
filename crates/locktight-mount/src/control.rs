@@ -125,6 +125,10 @@ pub enum Request {
     Repair {
         token: u64,
     },
+    /// Keep what is left of a staged file whose contents went missing, so it can be uploaded.
+    KeepIncomplete {
+        path: String,
+    },
     /// Throw away staged changes (all, or one item and everything below it).
     Discard {
         path: Option<String>,

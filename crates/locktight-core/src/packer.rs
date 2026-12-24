@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::format::{BlobBuilder, Geometry, UploadChunk};
 use crate::parity::ParityTxn;
 use crate::progress::Progress;
-use crate::stable::{CLONE_FIRST, KEPT_CHANGING, Stamp, clone_of};
+use crate::stable::{CHANGED_SINCE, CLONE_FIRST, KEPT_CHANGING, Reviewed, Stamp, clone_of};
 use rayon::prelude::*;
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
@@ -51,8 +51,12 @@ pub struct EncodedChunk {
 }
 
 pub enum PackSource {
-    /// Read, hash and (if worthwhile) compress a local file.
-    File { path: PathBuf },
+    /// Read, hash and (if worthwhile) compress a local file. With `reviewed`, only that version
+    /// of it: a file that is another one by now is left out.
+    File {
+        path: PathBuf,
+        reviewed: Option<Reviewed>,
+    },
     /// Relocate already-encoded chunks.
     Chunks(Vec<EncodedChunk>),
 }
@@ -206,6 +210,8 @@ enum ReadEnd {
     Done,
     /// It changed while it was being read.
     Changed,
+    /// It is not the version that was reviewed.
+    NotReviewed,
     Failed(std::io::Error),
 }
 
@@ -271,6 +277,8 @@ pub struct Packer {
     left_out: Vec<(u64, String)>,
     stats: PackStats,
     file_hash: Option<(u64, Sha512, u64)>,
+    /// The hash each file must have, for those that were read for the review.
+    expected: HashMap<u64, [u8; 64]>,
     batch: Vec<Unit>,
     batch_bytes: usize,
     pending_seed: Option<Vec<u8>>,
@@ -327,6 +335,7 @@ impl Packer {
             left_out: Vec::new(),
             stats: PackStats::default(),
             file_hash: None,
+            expected: HashMap::new(),
             batch: Vec::new(),
             batch_bytes: 0,
             pending_seed: None,
@@ -366,7 +375,7 @@ impl Packer {
 
     pub fn add_item(&mut self, item: PackItem) -> Result<()> {
         match item.source {
-            PackSource::File { path } => self.add_file(item.key, &path),
+            PackSource::File { path, reviewed } => self.add_file(item.key, &path, reviewed),
             PackSource::Chunks(chunks) => {
                 for c in chunks {
                     debug_assert!(c.compression != Compression::ZstdCont);
@@ -393,7 +402,23 @@ impl Packer {
 
     /// Read, compress and place one file, as it was at one moment (see `stable`). A file that
     /// cannot be read, or that never holds still, is left out; the others go on.
-    fn add_file(&mut self, key: u64, path: &Path) -> Result<()> {
+    fn add_file(&mut self, key: u64, path: &Path, reviewed: Option<Reviewed>) -> Result<()> {
+        // Looked at before it is opened: something else may have its name by now.
+        let is_reviewed = || match &reviewed {
+            None => Ok(true),
+            Some(r) => std::fs::metadata(path).map(|m| m.is_file() && r.may_be(&(&m).into())),
+        };
+        match is_reviewed() {
+            Ok(true) => {}
+            Ok(false) => return self.leave_out(key, CHANGED_SINCE),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return self.leave_out(key, "it is no longer there");
+            }
+            Err(e) => return self.leave_out(key, &e.to_string()),
+        }
+        if let Some(h) = reviewed.and_then(|r| r.sha512) {
+            self.expected.insert(key, h);
+        }
         let big = std::fs::metadata(path).is_ok_and(|m| m.len() >= CLONE_FIRST);
         for attempt in 0..2 {
             let clone = match &self.cfg.clones {
@@ -401,28 +426,45 @@ impl Packer {
                 _ => None,
             };
             if let Some(c) = &clone {
-                if let ReadEnd::Done = self.read_file(key, path, c.path())? {
+                // Untouched after the clone was made, so the clone is the reviewed version.
+                if !is_reviewed().unwrap_or(false) {
+                    return self.leave_out(key, CHANGED_SINCE);
+                }
+                if let ReadEnd::Done = self.read_file(key, path, c.path(), None)? {
                     return Ok(());
                 }
                 // Not readable as a clone: try the file itself.
                 self.forget(key);
             }
-            match self.read_file(key, path, path)? {
+            match self.read_file(key, path, path, reviewed)? {
                 ReadEnd::Done => return Ok(()),
                 ReadEnd::Changed => self.forget(key),
+                ReadEnd::NotReviewed => {
+                    self.forget(key);
+                    return self.leave_out(key, CHANGED_SINCE);
+                }
                 ReadEnd::Failed(e) => {
                     self.forget(key);
-                    self.left_out.push((key, e.to_string()));
-                    return Ok(());
+                    return self.leave_out(key, &e.to_string());
                 }
             }
         }
-        self.left_out.push((key, KEPT_CHANGING.into()));
+        self.leave_out(key, KEPT_CHANGING)
+    }
+
+    fn leave_out(&mut self, key: u64, why: &str) -> Result<()> {
+        self.left_out.push((key, why.to_string()));
         Ok(())
     }
 
     /// `path` names the file (for its type); its contents are read from `from`.
-    fn read_file(&mut self, key: u64, path: &Path, from: &Path) -> Result<ReadEnd> {
+    fn read_file(
+        &mut self,
+        key: u64,
+        path: &Path,
+        from: &Path,
+        reviewed: Option<Reviewed>,
+    ) -> Result<ReadEnd> {
         macro_rules! source {
             ($e:expr) => {
                 match $e {
@@ -433,6 +475,9 @@ impl Packer {
         }
         let mut f = source!(std::fs::File::open(from));
         let before = source!(Stamp::of(&f));
+        if reviewed.is_some_and(|r| !r.may_be(&before)) {
+            return Ok(ReadEnd::NotReviewed);
+        }
         let meta = (before.mtime(), before.mode());
         let compressible = is_compressible_path(path);
         let mut offset = 0u64;
@@ -447,8 +492,14 @@ impl Packer {
             };
             let last = next.is_empty();
             let n = cur.len();
-            if last && !source!(Stamp::of(&f)).same_contents(&before) {
-                return Ok(ReadEnd::Changed);
+            if last {
+                let after = source!(Stamp::of(&f));
+                if reviewed.is_some_and(|r| !r.may_be(&after)) {
+                    return Ok(ReadEnd::NotReviewed);
+                }
+                if !after.same_contents(&before) {
+                    return Ok(ReadEnd::Changed);
+                }
             }
             Progress::add(&self.progress.bytes_read, n as u64);
             self.push_unit(
@@ -554,6 +605,15 @@ impl Packer {
                     (n, h.finalize().into())
                 }
             };
+            if self.expected.remove(&u.key).is_some_and(|h| h != sha) {
+                // These are not the contents that were reviewed. What is in the blob already
+                // stays there unused.
+                self.stats.bytes_in -= size;
+                while let Some(e) = self.extents.pop_if(|e| e.key == u.key) {
+                    self.stats.bytes_stored -= e.stored_len;
+                }
+                return self.leave_out(u.key, CHANGED_SINCE);
+            }
             self.files.push(PackedFile {
                 key: u.key,
                 size,

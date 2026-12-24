@@ -18,6 +18,7 @@ use crate::backend::{finish_with_retry, retry, upload_chunk_with_retry};
 use crate::catalog::*;
 use crate::check::BlobDamage;
 use crate::consts::{BLOB_HEADER_LEN, FRAME_CIPHERTEXT};
+use crate::control_files::ControlProblem;
 use crate::error::{Error, Result};
 use crate::format::{BlobBuilder, BlobHeader, UploadChunk, blob_name, decrypt_frames};
 use crate::local_blob::LocalBlob;
@@ -69,7 +70,7 @@ pub struct RepairPlan {
     pub tail: Option<[u8; 16]>,
     pub unrepairable: Vec<Unrepairable>,
     /// The sealed vault config or the newest catalog snapshot, re-uploaded from this Mac.
-    pub control: Vec<crate::control_files::ControlProblem>,
+    pub control: Vec<ControlProblem>,
     pub download_bytes: u64,
     pub upload_bytes: u64,
     pub changes: ChangeSet,
@@ -169,21 +170,26 @@ fn merge(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
+/// The files that need this blob.
+pub(crate) fn files_in_blob(c: &Catalog, id: &[u8; 16]) -> Result<Vec<String>> {
+    let mut out = BTreeSet::new();
+    for e in c.extents_in_blob(id)? {
+        if let Some(n) = c.node(e.node_id)?
+            && n.deleted_at.is_none()
+        {
+            out.insert(c.path_of(e.node_id)?);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 impl Vault {
     fn repair_dir(&self) -> PathBuf {
         self.dir.join("repair")
     }
 
     fn files_in_blob(&self, id: &[u8; 16]) -> Result<Vec<String>> {
-        let mut out = BTreeSet::new();
-        for e in self.catalog.extents_in_blob(id)? {
-            if let Some(n) = self.catalog.node(e.node_id)?
-                && n.deleted_at.is_none()
-            {
-                out.insert(self.catalog.path_of(e.node_id)?);
-            }
-        }
-        Ok(out.into_iter().collect())
+        files_in_blob(&self.catalog, id)
     }
 
     /// Work out what can be rebuilt and what it costs. Lists the storage folder; changes nothing.
@@ -399,18 +405,14 @@ impl Vault {
                 Ok(()) => {
                     upload += crate::consts::SMALL_OBJECT_SIZE;
                     changes.blobs_rewritten.push(BlobChange {
-                        blob: match &p {
-                            crate::control_files::ControlProblem::ConfigMissing
-                            | crate::control_files::ControlProblem::ConfigDamaged => {
-                                "vault settings file (sealed to the recovery kit)".into()
-                            }
-                            crate::control_files::ControlProblem::SnapshotMissing(v)
-                            | crate::control_files::ControlProblem::SnapshotDamaged(v, _) => {
-                                format!("catalog snapshot v{v}")
-                            }
-                        },
+                        blob: p.file().to_string(),
                         live_bytes: 0,
-                        detail: format!("{p}; a fresh copy is uploaded from this Mac"),
+                        detail: match &p {
+                            ControlProblem::DamagedCopies(..) => {
+                                format!("{p}; it goes to the trash")
+                            }
+                            _ => format!("{p}; a fresh copy is uploaded from this Mac"),
+                        },
                     });
                     control.push(p);
                 }

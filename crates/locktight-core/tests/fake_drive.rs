@@ -104,6 +104,10 @@ struct FakeDrive {
     quota: Option<u64>,
     /// Other Google services' usage (Gmail, Photos) counted in the quota.
     other_usage: u64,
+    /// The account's permission id; empty: Google does not say.
+    account: String,
+    /// Refuse every listing, as when the connection to Google breaks.
+    fail_lists: bool,
 }
 
 fn json(status: StatusCode, v: serde_json::Value) -> Response {
@@ -332,6 +336,15 @@ impl FakeDrive {
         let seg: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (m.clone(), seg.as_slice()) {
             (Method::GET, ["drive", "v3", "files"]) => self.list(q),
+            (Method::GET, ["drive", "v3", "about"])
+                if q.get("fields").map(String::as_str) == Some("user(permissionId)") =>
+            {
+                let user = match self.account.as_str() {
+                    "" => serde_json::json!({}),
+                    id => serde_json::json!({ "permissionId": id }),
+                };
+                json(StatusCode::OK, serde_json::json!({ "user": user }))
+            }
             (Method::GET, ["drive", "v3", "about"]) => {
                 assert_eq!(q.get("fields").map(String::as_str), Some("storageQuota"));
                 let size = |trashed: bool| -> u64 {
@@ -600,6 +613,12 @@ impl FakeDrive {
     }
 
     fn list(&mut self, q: &HashMap<String, String>) -> Response {
+        if self.fail_lists {
+            return json(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error": {"code": 403, "message": "listing refused"}}),
+            );
+        }
         let clauses = parse_q(q.get("q").expect("list without q"));
         let mut hits: Vec<(&String, &FakeFile)> = self
             .files
@@ -716,6 +735,8 @@ async fn start_fake(rates: Rates, seed: u64) -> (Shared, String) {
         stats: Stats::default(),
         quota: Some(15 << 30),
         other_usage: 0,
+        account: format!("account-{seed}"),
+        fail_lists: false,
     })));
     let app = Router::new().fallback(handler).with_state(shared.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -811,6 +832,7 @@ async fn vault_lifecycle_over_flaky_fake_drive() {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
 
     let src = tmp.path().join("src/Docs");
     let big = random(2_700_000, 1);
@@ -1280,7 +1302,7 @@ async fn drive_vault(
     blob_size: u64,
 ) -> (Vault, String, [u8; 16]) {
     let id = new_vault_id();
-    let (v, words) = Vault::create(
+    let (mut v, words) = Vault::create(
         home,
         BackendSpec::Drive,
         drive_backend(base, None),
@@ -1292,6 +1314,7 @@ async fn drive_vault(
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     (v, words.to_words().to_string(), id)
 }
 
@@ -1648,7 +1671,8 @@ async fn destroy_moves_one_vault_to_the_drive_trash() {
         .collect();
     let before: HashMap<String, FakeFile> = fake.0.lock().unwrap().files.clone();
 
-    let r = a.destroy(&home_a).await.unwrap();
+    let plan = a.destroy_plan().await.unwrap();
+    let r = a.destroy(&home_a, &plan).await.unwrap();
     assert_eq!(r.files as usize, a_names.len());
     assert!(home_a.load_config().unwrap().vaults.is_empty());
     {
@@ -2099,7 +2123,7 @@ async fn vault_with_store(tmp: &Path, base: &str) -> (Vault, TokenStore) {
     let file = tmp.join("token");
     std::fs::write(&file, REFRESH).unwrap();
     let backend = drive_signed_in(base, None, Some(TokenStore::File(file.clone())));
-    let (v, _) = Vault::create(
+    let (mut v, _) = Vault::create(
         &Home::new(tmp.join("home")).unwrap(),
         BackendSpec::Drive,
         Arc::new(backend),
@@ -2111,6 +2135,7 @@ async fn vault_with_store(tmp: &Path, base: &str) -> (Vault, TokenStore) {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     (v, TokenStore::File(file))
 }
 
@@ -2474,4 +2499,62 @@ async fn a_backup_needs_room_and_waits_for_a_new_sign_in() {
     assert!(r.unfixable.is_empty(), "{:?}", r.unfixable);
     assert_eq!(r.blobs_deleted, 0);
     assert_no_duplicates(&fake);
+}
+
+/// Not a test: the fake Google Drive as a server of its own, for `scripts/live-repair-selftest.sh`.
+/// In `FAKE_DRIVE_DIR` it writes its port to `port`. `account` there (if present) is the account's
+/// permission id. Files that appear there steer it: `fail-lists` refuses every listing, `stop`
+/// ends it. It puts files that are not the run's, with the sizes of real blobs, into every test
+/// folder, and at the end writes what it holds to `files.json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a server for scripts/live-repair-selftest.sh"]
+async fn serve_for_scripts() {
+    let dir = std::path::PathBuf::from(std::env::var("FAKE_DRIVE_DIR").unwrap());
+    let (fake, base) = start_fake(CALM, 77).await;
+    if let Ok(a) = std::fs::read_to_string(dir.join("account")) {
+        fake.0.lock().unwrap().account = a.trim().into();
+    }
+    std::fs::write(dir.join("port.tmp"), base.rsplit(':').next().unwrap()).unwrap();
+    std::fs::rename(dir.join("port.tmp"), dir.join("port")).unwrap();
+    let mut seeded = std::collections::HashSet::new();
+    while !dir.join("stop").exists() {
+        {
+            let mut st = fake.0.lock().unwrap();
+            st.fail_lists = dir.join("fail-lists").exists();
+            let folders: Vec<String> = st
+                .files
+                .iter()
+                .filter(|(id, f)| {
+                    f.mime == FOLDER
+                        && f.name.starts_with("LockTight Test ")
+                        && !seeded.contains(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in folders {
+                for (i, size) in [1 << 20, 2 << 20].into_iter().enumerate() {
+                    let name = format!("0000000{i}-1111-2222-3333-444444444444");
+                    let mime = "application/octet-stream";
+                    st.seed_app(&name, &id, mime, &random(size, 200 + i as u8));
+                }
+                seeded.insert(id);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let st = fake.0.lock().unwrap();
+    let files: Vec<_> = st
+        .files
+        .iter()
+        .map(|(id, f)| {
+            let not_the_runs = f.name.starts_with("0000000") && f.name.ends_with("4444");
+            let i = f.name.as_bytes().get(7).map_or(0, |b| b.wrapping_sub(b'0'));
+            serde_json::json!({
+                "id": id, "name": f.name, "size": f.data.len(), "trashed": f.trashed,
+                "folder": f.mime == FOLDER, "stranger": not_the_runs,
+                "unchanged": not_the_runs && f.data == random(f.data.len(), 200 + i),
+            })
+        })
+        .collect();
+    std::fs::write(dir.join("files.json"), serde_json::to_vec(&files).unwrap()).unwrap();
 }

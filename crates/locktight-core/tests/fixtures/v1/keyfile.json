@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "vault_id": "3efa37c01dba3821dd5e25e416734b85",
+  "suite": 1,
+  "kdf": {
+    "m_cost_kib": 1048576,
+    "t_cost": 3,
+    "p_cost": 4
+  },
+  "salt": "t6UANfptzCPWCmFDRupsw3w/5eGQF+bSyWYwbmShnIA=",
+  "wrapped_mk": "/JQplFWJ75MOgGim/4WaoIfFglBZfXUJKDU84wcWhDiT4R+TzOzhisKEGUfyG92V",
+  "quick": {
+    "wrapped_mk": "v6/ANiQ6J9BjHGP8J1p+Sj6GE3nEwqYyqUJAj6GGrrbxDuOOZgU5n8IOoOTLYQmJ",
+    "created_at": 1
+  }
+}

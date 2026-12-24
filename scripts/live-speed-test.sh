@@ -69,7 +69,7 @@ grep -i -E "signed in|account|connected" "$OUT" | grep -v -i "@" | head -2 | sed
 export LOCKTIGHT_PASSPHRASE
 LOCKTIGHT_PASSPHRASE=$(cat "$W/pw")
 echo "Creating a throwaway vault with 16 MiB test blobs..."
-LOCKTIGHT_NEW_PASSPHRASE=$LOCKTIGHT_PASSPHRASE "$LT" init --backend drive --blob-size 16MiB --kdf-memory-mib 64 >/dev/null 2>"$OUT" \
+LOCKTIGHT_NEW_PASSPHRASE=$LOCKTIGHT_PASSPHRASE "$LT" init --backend drive --blob-size 16MiB --kdf-memory-mib 64 --no-kit-check >/dev/null 2>"$OUT" \
     || fail "creating the vault"
 CREATED=1
 

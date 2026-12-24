@@ -81,23 +81,23 @@ impl BackupKey {
                     })
                     .and_then(|m| {
                         let e = Zeroizing::new(m.to_entropy());
-                        let arr: [u8; 32] = e
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| Error::BadRecoveryKit("expected 24 words".into()))?;
-                        Ok(BackupKey::from_bytes(&arr))
+                        SecretKey32::from_slice(&e)
+                            .map(BackupKey)
+                            .ok_or_else(|| Error::BadRecoveryKit("expected 24 words".into()))
                     })
             })
             .transpose()?;
         let from_chars = section_chars(text, "as characters")
             .or_else(|| loose_chars(text))
             .map(|c| -> Result<BackupKey> {
-                let b = crockford_decode(&c)?;
-                let arr: [u8; 32] =
-                    b.get(..32).and_then(|s| s.try_into().ok()).ok_or_else(|| {
+                let b = Zeroizing::new(crockford_decode(&c)?);
+                let k = b
+                    .get(..32)
+                    .and_then(SecretKey32::from_slice)
+                    .map(BackupKey)
+                    .ok_or_else(|| {
                         Error::BadRecoveryKit("the key characters are too short".into())
                     })?;
-                let k = BackupKey::from_bytes(&arr);
                 if let Some(c) = field(text, "Checksum:")
                     && !c.eq_ignore_ascii_case(&k.checksum())
                 {
@@ -212,8 +212,9 @@ fn decrypt_payload(p: &[u8], pass: &[u8]) -> Result<BackupKey> {
     let k = kdf.derive(pass, &p[13..29])?;
     let seed = open_once(&k, AAD_BACKUP_KEYFILE, &p[29..29 + 32 + TAG_LEN])
         .map_err(|_| Error::BadPassphrase)?;
-    let arr: [u8; 32] = seed.as_slice().try_into().unwrap();
-    Ok(BackupKey::from_bytes(&arr))
+    SecretKey32::from_slice(&seed)
+        .map(BackupKey)
+        .ok_or_else(|| Error::BadRecoveryKit("the encrypted key is damaged".into()))
 }
 
 fn crockford_encode(bytes: &[u8]) -> String {

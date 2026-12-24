@@ -97,7 +97,8 @@ impl VaultConfig {
                 "vault.json MAC is invalid (tampered or wrong vault)".into(),
             ));
         }
-        if self.suite != SUITE_V1 || self.frame_size as usize != FRAME_PLAINTEXT {
+        check_suite("this vault", self.suite)?;
+        if self.frame_size as usize != FRAME_PLAINTEXT {
             return Err(Error::Integrity(
                 "vault.json uses unsupported parameters".into(),
             ));
@@ -108,6 +109,8 @@ impl VaultConfig {
 
     /// Recover the master key with the printed recovery kit.
     pub fn open_with_recovery(&self, seed: &RecoverySeed) -> Result<VaultKeys> {
+        check_format("this vault", self.format, VAULT_FORMAT)?;
+        check_suite("this vault", self.suite)?;
         let vault_id = self.vault_id_bytes()?;
         let secret = seed.kem_secret();
         if secret.public() != self.recovery_public {
@@ -117,11 +120,9 @@ impl VaultConfig {
         }
         let mk = hybrid_open(&secret, &self.recovery_envelope, &mk_aad(&vault_id))
             .map_err(|_| Error::BadRecoveryKit("could not unwrap the master key".into()))?;
-        let arr: [u8; 32] = mk
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Integrity("master key has the wrong length".into()))?;
-        let keys = VaultKeys::new(SecretKey32::from_bytes(&arr), vault_id);
+        let mk = SecretKey32::from_slice(&mk)
+            .ok_or_else(|| Error::Integrity("master key has the wrong length".into()))?;
+        let keys = VaultKeys::new(mk, vault_id);
         self.verify(&keys)?;
         Ok(keys)
     }
@@ -195,6 +196,12 @@ impl KeyFile {
             .ok_or_else(|| Error::Integrity("key file has a malformed vault id".into()))
     }
 
+    /// Whether this build knows the file's layout and algorithms, before any key is tried.
+    fn check_supported(&self) -> Result<()> {
+        check_format("this vault's key file", self.format, KEY_FILE_FORMAT)?;
+        check_suite("this vault's key file", self.suite)
+    }
+
     /// Add (or replace) the quick-unlock slot; returns the new key, which the caller must keep
     /// somewhere safer than this file.
     pub fn add_quick(&mut self, keys: &VaultKeys, now: i64) -> SecretKey32 {
@@ -209,13 +216,13 @@ impl KeyFile {
 
     /// Open the vault keys with the quick-unlock key.
     pub fn unwrap_quick(&self, key: &SecretKey32) -> Result<VaultKeys> {
-        check_format("this vault's key file", self.format, KEY_FILE_FORMAT)?;
+        self.check_supported()?;
         let slot = self.quick.as_ref().ok_or_else(|| Error::BadPassphrase)?;
         let vault_id = self.vault_id_bytes()?;
         let aad = [KDF_QUICK_WRAP, &vault_id].concat();
         let mk = open_once(key, &aad, &slot.wrapped_mk).map_err(|_| Error::BadPassphrase)?;
-        let arr: [u8; 32] = mk.as_slice().try_into().map_err(|_| Error::BadPassphrase)?;
-        Ok(VaultKeys::new(SecretKey32::from_bytes(&arr), vault_id))
+        let mk = SecretKey32::from_slice(&mk).ok_or(Error::BadPassphrase)?;
+        Ok(VaultKeys::new(mk, vault_id))
     }
 
     pub fn wrap(keys: &VaultKeys, passphrase: &[u8], kdf: KdfParams) -> Result<Self> {
@@ -234,13 +241,13 @@ impl KeyFile {
     }
 
     pub fn unwrap(&self, passphrase: &[u8]) -> Result<VaultKeys> {
-        check_format("this vault's key file", self.format, KEY_FILE_FORMAT)?;
+        self.check_supported()?;
         let vault_id = self.vault_id_bytes()?;
         let kek = self.kdf.derive(passphrase, &self.salt)?;
         let aad = [KDF_LOCAL_WRAP, &vault_id].concat();
         let mk = open_once(&kek, &aad, &self.wrapped_mk).map_err(|_| Error::BadPassphrase)?;
-        let arr: [u8; 32] = mk.as_slice().try_into().map_err(|_| Error::BadPassphrase)?;
-        Ok(VaultKeys::new(SecretKey32::from_bytes(&arr), vault_id))
+        let mk = SecretKey32::from_slice(&mk).ok_or(Error::BadPassphrase)?;
+        Ok(VaultKeys::new(mk, vault_id))
     }
 }
 

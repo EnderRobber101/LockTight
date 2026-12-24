@@ -92,6 +92,37 @@ final class IntegrationTests: XCTestCase {
         throw LTError.invalid("timeout")
     }
 
+    /// Storage lost the newest file list. A normal unlock says so with its own exit status, and
+    /// the app puts the list back from this Mac before anything is unlocked.
+    func testRestoreFileList() async throws {
+        let pass = ["PASSPHRASE": "Correct-Horse-Battery!"]
+        let drive = root.appendingPathComponent("drive")
+        let v = try await cli.json(InitReply.self, ["init", "--backend", "local:\(drive.path)", "--blob-size", "1MiB",
+                                                    "--kdf-memory-mib", "8", "--no-kit-check"],
+                                   secrets: ["NEW_PASSPHRASE": "Correct-Horse-Battery!"]).vaultId
+        try await cli.check(["put", #filePath, "-y"], vault: v, secrets: pass)
+        let listed = try await cli.run(["inspect"], vault: v, secrets: pass)
+        var newest = (version: 0, name: "")
+        for line in String(decoding: listed.stdout, as: UTF8.self).split(separator: "\n") {
+            guard let at = line.range(of: "catalog snapshot v"), let n = Int(line[at.upperBound...]), n > newest.version
+            else { continue }
+            newest = (n, String(line.split(separator: " ")[0]))
+        }
+        XCTAssertGreaterThan(newest.version, 0)
+        try FileManager.default.removeItem(at: drive.appendingPathComponent("LockTight/\(newest.name)"))
+
+        let refused = try await cli.run(["ls", "/"], vault: v, secrets: pass)
+        XCTAssertEqual(refused.status, CLIResult.fileListLostStatus)
+        let plan = try await cli.json(CatalogRecoveryPlanReply.self, ["repair", "--catalog-from-mac"], vault: v, secrets: pass)
+        XCTAssertTrue(plan.allowed && plan.signedCopy && plan.affectedFiles.isEmpty && plan.missingBlobs == 0)
+        XCTAssertFalse(plan.remoteVersions.contains(plan.localVersion))
+        try await cli.check(["--json", "repair", "--catalog-from-mac", "--yes", "--token", String(plan.token)],
+                            vault: v, secrets: pass)
+        let opened = try await cli.run(["ls", "/"], vault: v, secrets: pass)
+        XCTAssertEqual(opened.status, 0)
+        XCTAssertTrue(String(decoding: opened.stdout, as: UTF8.self).contains("IntegrationTests.swift"))
+    }
+
     func testAppFlowEndToEnd() async throws {
         // 1. Create a vault the way the setup screen does.
         let initArgs = ["init", "--name=-Family photos", "--backend", "local:\(root.appendingPathComponent("drive").path)",
@@ -104,6 +135,16 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(vaults.first?.quickUnlock, false)
         XCTAssertNil(vaults.first?.mounted)
         XCTAssertEqual(vaults.first?.title, "-Family photos")
+
+        // The vault takes no files until the recovery kit is confirmed.
+        XCTAssertEqual(vaults.first?.kitPending, true)
+        let early = try await cli.run(["put", #filePath, "-y"], vault: created.vaultId,
+                                      secrets: ["PASSPHRASE": "Correct-Horse-Battery!"])
+        XCTAssertEqual(early.status, 5)
+        try await cli.check(["kit", "confirm"], vault: created.vaultId,
+                            secrets: ["PASSPHRASE": "Correct-Horse-Battery!", "RECOVERY_WORDS": created.words])
+        let ready = try await cli.json(VaultsReply.self, ["vaults"]).vaults
+        XCTAssertEqual(ready.first?.kitPending, false)
 
         // 2. A wrong passphrase fails before mounting, with the CLI's message.
         do {

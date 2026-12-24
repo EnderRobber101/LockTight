@@ -2,24 +2,25 @@
 name = "locktight-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
 unicode-normalization = "0.1"
 # Post-quantum + classical crypto (CNSA 2.0 Category 5 + hybrid)
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
-ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 aes = "0.9"
 hkdf = "0.13"
-sha2 = "0.11"
-hmac = "0.13"
-argon2 = "0.6"
+sha2 = { version = "0.11", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+argon2 = { version = "0.6", features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.4"
-bip39 = "3"
+bip39 = { version = "3", features = ["zeroize"] }
 
 # Storage, compression, runtime
 zstd = "0.14"

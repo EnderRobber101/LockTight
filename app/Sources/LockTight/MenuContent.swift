@@ -33,6 +33,12 @@ struct MenuContent: View {
                 .controlSize(.large)
             case .locked, .unlocking:
                 UnlockForm(compact: true)
+                if model.fileListLost != nil {
+                    Button { openMain(.overview) } label: {
+                        Label("Drive lost the newest file list. Restore It…", systemImage: "doc.badge.arrow.up")
+                    }
+                    .buttonStyle(.borderless)
+                }
             case .unlocked:
                 unlocked
             case .locking:
@@ -252,6 +258,7 @@ struct VaultPicker: View {
 /// Passphrase or Touch ID.
 struct UnlockForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
     var compact = false
     @State private var passphrase = ""
     @FocusState private var focused: Bool
@@ -262,6 +269,10 @@ struct UnlockForm: View {
                 VaultPicker()
             } else if let v = model.vault, !compact {
                 Text("\(v.title) · \(v.backendLabel)").foregroundStyle(.secondary)
+            }
+            if model.vault?.kitPending == true {
+                Text("This vault is not set up yet: its recovery kit was never confirmed, so it takes no files. Enter its passphrase to get new recovery words. Words you noted earlier will stop working.")
+                    .fixedSize(horizontal: false, vertical: true)
             }
             SecureField("Passphrase", text: $passphrase)
                 .textFieldStyle(.roundedBorder)
@@ -274,7 +285,7 @@ struct UnlockForm: View {
                         if model.phase == .unlocking && !model.awaitingTouchID {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("Unlock")
+                            Text(model.vault?.kitPending == true ? "Finish Setting Up" : "Unlock")
                         }
                     }
                     .frame(maxWidth: compact ? .infinity : nil)
@@ -283,7 +294,7 @@ struct UnlockForm: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(passphrase.isEmpty || model.phase == .unlocking)
 
-                if model.touchIDEnabled {
+                if model.touchIDEnabled, model.vault?.kitPending != true {
                     Button {
                         Task { await model.unlockWithTouchID() }
                     } label: {
@@ -306,6 +317,17 @@ struct UnlockForm: View {
     func unlock() {
         let p = passphrase
         passphrase = ""
+        if model.vault?.kitPending == true {
+            Task {
+                await model.resumeSetup(passphrase: p)
+                // The words are shown in the main window.
+                if compact, model.resumedSetup != nil {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "main")
+                }
+            }
+            return
+        }
         Task { await model.unlock(passphrase: p) }
     }
 }

@@ -75,6 +75,9 @@ impl Backend for Throttled {
     async fn put_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         self.inner.put_named(kind, name, data).await
     }
+    async fn create_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        self.inner.create_named(kind, name, data).await
+    }
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
         self.inner.get_named(kind, name).await
     }
@@ -152,7 +155,7 @@ async fn fixture() -> Fx {
     let home = Home::new(root.join("home")).unwrap();
     let net = Arc::new(Throttled::new(Arc::new(LocalBackend::new(&drive))));
     let backend: DynBackend = net.clone();
-    let (v, _) = Vault::create(
+    let (mut v, _) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -172,6 +175,7 @@ async fn fixture() -> Fx {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     let src = root.join("src");
     let out = root.join("out");
     std::fs::create_dir_all(&src).unwrap();

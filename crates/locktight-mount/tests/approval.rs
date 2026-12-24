@@ -129,6 +129,7 @@ async fn fixture() -> Fx {
     )
     .await
     .unwrap();
+    a.accept_unconfirmed_kit().unwrap();
     let root = tmp.path().to_path_buf();
     a.mkdir("/docs").await.unwrap();
     Fx::put(&mut a, &root, "/docs", "a.txt", b"first a").await;

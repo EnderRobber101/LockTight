@@ -32,6 +32,47 @@ public struct AutoLockPolicy: Equatable, Sendable {
     }
 }
 
+/// What happens to an unlocked vault when the Mac goes to sleep.
+public enum SleepLock: String, CaseIterable, Identifiable, Sendable {
+    /// Lock before the Mac sleeps. A running upload, check or repair stops.
+    case now
+    /// Lock before the Mac sleeps, unless a job runs: then the vault stays open through the sleep,
+    /// and locks when the job has finished after waking up.
+    case afterJob
+    case never
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .now: return "Lock, and stop a running job"
+        case .afterJob: return "Lock, but let a running job finish first"
+        case .never: return "Stay unlocked"
+        }
+    }
+
+    public var explanation: String {
+        switch self {
+        case .now:
+            return "The vault's keys are out of memory before the Mac sleeps. A running upload stops and starts over after you unlock; nothing half-uploaded gets into the vault."
+        case .afterJob:
+            return "If an upload, check or repair is running or paused, the vault stays unlocked while the Mac sleeps. It locks when the job ends after waking up."
+        case .never:
+            return "Only the timer above and the Lock button lock the vault."
+        }
+    }
+
+    public enum Action: Equatable, Sendable { case lock, lockWhenIdle, nothing }
+
+    public func action(jobRunning: Bool) -> Action {
+        switch self {
+        case .now: return .lock
+        case .afterJob: return jobRunning ? .lockWhenIdle : .lock
+        case .never: return .nothing
+        }
+    }
+}
+
 /// Cache size choices for the settings menus.
 public enum CacheChoices {
     public static let ssd: [UInt64] = [1, 5, 10, 25, 50, 100].map { $0 << 30 }
@@ -74,6 +115,38 @@ public enum RecoveryKit {
         s.lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty && Int($0) == nil }
+    }
+
+    /// Save the kit as a text file that only this user can read and that Time Machine skips.
+    ///
+    /// It is written to a private file next to `url` first, read back, and only then takes the
+    /// name `url` in one step. If anything fails, what was at `url` before is still there and no
+    /// part of the kit is left behind.
+    public static func save(_ text: String, to url: URL) throws {
+        let part = url.deletingLastPathComponent()
+            .appendingPathComponent(".LockTight-\(UUID().uuidString).part")
+        let data = Data(text.utf8)
+        let fd = open(part.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        do {
+            let f = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            // The mark comes before the words. A disk that cannot hold it is not one that Time
+            // Machine copies.
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var marked = part
+            try? marked.setResourceValues(values)
+            try f.write(contentsOf: data)
+            try f.synchronize()
+            try f.close()
+            guard try Data(contentsOf: part) == data else { throw CocoaError(.fileWriteUnknown) }
+            guard rename(part.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            unlink(part.path)
+            throw error
+        }
     }
 
     /// A QR code of the words (black on white), scaled to whole pixels.
@@ -186,5 +259,31 @@ public enum SyncedFolder {
         if s.contains("/Library/CloudStorage/OneDrive") || s.contains("/OneDrive") { return "OneDrive" }
         if s.contains("/Library/CloudStorage/") { return "a cloud-synced folder" }
         return nil
+    }
+}
+
+/// Where a chosen folder really is, if a link stands somewhere in its path; `nil` if the path
+/// means what it says. The folder need not exist yet. The same as the CLI's `behind_link`.
+public enum RealLocation {
+    public static func behindLink(_ folder: URL) -> String? {
+        let full = folder.path  // As given: "standardized" would drop a leading /private.
+        var there = full, rest: [String] = []
+        var info = stat()
+        while lstat(there, &info) != 0 {
+            guard there != "/", !there.isEmpty else { return nil }
+            rest.insert((there as NSString).lastPathComponent, at: 0)
+            there = (there as NSString).deletingLastPathComponent
+        }
+        var real: String
+        if let p = realpath(there, nil) {
+            real = String(cString: p)
+            free(p)
+        } else if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: there) {
+            real = target  // A link that leads nowhere: name what it points at.
+        } else {
+            return nil
+        }
+        for part in rest { real = (real as NSString).appendingPathComponent(part) }
+        return real == full ? nil : real
     }
 }

@@ -129,6 +129,13 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
         return r
     }
 
+    /// Keep what is left of a Finder edit that was cut off.
+    public static func keepIncomplete(_ path: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "keep_incomplete")
+        r.path = path
+        return r
+    }
+
     public static func uploadPlan(paths: [String], dest: String) -> ControlRequest {
         var r = ControlRequest(cmd: "upload_plan")
         r.paths = paths

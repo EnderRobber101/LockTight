@@ -86,6 +86,7 @@ async fn production_blobs_with_a_650mb_file() {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
 
     let t = Instant::now();
     let plan = v.plan_put(std::slice::from_ref(&src), "/").unwrap();

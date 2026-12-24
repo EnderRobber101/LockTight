@@ -26,6 +26,9 @@ public struct CLIResult: Sendable {
     /// The CLI exits with this status when Google no longer accepts this Mac's sign-in.
     public static let signedOutStatus: Int32 = 3
     public var isSignedOut: Bool { status == CLIResult.signedOutStatus }
+    /// The CLI exits with this status when Drive lost the vault's newest file list, or went back
+    /// to an older one.
+    public static let fileListLostStatus: Int32 = 4
 
     /// Why the command failed.
     public var failure: LTError { isSignedOut ? .signedOut(errorMessage) : .cli(errorMessage) }

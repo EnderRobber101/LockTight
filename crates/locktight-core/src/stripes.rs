@@ -132,7 +132,7 @@ impl Vault {
 
     /// Change the stripe width and parity count for stripes opened from now on.
     pub async fn set_parity(&mut self, k: usize, m: usize) -> Result<()> {
-        self.simple_mutation(|c| c.set_parity_params(k, m)).await
+        self.settings_change(|c| c.set_parity_params(k, m)).await
     }
 
     pub fn parity_status(&self) -> Result<ParityStatus> {

@@ -2,6 +2,7 @@
 name = "locktight-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 description = "LockTight command-line client (core engine; the Finder mount is `locktight mount`)"
 
@@ -10,14 +11,16 @@ name = "locktight"
 path = "src/main.rs"
 
 [features]
-# Adds the hidden `test-damage` command, which damages objects on a backend for live repair
-# tests. Never in release builds of the app.
-test-tools = []
+# Adds the hidden `test-damage` and `test-stage` commands and the settings that let tests use
+# stand-ins for Google (test_tools.rs). Never in the app: scripts/build-app.sh checks.
+test-tools = ["dep:async-trait", "dep:bytes"]
 
 [dependencies]
 locktight-core = { path = "../locktight-core" }
 locktight-mount = { path = "../locktight-mount" }
 serde_json = "1"
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
 hex = "0.4"
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"

@@ -9,9 +9,11 @@ item says who has to do it.
   also with the test tools) or the Swift compiler. No secrets, tokens or personal paths in the
   repository. Build output (`target/`, `build/`, `app/.build/`) is excluded from git.
 - **Tests:** every suite passes (DESIGN.md §17 has the numbers).
-- **Security:** audited by the developer on 2026-12-23, with 12 fixes (DESIGN.md §19). An outside
-  review is still to come.
-- **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc.
+- **Security:** audited by the developer on 2026-12-23, with 12 fixes, and reviewed a second time by a
+  second developer on the same day, with 11 findings, all changed since (DESIGN.md §19). The reviewer has
+  not checked the changes yet. An outside review of the encryption is still to come.
+- **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc. It
+  uses exactly the library versions in `Cargo.lock`, and stops if a test command is in the app.
   `scripts/build-dmg.sh` makes the installer from it. Other people can use it as a beta, after they
   allow the first start in System Settings.
 - **Stage:** a beta. The outside security review is still to come.
@@ -30,8 +32,13 @@ item says who has to do it.
    It still has to be merged into `main`, and there is no copy outside this Mac yet.
 4. **Publish the installer** as a file of a GitHub release, with its SHA-256 (`build/*.sha256`). It is not
    in the repository.
-5. **Add continuous testing** (optional). A macOS runner can run `cargo test --workspace`,
-   `cargo clippy` and `swift test` on every change.
+5. **Sign the release.** The commits so far are not signed. Make a signed git tag for each release, build
+   from a clean clone of that tag, and publish the SHA-256 in a second place that an attacker of the
+   first cannot change.
+6. **Add continuous testing** (recommended by the reviewer). A macOS runner can run
+   `cargo test --workspace --locked`, `cargo clippy` and `swift test` on every change, once with the
+   newest Rust and once with Rust 1.89, the oldest version that the libraries accept. Rust 1.89 itself has
+   not been tried yet.
 
 ## Before giving the app to other people
 
@@ -70,14 +77,18 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
 - signing in again after Google's own 7-day sign-out, an outage longer than 15 minutes, and an upload
   refused for lack of room;
 - Clean Up of duplicate files;
+- the damage and repair test with its new safety rules (`scripts/live-repair-test.sh`). It needs a separate
+  Google test account;
+- putting back a file list that Drive lost, and replacing damaged settings or file lists;
 - pausing and stopping a backup (uploads and Finder tags passed on 2026-12-21);
 - most of the developer-review fixes;
 - several Macs on one vault;
 - full parity groups of 40 production-size blobs;
 - Touch ID with a real fingerprint.
 
-The mount smoke test and the dropped-connection test on the real Google Drive passed on 2026-12-23
-with the audited build. A Mac that really falls asleep during an upload has not been tried.
+The mount smoke test passed on 2026-12-23 with the fixes of the second review. The dropped-connection
+test on the real Google Drive passed on the same day with the build before that review. A Mac that
+really falls asleep during an upload has not been tried.
 
 ## Edge cases
 

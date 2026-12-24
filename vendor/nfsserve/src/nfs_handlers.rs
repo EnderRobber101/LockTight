@@ -147,6 +147,8 @@ pub async fn handle_nfs(
             nfsproc3_readdirplus(xid, input, output, context).await?
         }
         NFSProgram::NFSPROC3_WRITE => nfsproc3_write(xid, input, output, context).await?,
+        // LockTight
+        NFSProgram::NFSPROC3_COMMIT => nfsproc3_commit(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_CREATE => nfsproc3_create(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_SETATTR => nfsproc3_setattr(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_REMOVE => nfsproc3_remove(xid, input, output, context).await?,
@@ -161,7 +163,6 @@ pub async fn handle_nfs(
         } /*
           NFSPROC3_MKNOD,
           NFSPROC3_LINK,
-          NFSPROC3_COMMIT,
           INVALID*/
     }
     Ok(())
@@ -1146,6 +1147,61 @@ struct WRITE3resok {
     verf: nfs::writeverf3,
 }
 xdr_struct!(WRITE3resok, file_wcc, count, committed, verf);
+
+/// LockTight: `COMMIT` (RFC 1813, 3.3.21).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Default)]
+struct COMMIT3args {
+    file: nfs::nfs_fh3,
+    offset: nfs::offset3,
+    count: nfs::count3,
+}
+xdr_struct!(COMMIT3args, file, offset, count);
+
+#[allow(non_camel_case_types)]
+#[derive(Debug, Default)]
+struct COMMIT3resok {
+    file_wcc: nfs::wcc_data,
+    verf: nfs::writeverf3,
+}
+xdr_struct!(COMMIT3resok, file_wcc, verf);
+
+/// LockTight: the whole file is committed, whatever range the client names.
+pub async fn nfsproc3_commit(
+    xid: u32,
+    input: &mut impl Read,
+    output: &mut impl Write,
+    context: &RPCContext,
+) -> Result<(), anyhow::Error> {
+    let mut args = COMMIT3args::default();
+    args.deserialize(input)?;
+    debug!("nfsproc3_commit({:?},...) ", xid);
+    let result = match context.vfs.fh_to_id(&args.file) {
+        Ok(id) => context.vfs.commit(id).await,
+        Err(stat) => Err(stat),
+    };
+    make_success_reply(xid).serialize(output)?;
+    match result {
+        Ok(fattr) => {
+            nfs::nfsstat3::NFS3_OK.serialize(output)?;
+            COMMIT3resok {
+                file_wcc: nfs::wcc_data {
+                    before: nfs::pre_op_attr::Void,
+                    after: nfs::post_op_attr::attributes(fattr),
+                },
+                verf: context.vfs.serverid(),
+            }
+            .serialize(output)?;
+        }
+        Err(stat) => {
+            error!("commit error {:?} --> {:?}", xid, stat);
+            stat.serialize(output)?;
+            nfs::wcc_data::default().serialize(output)?;
+        }
+    }
+    Ok(())
+}
+
 /*
 enum stable_how {
     UNSTABLE = 0,
@@ -1229,7 +1285,14 @@ pub async fn nfsproc3_write(
         Err(_) => nfs::pre_op_attr::Void,
     };
 
-    match context.vfs.write(id, args.offset, &args.data).await {
+    // LockTight: upstream called every write stable. Here a write is only that once it was
+    // committed, right away if the client asks for it.
+    let mut result = context.vfs.write(id, args.offset, &args.data).await;
+    let stable = args.stable != stable_how::UNSTABLE as u32;
+    if stable && result.is_ok() {
+        result = context.vfs.commit(id).await;
+    }
+    match result {
         Ok(fattr) => {
             debug!("write success {:?} --> {:?}", xid, fattr);
             let res = WRITE3resok {
@@ -1238,7 +1301,11 @@ pub async fn nfsproc3_write(
                     after: nfs::post_op_attr::attributes(fattr),
                 },
                 count: args.count,
-                committed: stable_how::FILE_SYNC,
+                committed: if stable {
+                    stable_how::FILE_SYNC
+                } else {
+                    stable_how::UNSTABLE
+                },
                 verf: context.vfs.serverid(),
             };
             make_success_reply(xid).serialize(output)?;

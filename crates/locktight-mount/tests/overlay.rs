@@ -116,6 +116,7 @@ async fn fixture() -> Fx {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     let src = root.join("src");
     let mut files = BTreeMap::new();
     let mut add = |p: &str, data: Vec<u8>| {

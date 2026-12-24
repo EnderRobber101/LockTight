@@ -533,14 +533,6 @@ async fn body_part(mut resp: reqwest::Response, skip: u64, len: u64) -> Result<B
     Ok(Bytes::from(out))
 }
 
-/// The largest file LockTight reads from Drive in one piece: far above any real one.
-fn max_size(kind: ObjectKind) -> u64 {
-    match kind {
-        ObjectKind::Catalog | ObjectKind::Blob => 4 << 30,
-        ObjectKind::VaultConfig | ObjectKind::Lock => 16 << 20,
-    }
-}
-
 /// A connection on which nothing moves for this long is given up and the request tried again.
 const STALL: Duration = Duration::from_secs(180);
 /// HTTP/2 only. When a request is waiting and Google has been silent this long, the client asks
@@ -711,6 +703,8 @@ pub struct DriveBackend {
     layout: Mutex<Layout>,
     layout_cache: Option<PathBuf>,
     retry: RetryPolicy,
+    /// The one folder everything is in.
+    folder: String,
 }
 
 fn q_escape(s: &str) -> String {
@@ -739,7 +733,22 @@ impl DriveBackend {
             layout: Mutex::new(layout),
             layout_cache,
             retry,
+            folder: APP_NAME.to_string(),
         }
+    }
+
+    /// Use a folder with another name (for live tests, which must never share the folder of an
+    /// ordinary vault). Its id is not remembered on this Mac.
+    pub fn with_folder(mut self, name: &str) -> Self {
+        self.folder = name.to_string();
+        self.layout = Mutex::new(Layout::default());
+        self.layout_cache = None;
+        self
+    }
+
+    /// The id of the folder in use (made if there is none).
+    pub async fn folder_id(&self) -> Result<String> {
+        self.app_folder().await
     }
 
     fn api(&self, path: &str) -> String {
@@ -797,7 +806,14 @@ impl DriveBackend {
         }
     }
 
+    /// If a lost response ever left duplicates behind, every Mac picks the oldest one.
     async fn find_child(&self, parent: &str, name: &str, folder: bool) -> Result<Option<String>> {
+        let all = self.find_children(parent, name, folder).await?;
+        Ok(all.into_iter().next())
+    }
+
+    /// The ids of everything called `name`, oldest first.
+    async fn find_children(&self, parent: &str, name: &str, folder: bool) -> Result<Vec<String>> {
         let mut q = format!(
             "name = '{}' and '{}' in parents and trashed = false",
             q_escape(name),
@@ -806,13 +822,26 @@ impl DriveBackend {
         if folder {
             q.push_str(&format!(" and mimeType = '{FOLDER_MIME}'"));
         }
-        // If a lost response ever left duplicates behind, every Mac picks the oldest one.
         Ok(self
             .list_query_ordered(&q, Some("createdTime"))
             .await?
             .into_iter()
-            .next()
-            .map(|f| f.id))
+            .map(|f| f.id)
+            .collect())
+    }
+
+    /// Download a small object whole; `None` if it is far larger than one can be.
+    async fn download_small(&self, kind: ObjectKind, id: &str) -> Result<Option<Bytes>> {
+        let url = self.api(&format!("/drive/v3/files/{id}"));
+        let max = max_size(kind);
+        let data = retry(&self.retry, "download", || async {
+            let r = self
+                .send(|c| c.get(&url).query(&[("alt", "media")]))
+                .await?;
+            body_part(r, 0, max + 1).await
+        })
+        .await?;
+        Ok((data.len() as u64 <= max).then_some(data))
     }
 
     async fn create_folder(&self, parent: &str, name: &str) -> Result<String> {
@@ -867,7 +896,7 @@ impl DriveBackend {
         }
         let q = format!(
             "name = '{}' and mimeType = '{FOLDER_MIME}' and trashed = false",
-            q_escape(APP_NAME)
+            q_escape(&self.folder)
         );
         let found = self
             .list_query_ordered(&q, Some("createdTime"))
@@ -877,7 +906,7 @@ impl DriveBackend {
             .map(|f| f.id);
         let id = match found {
             Some(id) => id,
-            None => self.ensure_folder("root", APP_NAME).await?,
+            None => self.ensure_folder("root", &self.folder).await?,
         };
         l.app_root = Some(id.clone());
         self.save_layout(&l);
@@ -1025,14 +1054,14 @@ async fn send_authed(
 #[async_trait]
 impl Backend for DriveBackend {
     fn describe(&self) -> String {
-        format!("Google Drive (My Drive/{APP_NAME})")
+        format!("Google Drive (My Drive/{})", self.folder)
     }
 
     async fn prepare(&self) -> Result<()> {
         self.app_folder().await.map(|_| ())
     }
 
-    async fn put_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+    async fn put_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
         let folder = self.app_folder().await?;
         if let Some(id) = self.find_child(&folder, name, false).await? {
             let url = self.api(&format!("/upload/drive/v3/files/{id}"));
@@ -1048,6 +1077,11 @@ impl Backend for DriveBackend {
             .await?;
             return Ok(id);
         }
+        self.create_named(kind, name, data).await
+    }
+
+    async fn create_named(&self, _kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
+        let folder = self.app_folder().await?;
         let total = data.len() as u64;
         let session = self.start_session(&folder, name, total).await?;
         let mut up: Box<dyn BlobUpload> = Box::new(DriveUpload::new(self, session, total));
@@ -1068,21 +1102,22 @@ impl Backend for DriveBackend {
         let Some(id) = self.find_child(&folder, name, false).await? else {
             return Ok(None);
         };
-        let url = self.api(&format!("/drive/v3/files/{id}"));
-        let max = max_size(kind);
-        let data = retry(&self.retry, "download", || async {
-            let r = self
-                .send(|c| c.get(&url).query(&[("alt", "media")]))
-                .await?;
-            body_part(r, 0, max + 1).await
-        })
-        .await?;
-        if data.len() as u64 > max {
+        let Some(data) = self.download_small(kind, &id).await? else {
             return Err(Error::Integrity(format!(
                 "a LockTight file on Drive is far larger than it can be ({name})"
             )));
-        }
+        };
         Ok(Some(data))
+    }
+
+    async fn get_copies(&self, kind: ObjectKind, name: &str) -> Result<Vec<(String, Bytes)>> {
+        let folder = self.app_folder().await?;
+        let mut out = Vec::new();
+        for id in self.find_children(&folder, name, false).await? {
+            let data = self.download_small(kind, &id).await?.unwrap_or_default();
+            out.push((id, data));
+        }
+        Ok(out)
     }
 
     async fn list(&self) -> Result<Vec<ObjectInfo>> {

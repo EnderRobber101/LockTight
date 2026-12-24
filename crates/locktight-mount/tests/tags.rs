@@ -59,6 +59,7 @@ impl Fx {
         )
         .await
         .unwrap();
+        v.accept_unconfirmed_kit().unwrap();
         let src = root.join("src");
         std::fs::create_dir_all(src.join("docs")).unwrap();
         for f in ["a.txt", "b.txt", "c.txt"] {
@@ -369,20 +370,22 @@ async fn a_stopped_upload_keeps_the_changes_staged() {
     );
     p.control.end();
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
-    // The rename was done first and is in the vault; the file is still staged, all of it.
-    assert!(fx.v.catalog().resolve("/docs/moved.txt").unwrap().is_some());
+    // Nothing was published, not even the rename. All of it is still staged.
+    assert!(fx.v.catalog().resolve("/docs/a.txt").unwrap().is_some());
+    assert!(fx.v.catalog().resolve("/docs/moved.txt").unwrap().is_none());
     assert!(fx.v.catalog().resolve("/docs/big.bin").unwrap().is_none());
     let left = prep(&fs);
-    assert_eq!((left.puts.len(), left.changes.renamed.len()), (1, 0));
-    // One more catalog snapshot (the rename's) at most, and no blobs left behind.
+    assert_eq!((left.puts.len(), left.changes.renamed.len()), (1, 1));
+    // No catalog and no blobs left behind.
     let after = std::fs::read_dir(fx.root.join("drive/LockTight"))
         .unwrap()
         .count();
-    assert!(after <= before + 1, "{before} -> {after}");
+    assert_eq!(after, before);
     assert!(!fx.root.join("work").exists());
     // Uploading again works.
     fx.commit(&fs, None).await.unwrap();
     assert!(fx.v.read_to_memory("/docs/big.bin").await.unwrap() == data);
+    assert!(fx.v.catalog().resolve("/docs/moved.txt").unwrap().is_some());
     let r = fx.v.verify(true).await.unwrap();
     assert!(r.is_clean() && r.orphan_blobs.is_empty(), "{r:?}");
 }

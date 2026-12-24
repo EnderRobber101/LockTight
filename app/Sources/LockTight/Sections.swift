@@ -42,6 +42,12 @@ struct ChangesView: View {
     @State private var loading = false
     @State private var confirmUpload = false
     @State private var confirmDiscard = false
+    @State private var discardEdit: String?
+
+    init() {}
+
+    /// For `--snapshot`: with sample changes.
+    init(preview: PlanReply) { _plan = State(initialValue: preview) }
 
     var body: some View {
         Page(.changes, scrolls: false,
@@ -50,6 +56,10 @@ struct ChangesView: View {
             WriteStateBanners()
             if let j = model.job {
                 Card { JobProgressView(job: j) }
+            }
+            if let cut = plan?.changes.incomplete, !cut.isEmpty {
+                IncompleteEditsCard(edits: cut, keep: { p in Task { await settle(.keepIncomplete(p)) } },
+                                    discard: { discardEdit = $0 })
             }
             if let plan, !plan.empty {
                 DiffView(changes: plan.changes, summary: plan.summary)
@@ -93,6 +103,13 @@ struct ChangesView: View {
         } message: {
             Text("This upload replaces or deletes \(plan?.changes.destructiveCount ?? 0) file(s) in the vault. Deleted files can be restored until the next cleanup.")
         }
+        .confirmationDialog("Discard this edit?", isPresented: Binding(get: { discardEdit != nil },
+                                                                       set: { if !$0 { discardEdit = nil } }),
+                            presenting: discardEdit) { p in
+            Button("Discard My Edit", role: .destructive) { Task { await settle(.discard(p)) } }
+        } message: { p in
+            Text("What is left of your edit to \(p) is thrown away. If the vault has an earlier version, that one stays.")
+        }
         .confirmationDialog("Discard all Finder changes?", isPresented: $confirmDiscard) {
             Button("Discard", role: .destructive) { Task { await discard() } }
         } message: {
@@ -125,14 +142,52 @@ struct ChangesView: View {
         }
     }
 
-    func discard() async {
+    func discard() async { await settle(.discard()) }
+
+    /// Discard changes, or keep what is left of an edit, and show what remains.
+    func settle(_ request: ControlRequest) async {
         guard let c = model.control else { return }
         do {
-            try await c.send(.discard(), timeout: 60)
+            try await c.send(request, timeout: 60)
             await load()
             await model.poll()
         } catch {
             model.show(error)
+        }
+    }
+}
+
+/// Finder edits that were cut off (LockTight or the Mac stopped before the file was safely on
+/// disk). Uploading one would replace a good file with a broken one, so each waits for a decision.
+struct IncompleteEditsCard: View {
+    let edits: [LeftOut]
+    let keep: (String) -> Void
+    let discard: (String) -> Void
+
+    var body: some View {
+        Card(tint: .peach) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(edits.count == 1 ? "One Finder edit was cut off" : "\(edits.count) Finder edits were cut off",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.headline)
+                Text("Part of the file is missing on this Mac. LockTight does not upload it, and the vault keeps its last version. You can also save the file again from the app you made it in.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(edits.prefix(20), id: \.path) { e in
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(e.path).lineLimit(1).truncationMode(.middle)
+                            Text(e.reason).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 12)
+                        Button("Keep What Is Left") { keep(e.path) }
+                        Button("Discard My Edit…") { discard(e.path) }
+                    }
+                }
+                if edits.count > 20 {
+                    Text("and \(edits.count - 20) more").foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }

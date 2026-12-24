@@ -287,6 +287,14 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(AutoLockPolicy.label(240), "4 hours")
     }
 
+    func testSleepLock() {
+        XCTAssertEqual(SleepLock.now.action(jobRunning: true), .lock)
+        XCTAssertEqual(SleepLock.now.action(jobRunning: false), .lock)
+        XCTAssertEqual(SleepLock.afterJob.action(jobRunning: true), .lockWhenIdle)
+        XCTAssertEqual(SleepLock.afterJob.action(jobRunning: false), .lock)
+        XCTAssertEqual(SleepLock.never.action(jobRunning: false), .nothing)
+    }
+
     func testRecoveryWordConfirmation() {
         let words = (1...24).map { "w\($0)" }
         let pos = RecoveryKit.confirmationPositions()
@@ -488,6 +496,37 @@ final class KitFileTests: XCTestCase {
         XCTAssertThrowsError(try RecoveryKit.wordsFromKitText("Hello, nothing to see.")) {
             XCTAssertEqual($0 as? KitFileError, .notFound)
         }
+    }
+
+    /// Saving the kit never costs the person the file that was there, and leaves no part of the
+    /// words behind when it fails.
+    func testSavingTheKit() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "kit-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appending(path: "Kit.txt")
+        try Data("an older kit".utf8).write(to: url)
+
+        // A folder that takes no new files: the older kit is still there, and nothing else.
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        XCTAssertThrowsError(try RecoveryKit.save("words", to: url))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "an older kit")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path), ["Kit.txt"])
+
+        // The last step fails, because a folder has that name: the words are gone from the disk.
+        let folder = dir.appending(path: "Folder.txt")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try RecoveryKit.save("words", to: folder))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), ["Folder.txt", "Kit.txt"])
+
+        try RecoveryKit.save("words", to: url)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "words")
+        XCTAssertEqual(try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
+        let saved = URL(fileURLWithPath: url.path)
+        XCTAssertEqual(try saved.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), ["Folder.txt", "Kit.txt"])
     }
 
     func testSyncedFolders() {
@@ -718,6 +757,24 @@ final class AutoUploadScheduleTests: XCTestCase {
         try FileManager.default.removeItem(at: helpers.appendingPathComponent("locktight"))
         try Data("#!/bin/sh\n".utf8).write(to: helpers.appendingPathComponent("locktight"))
         XCTAssertFalse(CLI.trustedHelper(helpers.appendingPathComponent("locktight"), in: bundle))
+    }
+
+    func testALinkInTheChosenFolderIsNamed() throws {
+        let fm = FileManager.default
+        let made = fm.temporaryDirectory.appendingPathComponent("lt-link-\(UUID().uuidString)")
+        try fm.createDirectory(at: made.appendingPathComponent("real"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: made) }
+        let p = try XCTUnwrap(realpath(made.path, nil))
+        let root = String(cString: p)
+        free(p)
+        func seen(_ path: String) -> String? { RealLocation.behindLink(URL(fileURLWithPath: root + path)) }
+        try fm.createSymbolicLink(atPath: root + "/link", withDestinationPath: root + "/real")
+        try fm.createSymbolicLink(atPath: root + "/dead", withDestinationPath: root + "/gone")
+        XCTAssertNil(seen("/real"))
+        XCTAssertNil(seen("/real/new/deeper"))
+        XCTAssertEqual(seen("/link"), root + "/real")
+        XCTAssertEqual(seen("/link/new/deeper"), root + "/real/new/deeper")
+        XCTAssertEqual(seen("/dead"), root + "/gone")
     }
 
     func testReviewThreshold() {

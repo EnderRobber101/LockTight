@@ -400,6 +400,34 @@ async fn damage_is_found_and_written_again_from_this_mac() {
     assert!(trash.exists() && std::fs::read_dir(&trash).unwrap().count() >= 1);
 }
 
+/// Damage to data that only the older version has: this Mac cannot write it again, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_lost_from_the_older_version_are_named() {
+    let mut fx = fixture().await;
+    fx.write("old/only then.bin", &rnd(700_000, 77));
+    fx.b.verify_key(&fx.key(), None).unwrap();
+    fx.b.run().await.unwrap();
+    std::fs::remove_file(fx.src.join("old/only then.bin")).unwrap();
+    for b in blob_files(&fx.drive()) {
+        std::fs::remove_file(b).unwrap();
+    }
+    let r = fx.b.run().await.unwrap();
+    assert!(r.files_uploaded > 0 && r.unfixable.is_empty(), "{r:?}");
+    let named: Vec<_> = (r.warnings.iter())
+        .filter(|w| w.starts_with("damaged on the backup"))
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", r.warnings);
+    assert!(
+        named[0].contains("1 file(s)") && named[0].contains("only then.bin"),
+        "{named:?}"
+    );
+    let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
+    assert_eq!(tree(&dest), expected(&fx.src));
+    // Said once, when it is found.
+    let r = fx.b.run().await.unwrap();
+    assert!(!r.warnings.iter().any(|w| w.contains("only then.bin")));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn swapped_or_changed_versions_are_refused() {
     let mut fx = fixture().await;
@@ -491,6 +519,7 @@ async fn backups_and_a_vault_share_the_folder_without_touching_each_other() {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     let vsrc = fx.root.join("vault-src");
     std::fs::create_dir_all(&vsrc).unwrap();
     std::fs::write(vsrc.join("a.bin"), rnd(2_500_000, 9)).unwrap();
@@ -772,6 +801,7 @@ async fn deleting_a_backup_trashes_only_its_own_files() {
     )
     .await
     .unwrap();
+    v.accept_unconfirmed_kit().unwrap();
     let vsrc = fx.root.join("vault-src");
     std::fs::create_dir_all(&vsrc).unwrap();
     std::fs::write(vsrc.join("a.bin"), rnd(1_500_000, 7)).unwrap();

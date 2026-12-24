@@ -37,6 +37,15 @@ pub enum CatalogOp {
 }
 const SCHEMA_VERSION: i64 = 1;
 
+/// Folders within folders. Far more than any path can have, so more than this means a loop.
+const MAX_DEPTH: usize = 10_000;
+
+fn too_deep(node_id: i64) -> Error {
+    Error::Integrity(format!(
+        "the catalog's folders form a loop at node {node_id}"
+    ))
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -81,6 +90,13 @@ CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent_id);
 CREATE TABLE IF NOT EXISTS node_attrs (
     node_id          INTEGER PRIMARY KEY,
     data             BLOB NOT NULL
+);
+-- A random number per item that is never used again. SQLite gives the node_id of a purged item to
+-- a new one, so node_id alone does not say that an item is still the same. Items from before this
+-- table have none. Added without a new schema version, like node_attrs.
+CREATE TABLE IF NOT EXISTS node_uid (
+    node_id          INTEGER PRIMARY KEY,
+    uid              INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS extents (
     node_id          INTEGER NOT NULL,
@@ -616,6 +632,9 @@ impl Catalog {
         let mut parts = Vec::new();
         let mut cur = node_id;
         loop {
+            if parts.len() > MAX_DEPTH {
+                return Err(too_deep(node_id));
+            }
             let n = self
                 .node(cur)?
                 .ok_or_else(|| Error::Integrity(format!("dangling node {cur}")))?;
@@ -639,7 +658,11 @@ impl Catalog {
         let root_path = self.path_of(node_id)?;
         let mut out = Vec::new();
         let mut stack = vec![(root_path, root)];
+        let mut seen = std::collections::HashSet::new();
         while let Some((p, n)) = stack.pop() {
+            if !seen.insert(n.node_id) {
+                return Err(too_deep(node_id));
+            }
             if n.is_dir() {
                 let mut kids = self.children(n.node_id, include_deleted)?;
                 kids.reverse();
@@ -671,7 +694,24 @@ impl Catalog {
         let id = self.conn.last_insert_rowid();
         // An older version that removed a node with this number left its attributes behind.
         self.set_attrs(id, &Attrs::default())?;
+        let uid = i64::from_le_bytes(crate::crypto::random_array::<8>());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO node_uid (node_id, uid) VALUES (?1, ?2)",
+            params![id, uid],
+        )?;
         Ok(id)
+    }
+
+    /// The item's lasting identity (none for items made by an older version).
+    pub fn uid_of(&self, node_id: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT uid FROM node_uid WHERE node_id = ?1",
+                [node_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Create missing directories along `path`, returning the final directory's node id.
@@ -748,13 +788,6 @@ impl Catalog {
                         };
                         return Err(Error::Exists(format!("{shown} already exists")));
                     }
-                    let mut cur = Some(p);
-                    while let Some(id) = cur {
-                        if id == *node {
-                            return Err(Error::Invalid("cannot move a folder into itself".into()));
-                        }
-                        cur = self.node(id)?.and_then(|x| x.parent_id);
-                    }
                     self.rename(*node, p, name)?;
                 }
                 CatalogOp::SetAttrs { path, attrs } => {
@@ -806,7 +839,29 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether `node_id` is `ancestor` or somewhere below it.
+    pub fn is_within(&self, node_id: i64, ancestor: i64) -> Result<bool> {
+        let mut cur = Some(node_id);
+        let mut steps = 0;
+        while let Some(id) = cur {
+            if id == ancestor {
+                return Ok(true);
+            }
+            steps += 1;
+            if steps > MAX_DEPTH {
+                return Err(too_deep(node_id));
+            }
+            cur = self.node(id)?.and_then(|x| x.parent_id);
+        }
+        Ok(false)
+    }
+
+    /// Give an item another folder or name. Refuses to move a folder into itself, so whatever a
+    /// caller checked earlier, the catalog never gets a loop.
     pub fn rename(&self, node_id: i64, new_parent: i64, new_name: &str) -> Result<()> {
+        if self.is_within(new_parent, node_id)? {
+            return Err(Error::Invalid("cannot move a folder into itself".into()));
+        }
         self.conn.execute(
             "UPDATE nodes SET parent_id = ?2, name = ?3 WHERE node_id = ?1",
             params![node_id, new_parent, new_name],
@@ -820,6 +875,8 @@ impl Catalog {
             .execute("DELETE FROM extents WHERE node_id = ?1", [node_id])?;
         self.conn
             .execute("DELETE FROM node_attrs WHERE node_id = ?1", [node_id])?;
+        self.conn
+            .execute("DELETE FROM node_uid WHERE node_id = ?1", [node_id])?;
         self.conn
             .execute("DELETE FROM nodes WHERE node_id = ?1", [node_id])?;
         Ok(())
@@ -853,12 +910,17 @@ impl Catalog {
     /// Whether `node_id` or any ancestor is soft-deleted.
     pub fn is_effectively_deleted(&self, node_id: i64) -> Result<bool> {
         let mut cur = Some(node_id);
+        let mut steps = 0;
         while let Some(id) = cur {
             let n = self
                 .node(id)?
                 .ok_or_else(|| Error::Integrity(format!("dangling node {id}")))?;
             if n.deleted_at.is_some() {
                 return Ok(true);
+            }
+            steps += 1;
+            if steps > MAX_DEPTH {
+                return Err(too_deep(node_id));
             }
             cur = n.parent_id;
         }

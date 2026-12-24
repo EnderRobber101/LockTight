@@ -86,7 +86,16 @@ impl Store {
         })
     }
 
-    /// Point at the blobs of a new catalog version (after a commit or sync).
+    /// Know the blobs of a new catalog version too, before the mount switches to it.
+    pub fn add_blobs(&self, new: &HashMap<[u8; 16], BlobLoc>) {
+        let mut blobs = self.blobs.write().unwrap();
+        let mut all = HashMap::clone(&blobs);
+        all.extend(new.iter().map(|(id, loc)| (*id, loc.clone())));
+        *blobs = Arc::new(all);
+    }
+
+    /// Know only the blobs of the catalog version that the mount shows now. A read that began
+    /// before the switch may miss its blob here; it starts again from the new version.
     pub fn set_blobs(&self, blobs: Arc<HashMap<[u8; 16], BlobLoc>>) {
         *self.blobs.write().unwrap() = blobs;
     }
