@@ -223,6 +223,46 @@ pub struct State {
     tags: RefCell<TagCache>,
     /// Files that were open for writing when macOS was last asked, and in which app.
     pub open_in: HashMap<u64, String>,
+    /// Staged files with other contents than the vault's file in their place: the versions that
+    /// were compared, so that a large file is read only once for it.
+    differs: HashMap<u64, (u64, i64)>,
+}
+
+/// Something staged, and what the vault has in its place, which may be the very same thing.
+pub struct Twin {
+    key: u64,
+    version: u64,
+    uid: i64,
+    path: String,
+    data: std::path::PathBuf,
+    /// Of the vault's file. Folders and links have been compared.
+    sha: Option<Vec<u8>>,
+}
+
+impl Twin {
+    /// Do they have the same contents?
+    pub fn is_same(&self) -> bool {
+        use sha2::{Digest, Sha512};
+        let Some(sha) = &self.sha else {
+            return true;
+        };
+        let read = || -> std::io::Result<Vec<u8>> {
+            let mut f = File::open(&self.data)?;
+            let mut h = Sha512::new();
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                match std::io::Read::read(&mut f, &mut buf)? {
+                    0 => return Ok(h.finalize().to_vec()),
+                    n => h.update(&buf[..n]),
+                }
+            }
+        };
+        read().is_ok_and(|h| h == *sha)
+    }
+
+    pub fn covered(&self) -> crate::commit::Covered {
+        (self.key, self.version, Some(self.path.clone()))
+    }
 }
 
 /// An item whose tags (or other extended attributes) on the mount differ from the vault's.
@@ -267,6 +307,7 @@ impl State {
             epoch: (0, 0),
             tags: RefCell::new(TagCache::default()),
             open_in: HashMap::new(),
+            differs: HashMap::new(),
         }
     }
 
@@ -300,6 +341,59 @@ impl State {
         // Without a recorded identity nothing says that it is.
         let was = self.ov.base_uid(key);
         Ok(live && was.is_some() && self.cat.uid_of(key as i64)? == was)
+    }
+
+    /// Staged files whose place in the vault has another file of the same size, and new folders
+    /// and links that the vault has as well.
+    ///
+    /// An upload first changes the vault, and then notes here that it did. When LockTight is cut
+    /// off in between (the power fails, or its process is ended), the vault's files are the ones
+    /// that wait here, and must not be taken for someone else's newer versions.
+    pub fn twins(&self, cat: &Catalog) -> Result<Vec<Twin>> {
+        let mut found = Vec::new();
+        for r in self.ov.rows() {
+            if r.deleted || (r.is_base() && !r.staged) || self.local_only(r.key) {
+                continue;
+            }
+            let Some(path) = self.path_of(r.key) else {
+                continue;
+            };
+            let Some(n) = cat.resolve(&path)? else {
+                continue;
+            };
+            let id = n.node_id as u64;
+            let uid = cat.uid_of(n.node_id)?.unwrap_or(n.node_id);
+            // An edit of that very item, or one whose place is taken here by something else.
+            let known = r.key == id && self.ov.base_uid(id) == Some(uid);
+            if known
+                || (r.key != id && self.ov.get(id).is_some())
+                || self.differs.get(&r.key) == Some(&(r.version, uid))
+            {
+                continue;
+            }
+            let sha = match r.kind {
+                Kind::Dir if n.is_dir() => None,
+                Kind::Symlink if n.symlink_target.is_some() && n.symlink_target == r.target => None,
+                Kind::File if n.size_bytes == r.size && n.sha512.is_some() => n.sha512,
+                _ => continue,
+            };
+            found.push(Twin {
+                key: r.key,
+                version: r.version,
+                uid,
+                path,
+                data: self.ov.data_path(r.key),
+                sha,
+            });
+        }
+        Ok(found)
+    }
+
+    /// These are not the same after all.
+    pub fn note_differs(&mut self, l: &[Twin]) {
+        self.differs.retain(|k, _| self.ov.get(*k).is_some());
+        self.differs
+            .extend(l.iter().map(|t| (t.key, (t.version, t.uid))));
     }
 
     // ---- Finder tags and other extended attributes ------------------------------------------

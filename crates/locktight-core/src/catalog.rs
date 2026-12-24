@@ -399,7 +399,9 @@ impl Catalog {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
+            // On a Mac only a full flush reaches the disk itself. At a checkpoint it keeps a power
+            // cut from damaging the file; without it at each commit the last changes can be lost.
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA checkpoint_fullfsync=1; PRAGMA foreign_keys=OFF;",
         )?;
         Self::check_schema(&conn)?;
         conn.execute_batch(SCHEMA)?;

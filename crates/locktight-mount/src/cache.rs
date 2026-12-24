@@ -206,7 +206,7 @@ impl PageCache {
         std::fs::create_dir_all(dir.join("pages"))?;
         let db = Connection::open(dir.join("index.db")).map_err(std::io::Error::other)?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA checkpoint_fullfsync=1;
              CREATE TABLE IF NOT EXISTS pages (
                  blob BLOB NOT NULL, page INTEGER NOT NULL, bytes INTEGER NOT NULL,
                  atime INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,

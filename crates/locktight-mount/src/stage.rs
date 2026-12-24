@@ -100,6 +100,8 @@ pub struct Overlay {
     tag_base: HashMap<u64, Attrs>,
     /// Files whose newest contents may not be on the disk for good yet.
     unsynced: BTreeSet<u64>,
+    /// How much had been written to `stage.db` when all of it was last on the disk for good.
+    durable: u64,
     /// Files that were written to and that LockTight has not seen closed since (see `writers`).
     /// Being on the disk for good, also because the app asked for that, says nothing about it.
     unsaved: BTreeSet<u64>,
@@ -204,7 +206,7 @@ impl Overlay {
         std::fs::create_dir_all(dir.join("data"))?;
         let db = Connection::open(dir.join("stage.db"))?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA checkpoint_fullfsync=1;
              CREATE TABLE IF NOT EXISTS rows (
                  key INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL,
                  kind INTEGER NOT NULL, size INTEGER NOT NULL, mode INTEGER NOT NULL,
@@ -237,6 +239,7 @@ impl Overlay {
             cleared: BTreeSet::new(),
             tag_base: HashMap::new(),
             unsynced: BTreeSet::new(),
+            durable: 0,
             unsaved: BTreeSet::new(),
             wrote: HashMap::new(),
             writes: 0,
@@ -692,6 +695,7 @@ impl Overlay {
             .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=0")?;
         let done = r?;
         committed?;
+        self.durable = self.db.total_changes();
         for k in done {
             self.unsynced.remove(&k);
             self.dirty.remove(&k);
@@ -914,6 +918,15 @@ impl Overlay {
             self.dirty.insert(key);
             self.note_write(key);
         }
+    }
+
+    /// New names, moves and deletions are in `stage.db` at once, but macOS may write them to the
+    /// disk much later. After this, a power cut cannot undo them.
+    pub fn make_durable(&mut self) -> Result<()> {
+        if self.db.total_changes() != self.durable {
+            self.settled(&[])?;
+        }
+        Ok(())
     }
 
     /// Persist rows changed by `touch`.

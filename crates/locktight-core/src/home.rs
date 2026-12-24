@@ -216,7 +216,18 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    if let Some(d) = path.parent() {
+        keep_names(d);
+    }
     Ok(())
+}
+
+/// Files that were just made, renamed or replaced in `dir` keep their names through a power cut.
+/// Not every disk can be asked for that (a network folder cannot), and then there is no more to do.
+pub fn keep_names(dir: &Path) {
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::debug!("cannot flush the names in {}: {e}", dir.display());
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

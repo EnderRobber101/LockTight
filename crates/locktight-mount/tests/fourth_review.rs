@@ -993,3 +993,81 @@ async fn an_approval_is_for_the_bytes_that_were_there() {
         assert_eq!(fx.has("/a.txt").await.unwrap(), b"replaced");
     }
 }
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let to = to.join(e.file_name());
+        match e.file_type().unwrap().is_dir() {
+            true => copy_dir(&e.path(), &to),
+            false => drop(std::fs::copy(e.path(), to).unwrap()),
+        }
+    }
+}
+
+/// The power fails, or the vault's process is ended, right after the vault got an upload and before
+/// this Mac noted that. The waiting files are the uploaded ones then, and no conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_off_at_its_very_end_is_finished() {
+    let mut fx = Fx::new(&[
+        ("/memo.txt", b"stored"),
+        ("/old.txt", b"to be deleted"),
+        ("/name.txt", b"to be renamed"),
+    ])
+    .await;
+    let fs = fx.open().await;
+    save(&fs, "/", "memo.txt", b"edited").await;
+    save(&fs, "/", "new.txt", b"new here").await;
+    fs.op_mkdir(1, &n("dir")).await.unwrap();
+    save(&fs, "/dir", "in.txt", b"new in a new folder").await;
+    fs.op_symlink(1, &n("link"), &b"memo.txt".to_vec().into())
+        .await
+        .unwrap();
+    save(&fs, "/", "later.txt", b"first").await;
+    fs.op_remove(1, &n("old.txt")).await.unwrap();
+    fs.op_rename(1, &n("name.txt"), 1, &n("renamed.txt"))
+        .await
+        .unwrap();
+    fs.settle_all().unwrap();
+    let (stage, kept) = (fx.v.dir().join("stage"), fx.tmp.path().join("kept"));
+    copy_dir(&stage, &kept);
+    fx.commit(&fs, true).await.unwrap();
+    let version = fx.v.version();
+    drop(fs);
+    std::fs::remove_dir_all(&stage).unwrap();
+    copy_dir(&kept, &stage);
+
+    let fs = fx.open().await;
+    let p = preview(&fs).unwrap();
+    assert_eq!(held(&p), []);
+    assert!(p.is_empty(), "{:?}", p.changes);
+    assert_eq!(fs.st.lock().unwrap().ov.notes(), [""; 0]);
+    for (path, data) in [
+        ("/memo.txt", "edited"),
+        ("/new.txt", "new here"),
+        ("/dir/in.txt", "new in a new folder"),
+        ("/later.txt", "first"),
+        ("/renamed.txt", "to be renamed"),
+    ] {
+        assert_eq!(read(&fs, path).await.unwrap(), data.as_bytes(), "{path}");
+    }
+    assert!(ino(&fs, "/old.txt").await.is_err());
+    // Another edit is based on what the vault has now.
+    save(&fs, "/", "memo.txt", b"edited again").await;
+    fx.commit(&fs, true).await.unwrap();
+    assert_eq!(fx.has("/memo.txt").await.unwrap(), b"edited again");
+    drop(fs);
+
+    // A file with other contents, of the same size too, is still a conflict.
+    std::fs::remove_dir_all(&stage).unwrap();
+    copy_dir(&kept, &stage);
+    let v = fx.v.version();
+    assert!(v > version);
+    fx.put("/later.txt", b"other").await;
+    let fs = fx.open().await;
+    let p = preview(&fs).unwrap();
+    let l: Vec<&str> = held(&p).into_iter().map(|h| h.0).collect();
+    assert_eq!(l, ["/later.txt", "/memo.txt"]);
+    assert_eq!(read(&fs, "/later.txt").await.unwrap(), b"first");
+}

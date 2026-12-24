@@ -846,7 +846,9 @@ impl Mount {
                         closed = fs.note_closed();
                     }
                     asked = (open, asked.1.wrapping_add(1));
-                    ((last, asked), flushed.and(settled).and(closed))
+                    let durable = fs.st.lock().unwrap().ov.make_durable();
+                    let all = flushed.and(settled).and(closed).and(durable);
+                    ((last, asked), all)
                 })
                 .await;
                 match r {
@@ -1943,6 +1945,16 @@ pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<Moun
     let mut st = State::new(vault.catalog_copy()?, ov);
     st.hold_unproven()?;
     st.follow_tags(true)?;
+    if vault.is_published() {
+        let (same, other): (Vec<_>, Vec<_>) =
+            st.twins(&st.cat)?.into_iter().partition(|t| t.is_same());
+        st.note_differs(&other);
+        if !same.is_empty() {
+            tracing::info!("{} file(s) had been uploaded already", same.len());
+            let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
+            commit::finish(&mut st, &done, vault.catalog_copy()?)?;
+        }
+    }
     // Nobody is looking yet, so what happened is kept until someone does.
     for n in st.reconcile()? {
         st.ov.add_note(n)?;
@@ -1972,11 +1984,30 @@ pub async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Ve
     let ctx = vault.read_ctx(None)?;
     let cat = vault.catalog_copy()?;
     fs.store.add_blobs(&ctx.blobs);
+    // Reading them takes a while, so nothing waits for it. Files whose upload was not published
+    // yet may still be the only copies.
+    let twins = match vault.is_published() {
+        true => fs.st.lock().unwrap().twins(&cat)?,
+        false => Vec::new(),
+    };
+    let (same, other): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || {
+        twins
+            .into_iter()
+            .partition(|t: &crate::fs::Twin| t.is_same())
+    })
+    .await
+    .map_err(|e| Error::Backend(e.to_string()))?;
     let notes = {
         // Items may get other keys here too: not in the middle of a write.
         let _still = fs.hold_writes();
         let mut st = fs.st.lock().unwrap();
         st.follow_vault(cat, remote)?;
+        st.note_differs(&other);
+        // One that was written to meanwhile is a new version of the vault's file.
+        let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
+        if !done.is_empty() {
+            commit::finish(&mut st, &done, vault.catalog_copy()?)?;
+        }
         st.reconcile()?
     };
     fs.store.set_blobs(ctx.blobs.clone());

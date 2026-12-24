@@ -6,6 +6,7 @@
 use super::*;
 use crate::consts::APP_NAME;
 use crate::format::blob_name;
+use crate::home::keep_names;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -121,6 +122,13 @@ fn name_of(id: &str) -> &str {
     }
 }
 
+/// Write a whole file that a power cut cannot leave half written, or empty under its final name.
+fn write_whole(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    std::io::Write::write_all(&mut f, data)?;
+    f.sync_all()
+}
+
 /// Rename without ever replacing a file, where the disk can do that.
 fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -163,8 +171,9 @@ impl Backend for LocalBackend {
         let id = self.existing(name)?.unwrap_or_else(|| name.to_string());
         self.open_root()?;
         let tmp = self.root.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, &data)?;
+        write_whole(&tmp, &data)?;
         std::fs::rename(&tmp, self.root.join(&id))?;
+        keep_names(&self.root);
         Ok(id)
     }
 
@@ -173,11 +182,12 @@ impl Backend for LocalBackend {
         self.open_root()?;
         let mark = hex::encode(crate::crypto::random_array::<4>());
         let tmp = self.root.join(format!(".{name}.{mark}.tmp"));
-        let id = std::fs::write(&tmp, &data)
+        let id = write_whole(&tmp, &data)
             .map_err(Error::from)
             .and_then(|()| self.publish_new(&tmp, name));
-        if id.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        match id {
+            Ok(_) => keep_names(&self.root),
+            Err(_) => drop(std::fs::remove_file(&tmp)),
         }
         id
     }
@@ -328,6 +338,9 @@ impl BlobUpload for LocalUpload {
             std::fs::rename(&self.final_path, trash.join(to))?;
         }
         std::fs::rename(&self.partial, &self.final_path)?;
+        if let Some(root) = self.final_path.parent() {
+            keep_names(root);
+        }
         self.done = Some(self.name.clone());
         Ok(self.name.clone())
     }
