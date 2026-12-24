@@ -1371,12 +1371,14 @@ name = "locktight-mount"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "flate2",
  "futures",
  "hex",
  "libc",
  "locktight-core",
  "nfsserve",
+ "rand",
  "rusqlite",
  "serde",
  "serde_json",
