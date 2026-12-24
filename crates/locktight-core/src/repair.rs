@@ -479,7 +479,12 @@ impl Vault {
                 ..Default::default()
             });
         }
-        if let Err(e) = self.begin_write_checked(journal_exists(&self.dir)).await {
+        // It adds no files. And the recovery words can be right while the settings file that they
+        // open is the one that needs the repair.
+        if let Err(e) = self
+            .begin_write_without_kit(journal_exists(&self.dir))
+            .await
+        {
             let _ = self.release().await;
             return Err(e);
         }

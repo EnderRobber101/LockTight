@@ -43,9 +43,32 @@ enum Snapshot {
         // Cut-off Finder edits, a file list that went back, and a vault whose kit was never confirmed.
         let edits: [LeftOut] = decode("""
             [{"path":"/Taxes/2026/statement.numbers","reason":"the Mac lost power while it was written: 1.2 MiB of 4.8 MiB are left"},
-             {"path":"/Notes/a rather long file name that does not fit on one line, final version 3.docx","reason":"nothing of it is left on this Mac"}]
+             {"path":"/Notes/a rather long file name that does not fit on one line, final version 3.docx","reason":"it was edited with an older version of LockTight, which did not record exactly which item in the vault it belongs to"}]
             """)
         render(IncompleteEditsCard(edits: edits, keep: { _ in }, discard: { _ in }).padding(16).frame(width: 640), "incomplete-edits", dir)
+        // A vault that asks for its recovery words once, notes about Finder changes, and a lock that is
+        // not confirmed.
+        render(NotesCard(notes: ["\"Budget.xlsx\" was changed on another Mac too. Your version is kept as \"Budget (from this Mac).xlsx\"."], seen: {})
+            .padding(16).frame(width: 640), "changes-notes", dir)
+        let asks = AppModel(preview: .unlocked)
+        asks.vaults = [vault]
+        asks.mountpoint = "/Users/you/LockTight"
+        asks.status = sampleStatus(job: "null", lastJob: "null", staged: 3)
+        asks.status?.kit = .unknown
+        render(MainWindow().environment(asks).frame(width: 900, height: 620), "window-asks-words", dir)
+        render(MenuContent().environment(asks), "menu-asks-words", dir)
+        render(KitCheckSheet(shown: .constant(true)).environment(asks), "sheet-enter-words", dir)
+        let sampleWords = Array(repeating: "example", count: 24).joined(separator: " ")
+        asks.resumedSetup = .init(kit: decode("""
+            {"vault_id":"\(vault.id)","words":"\(sampleWords)","kit_text":"x","version":1}
+            """), passphrase: nil)
+        render(MainWindow().environment(asks).frame(width: 900, height: 620), "window-new-words", dir)
+        let unsure = AppModel(preview: .locking)
+        unsure.vaults = [vault]
+        unsure.lockProblem = "LockTight asked the vault to lock, but its process is still running, so the vault's keys may still be in this Mac's memory. LockTight keeps trying. To be sure, restart this Mac."
+        render(MainWindow().environment(unsure).frame(width: 900, height: 620), "window-lock-unsure", dir)
+        render(MenuContent().environment(unsure), "menu-lock-unsure", dir)
+
         let wentBack = AppModel(preview: .locked)
         wentBack.vaults = [vault]
         wentBack.fileListLost = "rollback detected: Google Drive holds version 41, but this Mac has seen version 42"
@@ -53,7 +76,7 @@ enum Snapshot {
         render(MenuContent().environment(wentBack), "menu-file-list-lost", dir)
         let unconfirmed = AppModel(preview: .locked)
         unconfirmed.vaults = [VaultEntry(id: vault.id, backend: "drive", createdAt: 0, isDefault: true, dir: "/tmp",
-                                         quickUnlock: false, mounted: nil, name: "Family photos", kitPending: true)]
+                                         quickUnlock: false, mounted: nil, name: "Family photos", kit: .unfinished)]
         render(MainWindow().environment(unconfirmed).frame(width: 760, height: 520), "window-finish-setup", dir)
         render(MenuContent().environment(unconfirmed), "menu-finish-setup", dir)
 

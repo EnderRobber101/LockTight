@@ -8,7 +8,7 @@
 
 use crate::data::{PageId, Store};
 use crate::ino::{Ino, OVERLAY_BASE, ZIP_BASE};
-use crate::stage::{Kind, LOST_SHORT, Overlay, Row};
+use crate::stage::{HELD_UPGRADE, Kind, LOST_SHORT, Overlay, Row};
 use crate::zip::{self, Directory, Inflater, ZipIndex};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, NodeRow, NodeType, ROOT_ID};
@@ -247,6 +247,10 @@ fn companion_of(name: &str) -> Option<&str> {
     name.strip_prefix("._").filter(|n| !n.is_empty())
 }
 
+/// Why a staged change was not carried out, for the person.
+const OLD_VERSION: &str = "It was done with an older version of LockTight, which did not record \
+                           exactly which item it meant";
+
 impl State {
     pub fn new(cat: Catalog, ov: Overlay) -> State {
         State {
@@ -282,15 +286,16 @@ impl State {
 
     /// Is number `key` still the live item that a row meant by it?
     fn same_item(&self, key: u64) -> Result<bool> {
+        if key == ROOT {
+            return Ok(true); // the top folder is never removed
+        }
         let live = self
             .cat
             .node(key as i64)?
             .is_some_and(|n| n.deleted_at.is_none());
-        Ok(live
-            && match self.ov.base_uid(key) {
-                Some(was) => self.cat.uid_of(key as i64)? == Some(was),
-                None => true, // from before identities were kept
-            })
+        // Without a recorded identity nothing says that it is.
+        let was = self.ov.base_uid(key);
+        Ok(live && was.is_some() && self.cat.uid_of(key as i64)? == was)
     }
 
     // ---- Finder tags and other extended attributes ------------------------------------------
@@ -388,16 +393,27 @@ impl State {
         let Some(v) = self.view(x).filter(|_| !attrs.is_empty()) else {
             return Ok(None);
         };
+        let key = self.write_companion(dir, name, &attrs, v.mtime())?;
+        self.ov.set_tag_base(key, &attrs)?;
+        Ok(Some(key))
+    }
+
+    fn write_companion(
+        &mut self,
+        dir: u64,
+        name: &str,
+        attrs: &Attrs,
+        mtime: (i64, u32),
+    ) -> Result<u64> {
         let mut r = MountFs::new_row(self, dir, name, Kind::File, 0o644)?;
         let data = attrs.to_apple_double();
         self.ov.will_change(r.key)?;
         std::fs::write(self.ov.data_path(r.key), &data)?;
         r.size = data.len() as u64;
-        r.mtime = v.mtime();
+        r.mtime = mtime;
         let key = r.key;
         self.put(r)?;
-        self.ov.set_tag_base(key, &attrs)?;
-        Ok(Some(key))
+        Ok(key)
     }
 
     /// Switch to the vault's current catalog, and let companion files follow it.
@@ -534,7 +550,10 @@ impl State {
             .collect();
         if let Some(d) = self.base_dir_of(dir) {
             for n in self.cat.children(d, false).unwrap_or_default() {
-                if self.ov.get(n.node_id as u64).is_none() {
+                // Moved or deleted on the mount, or something new is in its place.
+                let hidden =
+                    self.ov.get(n.node_id as u64).is_some() || self.ov.live(dir, &n.name).is_some();
+                if !hidden {
                     out.push(View::Base(n));
                 }
             }
@@ -588,6 +607,15 @@ impl State {
             }
         }
         false
+    }
+
+    /// Is `key` an item in the vault, or a new folder that has some in it?
+    fn has_vault_items(&self, key: u64) -> bool {
+        key < OVERLAY_BASE
+            || self
+                .ov
+                .rows()
+                .any(|r| r.is_base() && !r.deleted && self.is_within(r.key, key))
     }
 
     /// The row for `key`, created from its catalog node if needed (not yet stored).
@@ -703,23 +731,217 @@ impl State {
                 continue;
             }
             r.parent = ROOT;
-            let base = r.name.clone();
-            let mut n = 1;
-            while self.lookup(ROOT, &r.name).is_some() {
-                n += 1;
-                r.name = format!("{base} (conflict {n})");
-            }
+            let name = self.free_name(&r.name);
             notes.push(format!(
-                "{base}: its folder is gone; moved to the top as {}",
+                "{}: its folder is gone; moved to the top as {name}",
                 r.name
             ));
+            r.name = name;
             self.put(r)?;
         }
+        self.note_uids()?;
+        Ok(notes)
+    }
+
+    fn note_uids(&mut self) -> Result<()> {
         for k in self.ov.referenced() {
             self.note_uid(k)?;
         }
-        self.ov.prune_base_uids()?;
-        Ok(notes)
+        self.ov.prune_base_uids()
+    }
+
+    /// A name for something that moves to the top folder.
+    fn free_name(&self, name: &str) -> String {
+        let mut free = name.to_string();
+        let mut n = 1;
+        while self.lookup(ROOT, &free).is_some() {
+            n += 1;
+            free = format!("{name} (conflict {n})");
+        }
+        free
+    }
+
+    /// Is a folder that `key` is in held back?
+    pub fn in_held_folder(&self, key: u64) -> bool {
+        if self.ov.incomplete().is_empty() {
+            return false;
+        }
+        let mut k = key;
+        for _ in 0..4096 {
+            match self.view(k).and_then(|v| v.parent()) {
+                Some(p) if self.ov.incomplete().contains_key(&p) => return true,
+                Some(p) => k = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn is_held(&self, key: u64) -> bool {
+        self.ov.incomplete().contains_key(&key) || self.in_held_folder(key)
+    }
+
+    /// Staged changes made by a version that kept no identities name an item in the vault by its
+    /// number alone, and that number may be another item's by now. So nothing in the vault is
+    /// changed on the strength of one:
+    ///
+    /// - New contents become items of their own, with every byte, and are held back until the
+    ///   person says that they belong there. So does whatever was made in a folder that was only
+    ///   known by its number, and a new file that took the place of such an item.
+    /// - A deletion, a new name or place, and a new date are not carried out. The person is told.
+    ///
+    /// Call it before anything else looks at the rows of an overlay that was just opened.
+    pub fn hold_unproven(&mut self) -> Result<()> {
+        let unproven: HashSet<u64> = self
+            .ov
+            .referenced()
+            .into_iter()
+            .filter(|k| *k != ROOT && self.ov.base_uid(*k).is_none())
+            .collect();
+        if unproven.is_empty() {
+            return Ok(());
+        }
+        let mut notes = Vec::new();
+        for k in &unproven {
+            if self.ov.cleared().contains(k) {
+                self.ov.set_cleared(*k, false)?;
+                if let Some(v) = self.view(*k) {
+                    notes.push(format!(
+                        "The Finder tags of {} are back. {OLD_VERSION}. Remove them again if you \
+                         still want that.",
+                        v.name()
+                    ));
+                }
+            }
+        }
+        let mut rows: Vec<Row> = self
+            .ov
+            .rows()
+            .filter(|r| unproven.contains(&r.key) || unproven.contains(&r.parent))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|r| r.key);
+        // First everything that is not carried out.
+        let (keep, drop): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|r| {
+            let here = unproven.contains(&r.key) || (r.is_base() && !r.deleted);
+            !(r.local_only || (here && (r.deleted || !r.staged)))
+        });
+        for r in drop {
+            self.ov.remove(r.key, false)?;
+            notes.extend(self.not_done(&r));
+        }
+        let mut taken_from = Vec::new();
+        for r in keep.into_iter().filter(|r| !r.deleted) {
+            let (was, key) = (r.key, self.hold(&r)?);
+            let folder = self.view(r.parent).map(|v| v.kind());
+            if folder != Some(Kind::Dir) {
+                let mut r = self.ov.get(key).cloned().unwrap_or(r);
+                r.name = self.free_name(&r.name);
+                r.parent = ROOT;
+                self.put(r)?;
+            } else if key != was {
+                taken_from.push((key, was));
+            }
+        }
+        // What those rows had put aside is there again, and something new may be in its place.
+        let covering: Vec<Row> = self
+            .ov
+            .rows()
+            .filter(|r| !r.is_base() && !r.deleted && !r.local_only && !self.is_held(r.key))
+            .filter(|r| self.covered_item(r).is_some())
+            .cloned()
+            .collect();
+        for r in covering {
+            self.hold(&r)?;
+        }
+        // An item of the vault does not go into a folder that may never be made.
+        let inside: Vec<Row> = self
+            .ov
+            .rows()
+            .filter(|r| r.is_base() && !r.deleted && self.in_held_folder(r.key))
+            .cloned()
+            .collect();
+        for r in inside {
+            if r.staged {
+                self.hold(&r)?;
+            } else {
+                self.ov.remove(r.key, false)?;
+                notes.extend(self.not_done(&r));
+            }
+        }
+        for (key, was) in taken_from {
+            self.copy_tags(key, was)?;
+        }
+        for text in notes {
+            self.ov.add_note(text)?;
+        }
+        self.note_uids()
+    }
+
+    /// The live item in the vault that a new item has taken the place of.
+    fn covered_item(&self, r: &Row) -> Option<u64> {
+        let d = self.base_dir_of(r.parent)?;
+        let n = self.cat.child(d, &r.name).ok().flatten()?;
+        let key = n.node_id as u64;
+        self.ov.get(key).is_none().then_some(key)
+    }
+
+    /// Hold a row back. One that stands for an item in the vault becomes an item of its own.
+    /// Returns its key.
+    fn hold(&mut self, r: &Row) -> Result<u64> {
+        if !self.ov.incomplete().contains_key(&r.key) {
+            self.ov.set_incomplete(r.key, HELD_UPGRADE.into())?;
+        }
+        if !r.is_base() {
+            return Ok(r.key);
+        }
+        let key = self.ov.new_key()?;
+        self.ov.rekey(r.key, key)?;
+        Ok(key)
+    }
+
+    /// What to tell the person about a change of an older version that is not carried out.
+    fn not_done(&self, r: &Row) -> Option<String> {
+        if r.local_only {
+            return None;
+        }
+        if r.deleted {
+            // Something new in its place is shown by itself.
+            let replaced = self.ov.live(r.parent, &r.name).is_some();
+            return (!replaced).then(|| {
+                format!(
+                    "{} was not deleted from the vault. {OLD_VERSION}. Delete it again if you want it gone.",
+                    r.name
+                )
+            });
+        }
+        let n = self.cat.node(r.key as i64).ok().flatten()?;
+        let moved = n.name != r.name || n.parent_id != Some(r.parent as i64);
+        moved.then(|| {
+            format!(
+                "The move or new name of {} was not carried out. {OLD_VERSION}. Do it again if you still \
+                 want it.",
+                r.name
+            )
+        })
+    }
+
+    /// The Finder tags of the item that held contents `key` were an edit of, as far as the vault
+    /// has them in the same place: they stay with the contents.
+    fn copy_tags(&mut self, key: u64, was: u64) -> Result<()> {
+        let Some(r) = self.ov.get(key).cloned() else {
+            return Ok(());
+        };
+        let name = format!("._{}", r.name);
+        let companion = self.ov.live(r.parent, &name).map(|c| c.key);
+        if let Some(c) = companion {
+            return self.ov.set_tag_base(c, &Attrs::default());
+        }
+        let attrs = self.vault_tags(was);
+        if self.covered_item(&r) == Some(was) && !attrs.is_empty() {
+            self.write_companion(r.parent, &name, &attrs, r.mtime)?;
+        }
+        Ok(())
     }
 }
 
@@ -1433,7 +1655,7 @@ impl MountFs {
         r: &mut Row,
         size: u64,
     ) -> std::result::Result<(), nfsstat3> {
-        let incomplete = st.ov.incomplete().contains_key(&r.key);
+        let incomplete = st.ov.unreadable(r.key).is_some();
         if incomplete && size != 0 {
             return Err(io_err("resize", "the staged file is incomplete"));
         }
@@ -1446,12 +1668,20 @@ impl MountFs {
             // Emptied on purpose, usually by an app that writes the whole file again.
             self.drop_fd(r.key);
             File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
-            st.ov.clear_incomplete(r.key).map_err(|e| nfs_err(&e))?;
             r.staged = true;
         } else {
+            if size < r.size {
+                // Said first, so that what is cut off here is not taken for a loss.
+                r.size = size;
+                st.put(r.clone()).map_err(|e| nfs_err(&e))?;
+            }
             self.fd(r.key)?
                 .set_len(size)
                 .map_err(|e| disk_err("truncate", e))?;
+        }
+        if size == 0 {
+            // The app saves the whole file again, here and now.
+            st.ov.clear_incomplete(r.key).map_err(|e| nfs_err(&e))?;
         }
         r.size = size;
         r.mtime = now();
@@ -1627,7 +1857,7 @@ impl MountFs {
             let (key, v) = {
                 let st = self.st.lock().unwrap();
                 let key = st.canon(id);
-                if let Some(why) = st.ov.incomplete().get(&key) {
+                if let Some(why) = st.ov.unreadable(key) {
                     return Err(io_err("read staged file", why));
                 }
                 (key, st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?)
@@ -1719,7 +1949,7 @@ impl MountFs {
                     if v.kind() != Kind::File {
                         return Err(nfsstat3::NFS3ERR_ISDIR);
                     }
-                    if let Some(why) = st.ov.incomplete().get(&key) {
+                    if let Some(why) = st.ov.unreadable(key) {
                         return Err(io_err("write staged file", why));
                     }
                     let staged = v.base_data().is_none();
@@ -1772,7 +2002,7 @@ impl MountFs {
             let st = self.st.lock().unwrap();
             keys.iter()
                 .filter(|k| st.ov.unsynced().contains(k))
-                .filter(|k| !st.ov.incomplete().contains_key(k))
+                .filter(|k| st.ov.unreadable(**k).is_none())
                 .map(|k| (*k, st.ov.get(*k).map_or(0, |r| r.version)))
                 .collect()
         };
@@ -1806,6 +2036,8 @@ impl MountFs {
             }
         }
         sync(&File::open(&self.data_dir)?)?;
+        // A write that is half-way has changed the file and not said so yet.
+        let _still = self.hold_writes();
         self.st.lock().unwrap().ov.settled(&done)
     }
 
@@ -2048,6 +2280,10 @@ impl MountFs {
             }
             self.remove_key(&mut st, dst)?;
         }
+        // A held folder is not in the vault, so nothing that is can go into it.
+        if st.is_held(td) && st.has_vault_items(src) {
+            return Err(nfsstat3::NFS3ERR_ACCES);
+        }
         let mut r = st.row_of(src).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         r.parent = td;
         r.name = to_name.clone();
@@ -2126,7 +2362,8 @@ impl MountFs {
         Ok(keys.len() + cleared.len())
     }
 
-    /// The person looked at an incomplete file and wants what is left of it.
+    /// The person looked at a held item and wants it as it is: what is left of an incomplete
+    /// file, or all of one that was only in doubt. Returns its size.
     pub fn keep_incomplete(&self, path: &str) -> Result<u64> {
         let path = normalize(path);
         let _alone = self.hold_writes();
@@ -2137,22 +2374,27 @@ impl MountFs {
             .keys()
             .copied()
             .find(|k| st.path_of(*k).as_deref() == Some(path.as_str()))
-            .ok_or_else(|| Error::NotFound(format!("{path} is not an incomplete file")))?;
+            .ok_or_else(|| Error::NotFound(format!("{path} is not held back")))?;
         let mut r = st
             .row_of(key)
             .ok_or_else(|| Error::NotFound(path.clone()))?;
-        let left = std::fs::symlink_metadata(st.ov.data_path(key)).map_err(|_| {
-            Error::NotFound(format!(
-                "nothing is left of {path} on this Mac; discard the edit or save the file again"
-            ))
-        })?;
-        r.size = left.len();
+        if r.kind == Kind::File {
+            r.size = std::fs::symlink_metadata(st.ov.data_path(key))
+                .map_err(|_| {
+                    Error::NotFound(format!(
+                        "nothing is left of {path} on this Mac; discard the edit or save the \
+                         file again"
+                    ))
+                })?
+                .len();
+        }
+        let size = r.size;
         st.ov.clear_incomplete(key)?;
         st.put(r)?;
         st.bump_epoch();
         drop(st);
         self.drop_fd(key);
-        Ok(left.len())
+        Ok(size)
     }
 
     /// Every catalog file at or below `path` in the mount's view.

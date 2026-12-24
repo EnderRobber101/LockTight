@@ -41,6 +41,23 @@ python3 -I "$ROOT/scripts/make-notices.py" "$APP/Contents/Resources/THIRD_PARTY_
 
 # The commands and settings for tests must not be in the app (crates/locktight-cli/src/test_tools.rs).
 HELPER="$APP/Contents/Helpers/locktight"
+# Nor a way to put files into a vault without its recovery words. The option has to be refused as
+# an unknown one (exit code 2), before a vault or an account is touched. The control says that the
+# same command is fine without it: it then stops at the backend's name.
+T=$(mktemp -d)
+init() { LOCKTIGHT_HOME="$T/home" "$HELPER" init --backend "none:" "$@" </dev/null >"$T/out" 2>&1; }
+RC=0; init --no-kit-check || RC=$?
+if [ "$RC" != 2 ] || ! grep -q "unexpected argument '--no-kit-check'" "$T/out" || [ -e "$T/home" ]; then
+    echo "$HELPER takes --no-kit-check:" >&2
+    cat "$T/out" >&2
+    exit 1
+fi
+RC=0; init || RC=$?
+if [ "$RC" = 2 ] || grep -q "unexpected argument" "$T/out"; then
+    echo "the check of --no-kit-check proves nothing: init is refused without it as well" >&2
+    exit 1
+fi
+rm -rf "$T"
 for c in test-damage test-stage; do
     if "$HELPER" "$c" --help >/dev/null 2>&1; then
         echo "the test command $c is inside $HELPER" >&2

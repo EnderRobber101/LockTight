@@ -88,6 +88,16 @@ public struct MountInfo: Codable, Equatable, Sendable {
     public var started: Int64
 }
 
+/// Whether someone showed on this Mac that they have a vault's 24 recovery words. The vault takes
+/// no files before that.
+public enum KitState: String, Codable, Equatable, Sendable {
+    case confirmed
+    /// Its setup, or a change of its words, stopped before the words were confirmed.
+    case unfinished
+    /// An older version of LockTight did not note it down. The vault opens, and asks for the words.
+    case unknown
+}
+
 public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     public var id: String
     public var backend: String
@@ -98,18 +108,18 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     public var mounted: MountInfo?
     /// The name the person gave it, if any.
     public var name: String?
-    /// Its recovery kit was never confirmed, so it takes no files yet.
-    public var kitPending: Bool?
+    /// What this Mac knows about its recovery kit.
+    public var kit: KitState?
 
     enum CodingKeys: String, CodingKey {
-        case id, backend, createdAt, dir, quickUnlock, mounted, name, kitPending
+        case id, backend, createdAt, dir, quickUnlock, mounted, name, kit
         case isDefault = "default"
     }
 
     public init(id: String, backend: String, createdAt: Int64, isDefault: Bool, dir: String,
-                quickUnlock: Bool, mounted: MountInfo?, name: String? = nil, kitPending: Bool? = nil) {
+                quickUnlock: Bool, mounted: MountInfo?, name: String? = nil, kit: KitState? = nil) {
         self.name = name
-        self.kitPending = kitPending
+        self.kit = kit
         self.id = id
         self.backend = backend
         self.createdAt = createdAt
@@ -329,7 +339,7 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var vaultVersion: UInt64
     public var stagedItems: Int
     public var stagedBytes: UInt64
-    /// Finder edits that were cut off: they are not uploaded until someone looks at them.
+    /// Finder edits that are held back: they are not uploaded until someone looks at them.
     public var incompleteItems: Int?
     public var localOnlyItems: Int
     public var committing: Bool
@@ -346,6 +356,10 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var signedOutSince: Int64?
     /// Room on this Mac for changes that are not uploaded yet.
     public var disk: DiskRoom?
+    /// The vault takes no files until its recovery kit is confirmed.
+    public var kit: KitState?
+    /// What happened to waiting Finder changes that the person did not do.
+    public var notes: [String]?
 
     /// What the mode allows at once (older mounts do not report it).
     public var downloadsAtOnce: Int?
@@ -355,6 +369,10 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var internetMode: InternetMode { InternetMode(status: mode) }
     public var hasPending: Bool { !(pending?.isEmpty ?? true) }
     public var readOnly: Bool { thisMacWrites == false }
+    /// The vault waits for its recovery words before it takes files from this Mac.
+    public var needsKit: Bool { kit != nil && kit != .confirmed }
+    /// Something the person must do first stands in the way of every upload.
+    public var takesNoFiles: Bool { readOnly || hasPending || needsKit }
 }
 
 /// Room on this Mac for changes that wait in the LockTight folder.
@@ -479,6 +497,9 @@ public struct LeftOut: Codable, Equatable, Sendable, Identifiable {
     public var path: String
     public var reason: String
     public var id: String { path }
+
+    /// Nothing of a held Finder edit is missing. LockTight only does not know where it belongs.
+    public var isWhole: Bool { reason.contains("older version of LockTight") }
 
     /// "report.pdf (permission denied) and 2 more"
     public static func summary(_ list: [LeftOut]) -> String? {

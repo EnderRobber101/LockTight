@@ -6,7 +6,7 @@
 //! nothing. Staged files are cloned (APFS copy-on-write, instant) before uploading, so Finder can
 //! keep writing while the commit runs; rows changed in the meantime stay staged for the next one.
 //!
-//! A file whose staged contents went missing (see `stage`) is held back: it is not uploaded, and an
+//! An item that is held back (see `stage`) is not uploaded, nor is anything in a held folder, and an
 //! item in the vault that it would replace is neither replaced nor deleted.
 
 use crate::fs::{State, View};
@@ -140,7 +140,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         .filter(|r| r.is_base())
         .map(|r| r.key as i64)
         .collect();
-    // Where files are whose contents went missing. What the vault has there stays.
+    // Where held items are. What the vault has there stays.
     let mut held_paths: Vec<String> = Vec::new();
     for (key, why) in st.ov.incomplete() {
         let Some(r) = st.ov.get(*key).filter(|r| !r.deleted) else {
@@ -160,7 +160,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
     };
     for r in rows {
         let held = st.ov.incomplete().contains_key(&r.key);
-        if held && !r.is_base() {
+        if !r.deleted && ((held && !r.is_base()) || st.in_held_folder(r.key)) {
             continue;
         }
         let fin = if r.deleted { None } else { st.path_of(r.key) };
@@ -222,7 +222,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         bind.destination(&base_path, Some(&node));
         if fin.is_none() && held_paths.iter().any(|p| covers(&base_path, p)) {
             changes.notes.push(format!(
-                "{base_path} stays in the vault, because the file that replaces it is incomplete"
+                "{base_path} stays in the vault, because the file that replaces it is held back"
             ));
             continue;
         }
@@ -312,6 +312,10 @@ pub fn prepare(st: &State) -> Result<Prepared> {
         let Some(path) = st.path_of(c.key) else {
             continue;
         };
+        let new = c.key >= crate::ino::OVERLAY_BASE;
+        if (new && st.ov.incomplete().contains_key(&c.key)) || st.in_held_folder(c.key) {
+            continue;
+        }
         bind.add(b"tags");
         bind.add(path.as_bytes());
         bind.add(&serde_json::to_vec(&c.attrs)?);
@@ -319,7 +323,7 @@ pub fn prepare(st: &State) -> Result<Prepared> {
             tags.insert(c.key, c.attrs.clone());
             continue;
         }
-        if c.key < crate::ino::OVERLAY_BASE {
+        if !new {
             changes.attrs_changed.push(path.clone());
         }
         retag.push(CatalogOp::SetAttrs {

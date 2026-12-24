@@ -42,7 +42,13 @@ struct MenuContent: View {
             case .unlocked:
                 unlocked
             case .locking:
-                HStack { ProgressView().controlSize(.small); Text("Locking…") }
+                if let p = model.lockProblem {
+                    Label(p, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Tint.peach.base).fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { Task { await model.retryLock() } }
+                } else {
+                    HStack { ProgressView().controlSize(.small); Text("Locking…") }
+                }
             }
             if model.phase == .locked || model.phase == .unlocking || model.phase == .locking {
                 actions
@@ -133,7 +139,7 @@ struct MenuContent: View {
             if let v = model.status?.vaultVersion { s += " · version \(v)" }
             return s
         case .unlocking: return model.awaitingTouchID ? "Waiting for Touch ID…" : "Unlocking…"
-        case .locking: return "Locking…"
+        case .locking: return model.lockProblem == nil ? "Locking…" : "May not be locked yet"
         case .setup: return "Not set up"
         case .noCLI: return "Damaged install"
         default: return "Locked"
@@ -150,7 +156,15 @@ struct MenuContent: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
 
-        if let st = model.status, st.hasPending {
+        if let st = model.status, st.needsKit, !st.readOnly {
+            Button { openMain(.overview) } label: {
+                Label("Enter Your Recovery Words…", systemImage: "key.fill").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Tint.peach.base)
+            .controlSize(.large)
+            .help("LockTight needs to see them once. The vault takes no files from this Mac before that.")
+        } else if let st = model.status, st.hasPending {
             Button { openMain(.overview) } label: {
                 Label("Review Unfinished Upload…", systemImage: "exclamationmark.arrow.circlepath")
                     .frame(maxWidth: .infinity)
@@ -270,8 +284,8 @@ struct UnlockForm: View {
             } else if let v = model.vault, !compact {
                 Text("\(v.title) · \(v.backendLabel)").foregroundStyle(.secondary)
             }
-            if model.vault?.kitPending == true {
-                Text("This vault is not set up yet: its recovery kit was never confirmed, so it takes no files. Enter its passphrase to get new recovery words. Words you noted earlier will stop working.")
+            if model.vault?.kit == .unfinished {
+                Text("This vault is not set up yet: its recovery words were never confirmed, so it takes no files. Enter its passphrase to get new recovery words. Words you noted earlier stop working when you confirm the new ones.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             SecureField("Passphrase", text: $passphrase)
@@ -285,7 +299,7 @@ struct UnlockForm: View {
                         if model.phase == .unlocking && !model.awaitingTouchID {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text(model.vault?.kitPending == true ? "Finish Setting Up" : "Unlock")
+                            Text(model.vault?.kit == .unfinished ? "Finish Setting Up" : "Unlock")
                         }
                     }
                     .frame(maxWidth: compact ? .infinity : nil)
@@ -294,7 +308,7 @@ struct UnlockForm: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(passphrase.isEmpty || model.phase == .unlocking)
 
-                if model.touchIDEnabled, model.vault?.kitPending != true {
+                if model.touchIDEnabled, model.vault?.kit != .unfinished {
                     Button {
                         Task { await model.unlockWithTouchID() }
                     } label: {
@@ -317,7 +331,7 @@ struct UnlockForm: View {
     func unlock() {
         let p = passphrase
         passphrase = ""
-        if model.vault?.kitPending == true {
+        if model.vault?.kit == .unfinished {
             Task {
                 await model.resumeSetup(passphrase: p)
                 // The words are shown in the main window.

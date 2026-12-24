@@ -45,10 +45,11 @@ documentation**. The owner of the project planned it, made the design decisions,
 tested the app on a real Mac and a real Google Drive.
 
 What that means for its security:
-- A second developer has reviewed the project twice. The first review reported four problems. The
+- A second developer has reviewed the project three times. The first review reported four problems. The
   second (2026-12-23, of commit `dc6ac3c`) found that three of the four fixes were incomplete, and
-  reported 11 findings, six of them reproduced. All 11 have been changed since, and each has a test. The
-  reviewer has not checked these changes yet.
+  reported 11 findings. The third (2026-12-23, of commit `ec1b1a8`) checked those changes and reported
+  8 findings, four of them serious. All 8 have been changed since, and each has a test. The reviewer has
+  not checked these last changes yet.
 - The security audit of 2026-12-23 was done by the same AI that wrote the code. It found and fixed 12
   problems, but it does not count as an independent review.
 - The encryption uses published algorithms from existing libraries. The way LockTight combines them,
@@ -113,8 +114,14 @@ After that:
 - **Unlock** with your passphrase or Touch ID. The vault appears in Finder at `~/LockTight`.
 - **Lock** from the menu, automatically after 15 minutes to 24 hours (counted from unlocking), or
   when the Mac sleeps. An upload, check or repair that is running finishes first, so the vault can stay
-  unlocked while the Mac sleeps. To lock at once every time, choose **Lock, and stop a running job** in
-  **Settings → General**. Quitting the app also locks. If the app crashes, the mount locks itself.
+  unlocked while the Mac sleeps, with its keys in memory. To lock at once every time, choose **Lock, and
+  stop a running job** in **Settings → General**. macOS then waits up to 15 seconds while LockTight locks.
+  LockTight shows the vault as locked only when the process that holds the keys has ended. If it cannot
+  confirm that in time, it says so and tries again when the Mac wakes. Quitting the app also locks. If
+  the app crashes, the mount locks itself.
+- **Recovery words, once:** a vault takes no files from a Mac before someone has shown there that they
+  have its 24 words. A new vault asks for three of them. A vault from an older version of LockTight opens
+  as usual and asks for all 24 once. If you do not have them, you can get new ones there.
 
 Everything the CLI does for day-to-day use is in the main window. Its sidebar has three groups:
 
@@ -242,7 +249,7 @@ anything. `--yes` skips the question (the diff is still printed); `--dry-run` on
 | `defrag [--threshold 0.2] [--path DIR]` | Repack fragmented blobs, verified before commit |
 | `verify [--full]` | Check every blob and parity object exists (`--full`: download every file from storage and hash it) |
 | `check [--sample 5%] [--max-rate 5MiB] [--restart] [--pause]` | Full Check of every blob, file and parity object, with a data-use notice first. Ctrl-C pauses; run it again to continue |
-| `repair [--catalog-from-mac]` | Rebuild missing or damaged blobs and parity from the rest of their group. Each rebuilt object is uploaded and checked before the damaged copy goes to the trash, and an interrupted repair is finished or undone next time. `--catalog-from-mac` puts back the file list this Mac last published when the one on Drive is damaged or missing. It works while the vault cannot be opened |
+| `repair [--catalog-from-mac]` | Rebuild missing or damaged blobs and parity from the rest of their group. Each rebuilt object is uploaded and checked before the damaged copy goes to the trash, and an interrupted repair is finished or undone next time. `--catalog-from-mac` puts back the file list this Mac last published when the one on Drive is damaged or missing. If the signed copy that was on Drive is gone from this Mac too, the working file list is signed again, and the preview says which of the two it is. It works while the vault cannot be opened |
 | `resume` | Finish an upload an interruption left unpublished, after showing what it will publish or remove. Opening and syncing never do this on their own |
 | `writer status` / `writer take-over --other-mac-stopped` | Which Mac may change the vault. A Mac set up from the recovery kit starts read-only; taking over needs you to confirm LockTight has stopped on the other Mac |
 | `parity [K+M\|off]` | Show or change parity (default 40+2: any 2 lost blobs per group of 42 rebuildable, 5% extra space) |
@@ -254,10 +261,10 @@ to run. You make changes in the folder instead and upload them with `commit`.
 | Command | What it does |
 |---|---|
 | `mount [--at DIR] [--mode slow\|normal\|fast] [--ssd-cache 10GiB] [--ram-cache 1GiB] [--no-zip-folders]` | Show the vault as a folder (default `~/LockTight`). Runs until Ctrl-C or `unmount` |
-| `unmount` | Unmount it. Changes not yet uploaded are kept on this Mac for the next mount |
+| `unmount [--now]` | Unmount it, which locks the vault. Changes not yet uploaded are kept on this Mac for the next mount. `--now` also stops a running job, and the vault's process ends within 12 seconds |
 | `changes` | The Pre-Flight Diff of everything changed in the folder and not uploaded yet |
 | `commit [-y] [--dry-run]` | Show that diff and upload the changes |
-| `keep-incomplete PATH` | Keep what is left of an edit that was cut off by a power loss, so that `commit` uploads it (`changes` lists such edits) |
+| `keep-incomplete PATH` | Keep an edit that LockTight holds back, so that `commit` uploads it: one that was cut off, or one that an older version made (`changes` lists them, with the reason) |
 | `discard [PATH] [-y]` | Throw away changes not yet uploaded (everything, or one item and what is below it) |
 | `pin PATH` / `unpin PATH` / `pins` | Keep a file or folder on this Mac for offline use (downloads it now), stop keeping it, list what is kept |
 | `mode slow\|normal\|fast` | Change the internet speed while mounted (`--slow` and `standard` still work) |

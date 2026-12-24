@@ -501,7 +501,7 @@ async fn swapped_or_changed_versions_are_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_and_a_vault_share_the_folder_without_touching_each_other() {
     let mut fx = fixture().await;
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &fx.home,
         BackendSpec::Local {
             path: fx.root.join("drive"),
@@ -519,7 +519,7 @@ async fn backups_and_a_vault_share_the_folder_without_touching_each_other() {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let vsrc = fx.root.join("vault-src");
     std::fs::create_dir_all(&vsrc).unwrap();
     std::fs::write(vsrc.join("a.bin"), rnd(2_500_000, 9)).unwrap();
@@ -783,7 +783,7 @@ async fn deleting_a_backup_trashes_only_its_own_files() {
     };
     let settings_file = ls(&fx.drive()); // `init` already uploaded the backup's settings
     assert_eq!(settings_file.len(), 1);
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &fx.home,
         BackendSpec::Local {
             path: fx.root.join("drive"),
@@ -801,7 +801,7 @@ async fn deleting_a_backup_trashes_only_its_own_files() {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let vsrc = fx.root.join("vault-src");
     std::fs::create_dir_all(&vsrc).unwrap();
     std::fs::write(vsrc.join("a.bin"), rnd(1_500_000, 7)).unwrap();
@@ -857,4 +857,47 @@ async fn deleting_a_backup_trashes_only_its_own_files() {
         err.to_string().contains("no backup made with this key"),
         "{err}"
     );
+}
+
+/// A big file that never holds still is left out before any of it is packed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_is_left_out_leaves_nothing_in_the_backup() {
+    let mut fx = fixture().await;
+    fx.b.verify_key(&fx.key(), None).unwrap();
+    fx.b.run().await.unwrap();
+    // As for a file on another disk: no clones.
+    let clones = fx.b.dir.join("clones");
+    let _ = std::fs::remove_dir_all(&clones);
+    std::fs::write(&clones, b"in the way").unwrap();
+    fx.write("busy.bin", &rnd(66 << 20, 9));
+    fx.write("calm.bin", &rnd(100_000, 8));
+    let p = fx.src.join("busy.bin");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (p, stop) = (p.clone(), stop.clone());
+        std::thread::spawn(move || {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                f.write_all_at(b"changed", 1000).unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        })
+    };
+    let before = blob_files(&fx.drive()).len();
+    let rep = fx.b.run().await.unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("kept changing")),
+        "{:?}",
+        rep.warnings
+    );
+    // One blob for the small file; the big one would fill 33.
+    let after = blob_files(&fx.drive()).len();
+    assert!(after <= before + 1, "{before} blobs before, {after} after");
+    // At rest it goes up whole.
+    fx.b.run().await.unwrap();
+    let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
+    assert!(tree(&dest) == expected(&fx.src));
 }

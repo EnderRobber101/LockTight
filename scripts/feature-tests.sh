@@ -181,7 +181,7 @@ VID=$(awk '/^Vault id:/ { print $3 }' "$W/init.out")
 scenario "no files before the recovery kit is confirmed"
 lt put "$SRC/docs" -y
 expect "an upload is refused, with status 5" [ "$RC" = 5 ]
-expect "and says what to do" has "recovery kit was never confirmed"
+expect "and says what to do" has "nobody has shown on this Mac"
 LOCKTIGHT_RECOVERY_WORDS="${WORDS% *} zebra" lt kit confirm
 expect "words that are not all right confirm nothing" rc_fail
 LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt kit confirm
@@ -198,6 +198,35 @@ expect "and that vault takes files at once" rc_ok
 LOCKTIGHT_HOME="$W/kit2" lt recover --backend "local:$W/kit-drive" --kdf-memory-mib 8 --kit-file "$W/kit.txt"
 expect "the file opens the vault on another Mac" rc_ok
 rm -rf "$W/kit" "$W/kit2" "$W/kit-drive" "$W/kit.txt"
+
+scenario "the recovery kit was lost, and then the record of that as well"
+export LOCKTIGHT_HOME="$W/kit"
+LONG="$W/$(printf 'k%.0s' $(seq 1 300)).txt"
+lt init --backend "local:$W/kit-drive" --blob-size 1MiB --kdf-memory-mib 8 --save-kit "$LONG"
+expect "the setup fails when the kit cannot be written" [ "$RC" = 1 ]
+expect "it says that the vault takes no files" has "takes no files"
+expect "and shows no words" lacks "RECOVERY KIT"
+lt put "$SRC/docs/readme.txt" -y
+expect "an upload is refused, with status 5" [ "$RC" = 5 ]
+rm "$W"/kit/vaults/*/state.json
+KITN0=$(find "$W/kit-drive" -type f | wc -l)
+lt put "$SRC/docs/readme.txt" -y
+expect "it still is after the vault's record on this Mac is gone" [ "$RC" = 5 ]
+expect "nothing was uploaded" [ "$(find "$W/kit-drive" -type f | wc -l)" = "$KITN0" ]
+lt ls /
+expect "the vault can be read meanwhile" rc_ok
+lt kit new --save-kit "$W/kit.txt"
+expect "words that may exist are not replaced unasked" rc_fail
+lt kit new --replace --save-kit "$W/kit.txt"
+expect "they are when someone asks for it" rc_ok
+lt put "$SRC/docs/readme.txt" -y
+expect "then the vault takes files" rc_ok
+LOCKTIGHT_HOME="$W/kit2" lt recover --backend "local:$W/kit-drive" --kdf-memory-mib 8 --kit-file "$W/kit.txt"
+expect "the new kit opens the vault on another Mac" rc_ok
+LOCKTIGHT_HOME="$W/kit2" lt get /readme.txt "$W/kit-readme.txt"
+expect "and the file is there, bit-exact" cmp -s "$W/kit-readme.txt" "$SRC/docs/readme.txt"
+export LOCKTIGHT_HOME="$W/home"
+rm -rf "$W/kit" "$W/kit2" "$W/kit-drive" "$W/kit.txt" "$W/kit-readme.txt"
 
 # ---------------------------------------------------------------------------------------------
 section "1. Everyday commands"

@@ -67,7 +67,7 @@ another way and a list of common problems.
 3. LockTight shows your **recovery kit: 24 words**. Write them down, print them, or save them as a text
    file on a USB drive. LockTight then asks for three of them, to be sure you have them. The vault
    takes no files before that. If you close the app in between, unlock again and click **Finish Setting
-   Up**: you get new words, and the earlier ones stop working.
+   Up**: you get new words, and the earlier ones stop working once you confirm the new ones.
 
 > **The 24 words are the only way to open your vault on another Mac.** If this Mac is lost and you
 > do not have them, nobody can open your files, including the people who made LockTight. Anyone who
@@ -83,7 +83,8 @@ another way and a list of common problems.
 Click the lock icon in the menu bar to open LockTight, upload, or lock the vault. LockTight locks by
 itself after a while and when the Mac sleeps. If an upload is running when the Mac goes to sleep, the
 vault stays unlocked until the upload has finished after waking up. **Settings → General** has the times,
-and a choice to lock at once instead.
+and a choice to lock at once instead. If LockTight says **The vault may not be locked yet**, wait a moment
+or restart the Mac.
 
 In Google Drive you see one folder, `LockTight`, with files that have random names. Do not rename,
 move or delete them. **What Google Sees** in the app shows what each one is.
@@ -103,6 +104,13 @@ Mac.
 Quit LockTight, open the new installer and drag the app onto Applications. macOS asks again whether to
 open it, and whether `locktight` may use its Keychain item. Click **Always Allow**. Your vault and
 settings stay.
+
+**Updating from a version before 2026-12-24:** LockTight asks once for the 24 recovery words of each
+vault. Your files open as usual, but the vault takes no new ones before that. Click **Enter My Words…** on
+the Overview page, or **I Don't Have Them…** to get new words. Finder changes that were waiting for an
+upload can be listed under **Finder Changes** as held back, if the older version did not note exactly
+which file each one belongs to. Look at each one and click **Keep My Edit** or **Discard My Edit…**. It is
+simpler to upload all changes before you update.
 
 ## Removing LockTight
 

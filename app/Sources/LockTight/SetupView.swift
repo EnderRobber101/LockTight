@@ -32,6 +32,8 @@ struct SetupView: View {
     @State private var wroteDown = false
     @State private var positions: [Int] = []
     @State private var answers = ["", "", ""]
+    /// New words for the vault that is open.
+    private var forOpenVault = false
 
     init() {}
 
@@ -39,7 +41,8 @@ struct SetupView: View {
     init(resuming r: AppModel.ResumedSetup) {
         _step = State(initialValue: .kit)
         _kit = State(initialValue: r.kit)
-        _passphrase = State(initialValue: r.passphrase)
+        _passphrase = State(initialValue: r.passphrase ?? "")
+        forOpenVault = r.passphrase == nil
     }
 
     /// For `--snapshot`: start at a step with sample state.
@@ -354,6 +357,10 @@ struct SetupView: View {
                 Button("Print…") { printKit(k) }
                 Button("Save as Text File…") { saveKit(k) }
                     .disabled(k.kitText == nil)
+                if forOpenVault {
+                    Button("Not Now") { model.resumedSetup = nil }
+                        .help("Your earlier words go on working. The vault still takes no files.")
+                }
                 Spacer()
                 Button("Continue") {
                     positions = RecoveryKit.confirmationPositions()
@@ -396,6 +403,12 @@ struct SetupView: View {
         defer { working = false }
         let p = passphrase
         do {
+            if forOpenVault {
+                try await model.confirmWords(k.words)
+                model.resumedSetup = nil
+                model.show("Your new recovery words work. The earlier ones no longer do. The vault takes files now.")
+                return
+            }
             try await model.confirmKit(k, passphrase: p)
         } catch {
             model.show(error)
@@ -447,17 +460,10 @@ struct SetupView: View {
 
     /// Fill the recovery words from a kit text file.
     func importKit() {
-        let panel = NSOpenPanel()
-        panel.title = "Import Recovery Kit"
-        panel.message = "Choose your recovery kit text file (LockTight Recovery Kit.txt)."
-        panel.allowedContentTypes = [.plainText, .text]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let text = try String(contentsOf: url, encoding: .utf8)
-            wordsText = try RecoveryKit.wordsFromKitText(text).joined(separator: " ")
-            importedKit = url
+            guard let kit = try pickKitFile() else { return }
+            wordsText = kit.words.joined(separator: " ")
+            importedKit = kit.url
         } catch {
             model.show(error)
         }

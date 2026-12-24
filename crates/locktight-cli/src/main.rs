@@ -138,12 +138,9 @@ enum Cmd {
         /// A name for the vault (encrypted on Drive, shown on your Macs)
         #[arg(long)]
         name: Option<String>,
-        /// For tests: take files at once, although nobody has shown that they have the recovery
-        /// words. A vault whose words are lost opens on no other Mac
-        #[arg(long, hide = true)]
-        no_kit_check: bool,
     },
-    /// The recovery kit of a new vault, which takes no files until its kit is confirmed
+    /// The vault's recovery kit. The vault takes no files until someone has shown on this Mac that
+    /// they have its 24 words
     Kit {
         #[command(subcommand)]
         cmd: KitCmd,
@@ -374,7 +371,11 @@ enum Cmd {
         app: bool,
     },
     /// Unmount the running mount
-    Unmount,
+    Unmount {
+        /// At once: stop a running upload, check or repair, and close files that are open there
+        #[arg(long)]
+        now: bool,
+    },
     /// Show changes made in Finder that are not uploaded yet (the Pre-Flight Diff)
     Changes {
         #[arg(long, default_value_t = 40)]
@@ -390,8 +391,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UploadCmd,
     },
-    /// Keep what is left of a Finder edit that was cut off, so it can be uploaded (`changes` lists
-    /// them; to go back to the vault's version, use `discard`)
+    /// Keep a Finder edit that is held back as it is on this Mac, so it can be uploaded (`changes`
+    /// lists them; to go back to the vault's version, use `discard`)
     KeepIncomplete { path: String },
     /// Throw away changes made in Finder that are not uploaded yet
     Discard {
@@ -482,15 +483,19 @@ enum DriveCmd {
 
 #[derive(Subcommand)]
 enum KitCmd {
-    /// Finish setting up: show that you have the 24 words
+    /// Show that you have the 24 words
     Confirm {
         /// Read them from the recovery kit text file instead of typing them
         #[arg(long, value_name = "FILE")]
         kit_file: Option<PathBuf>,
     },
-    /// New words, when the setup was cut off before the kit was confirmed. The earlier words
-    /// open nothing any more
+    /// New words, when the setup was cut off before the kit was confirmed. The earlier words open
+    /// nothing any more once the new ones are confirmed
     New {
+        /// Also when this Mac has no record that the vault was never finished: its earlier words
+        /// may exist, and stop working
+        #[arg(long)]
+        replace: bool,
         /// Also save the recovery kit as a text file (never replaces a file)
         #[arg(long, value_name = "FILE")]
         save_kit: Option<PathBuf>,
@@ -1192,7 +1197,7 @@ async fn hand_over_kit(
                 "words": words,
                 "kit_text": kit.to_string(),
                 "version": v.version(),
-                "kit_pending": v.kit_pending(),
+                "kit": v.kit_state(),
             })
         );
         return Ok(());
@@ -1453,7 +1458,6 @@ async fn run(cli: Cli) -> Result<()> {
             save_kit,
             allow_synced,
             name,
-            no_kit_check,
         } => {
             let (pk, pm) = parse_parity(parity)?;
             let name = locktight_core::vault_name::clean(name.as_deref().unwrap_or_default())?;
@@ -1500,9 +1504,6 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("note: the vault was created without its name ({e}). Name it later.");
             }
-            if *no_kit_check {
-                v.accept_unconfirmed_kit()?;
-            }
             hand_over_kit(&cli, &mut v, &seed.to_words(), save_kit.as_deref()).await?;
             if !cli.json {
                 println!(
@@ -1515,8 +1516,15 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Kit { cmd } => match cmd {
             KitCmd::Confirm { kit_file } => {
                 let words = recovery_words(kit_file.as_deref())?;
-                let mut v = open_vault(&cli, &home).await?;
-                v.confirm_recovery_kit(&words).await?;
+                if mounted(&cli, &home).is_some() {
+                    // The open vault has to know it, so it does it.
+                    let words = words.to_string();
+                    let req = locktight_mount::control::Request::ConfirmKit { words };
+                    mount_request(&cli, &home, req).await?;
+                } else {
+                    let mut v = open_vault(&cli, &home).await?;
+                    v.confirm_recovery_kit(&words).await?;
+                }
                 if cli.json {
                     println!("{}", serde_json::json!({ "confirmed": true }));
                 } else {
@@ -1524,14 +1532,22 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             KitCmd::New {
+                replace,
                 save_kit,
                 allow_synced,
             } => {
                 if let Some(p) = save_kit {
                     check_kit_place(p, *allow_synced)?;
                 }
+                if let Some(info) = mounted(&cli, &home) {
+                    bail!(
+                        "the vault is open at {}. Make a new recovery kit in the app, or run \
+                         `locktight unmount` first",
+                        info.mountpoint.display()
+                    );
+                }
                 let mut v = open_vault(&cli, &home).await?;
-                let seed = v.new_recovery_kit().await?;
+                let seed = v.new_recovery_kit(*replace).await?;
                 hand_over_kit(&cli, &mut v, &seed.to_words(), save_kit.as_deref()).await?;
             }
         },
@@ -1762,7 +1778,7 @@ async fn run(cli: Cli) -> Result<()> {
                         serde_json::json!({
                             "id": id,
                             "name": dir.as_deref().and_then(locktight_core::vault_name::local),
-                            "kit_pending": dir.as_deref().is_some_and(Vault::kit_pending_in),
+                            "kit": dir.as_deref().map(Vault::kit_state_in),
                             "backend": e.backend.display().to_string(),
                             "created_at": e.created_at,
                             "default": c.default_vault.as_deref() == Some(id.as_str()),
@@ -2590,7 +2606,8 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             let v = open_vault(&cli, &home).await?;
-            if v.kit_pending() {
+            // Its setup comes first. A vault with no record of its kit can be read meanwhile.
+            if v.kit_state() == locktight_core::kit::KitState::Unfinished {
                 return Err(locktight_core::Error::KitPending.into());
             }
             // This command runs for hours. It needs the vault's keys, not the passphrase.
@@ -2649,11 +2666,11 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Cmd::Unmount => {
+        Cmd::Unmount { now } => {
             let info = mounted(&cli, &home).ok_or_else(|| anyhow!("the vault is not mounted"))?;
             locktight_mount::control::request(
                 &info.socket,
-                &locktight_mount::control::Request::Unmount,
+                &locktight_mount::control::Request::Unmount { now: *now },
             )
             .await?;
             println!("Unmounted {}.", info.mountpoint.display());
@@ -2662,6 +2679,15 @@ async fn run(cli: Cli) -> Result<()> {
             let r = mount_request(&cli, &home, locktight_mount::control::Request::Changes).await?;
             let changes: ChangeSet = serde_json::from_value(r["changes"].clone())?;
             println!("{}", changes.render(*diff_lines));
+            let s = mount_request(&cli, &home, locktight_mount::control::Request::Status).await?;
+            let notes: Vec<String> = serde_json::from_value(s["notes"].clone())?;
+            if !notes.is_empty() {
+                println!("\nPlease note:");
+                for n in &notes {
+                    println!("  {n}");
+                }
+                mount_request(&cli, &home, locktight_mount::control::Request::ClearNotes).await?;
+            }
         }
         Cmd::Commit { confirm: c } => {
             use locktight_mount::control::Request;
@@ -2709,7 +2735,7 @@ async fn run(cli: Cli) -> Result<()> {
             let r =
                 mount_request(&cli, &home, Request::KeepIncomplete { path: path.clone() }).await?;
             println!(
-                "Kept what is left of {path} ({}). `locktight commit` uploads it.",
+                "Kept {path} as it is on this Mac ({}). `locktight commit` uploads it.",
                 fmt_bytes(r["bytes"].as_u64().unwrap_or(0))
             );
         }

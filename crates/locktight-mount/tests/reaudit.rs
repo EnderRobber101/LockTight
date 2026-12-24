@@ -44,7 +44,7 @@ impl Fx {
             3,
         ));
         let backend: DynBackend = storage.clone();
-        let (mut v, _) = Vault::create(
+        let (mut v, seed) = Vault::create(
             &home,
             BackendSpec::Local { path: drive },
             backend,
@@ -62,7 +62,7 @@ impl Fx {
         )
         .await
         .unwrap();
-        v.accept_unconfirmed_kit().unwrap();
+        v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
         let src = root.join("src");
         std::fs::create_dir_all(&src).unwrap();
         let mut items = Vec::new();
@@ -325,6 +325,7 @@ async fn a_resize_never_waits_for_itself() {
     }
     assert_eq!(read(&fs, "/staged.txt").await.unwrap(), [0, 0, 0]);
     // The same after a restart, and for a file that is only in the vault.
+    fs.settle_all().unwrap();
     drop(fs);
     let fs = fx.open().await;
     for path in ["/staged.txt", "/in vault.txt"] {
@@ -589,6 +590,7 @@ async fn a_reused_number_never_leads_an_edit_to_another_item() {
     let fs = fx.open().await;
     save(&fs, "/", "mine.txt", b"my edit").await;
     save(&fs, "/dir", "added", b"added in dir").await;
+    fs.settle_all().unwrap();
     drop(fs);
     // Meanwhile these are deleted for good, and other items get their numbers.
     fx.v.apply_catalog_ops(&[

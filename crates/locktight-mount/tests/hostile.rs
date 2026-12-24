@@ -37,7 +37,7 @@ async fn fixture(files: &[(&str, Vec<u8>)]) -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let backend: DynBackend = Arc::new(LocalBackend::new(&root.join("drive")));
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &Home::new(root.join("home")).unwrap(),
         BackendSpec::Local {
             path: root.join("drive"),
@@ -57,7 +57,7 @@ async fn fixture(files: &[(&str, Vec<u8>)]) -> Fx {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let mut items = Vec::new();
     for (name, data) in files {
         let p = root.join("src").join(name);

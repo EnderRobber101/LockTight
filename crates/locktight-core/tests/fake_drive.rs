@@ -832,7 +832,7 @@ async fn vault_lifecycle_over_flaky_fake_drive() {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&words.to_words()).await.unwrap();
 
     let src = tmp.path().join("src/Docs");
     let big = random(2_700_000, 1);
@@ -1314,7 +1314,7 @@ async fn drive_vault(
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&words.to_words()).await.unwrap();
     (v, words.to_words().to_string(), id)
 }
 
@@ -2123,7 +2123,7 @@ async fn vault_with_store(tmp: &Path, base: &str) -> (Vault, TokenStore) {
     let file = tmp.join("token");
     std::fs::write(&file, REFRESH).unwrap();
     let backend = drive_signed_in(base, None, Some(TokenStore::File(file.clone())));
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &Home::new(tmp.join("home")).unwrap(),
         BackendSpec::Drive,
         Arc::new(backend),
@@ -2135,7 +2135,7 @@ async fn vault_with_store(tmp: &Path, base: &str) -> (Vault, TokenStore) {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     (v, TokenStore::File(file))
 }
 

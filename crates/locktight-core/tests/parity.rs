@@ -139,7 +139,7 @@ async fn fixture(k: usize, m: usize) -> Fx {
     ));
     let backend: DynBackend = faulty.clone();
     let id = new_vault_id();
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -153,7 +153,7 @@ async fn fixture(k: usize, m: usize) -> Fx {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     v.set_parity(k, m).await.unwrap();
     let src = root.join("data");
     let mut files = BTreeMap::new();

@@ -214,7 +214,7 @@ async fn write_fixtures() {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let mut sources: Vec<PathBuf> = std::fs::read_dir(&src)
         .unwrap()
         .map(|e| e.unwrap().path())

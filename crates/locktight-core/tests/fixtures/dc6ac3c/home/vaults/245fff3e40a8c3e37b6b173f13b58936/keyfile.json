@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "vault_id": "245fff3e40a8c3e37b6b173f13b58936",
+  "suite": 1,
+  "kdf": {
+    "m_cost_kib": 64,
+    "t_cost": 1,
+    "p_cost": 1
+  },
+  "salt": "M7vY3KZ6ne99nmK3lqCTG40/R+Mt7xYtUIMjMVnzl0k=",
+  "wrapped_mk": "NhZDZIGrQtHkQdg0Neuk/p8V0afnCz8DBxwIRRa6FlX0N/+KIgcQWaWdN6S63wyC"
+}

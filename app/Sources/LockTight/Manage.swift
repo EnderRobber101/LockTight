@@ -294,7 +294,10 @@ struct CleanupView: View {
             plan = nil
             await model.poll()
         } catch {
+            // Something changed since the preview: show what there is now.
             model.show(error)
+            plan = nil
+            await preview()
         }
     }
 }

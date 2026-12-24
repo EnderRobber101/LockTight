@@ -715,3 +715,8 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   until its recovery kit is confirmed; an upload sends exactly the version that was reviewed;
   `verify --full` reads only from storage; a batch of Finder changes is one version or none. Testing the
   changes found one more problem, in the moment an upload ends, which is fixed too.
+- **2026-12-23:** third review, of commit `ec1b1a8`, with 8 findings. All are changed, each with a test
+  (DESIGN.md §19). The main ones: a Finder edit made before an update can no longer reach another file; an
+  edit that was cut off is held back in every case; a file that is left out leaves nothing in the
+  encrypted blobs; a vault takes no files unless this Mac has a record that its recovery words were shown;
+  and "locked" is shown only when the process with the keys has ended.

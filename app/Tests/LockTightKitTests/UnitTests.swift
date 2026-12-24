@@ -287,6 +287,42 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(AutoLockPolicy.label(240), "4 hours")
     }
 
+    func testVaultProcess() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        p.arguments = ["30"]
+        try p.run()
+        let known = try XCTUnwrap(VaultProcess(pid: p.processIdentifier))
+        XCTAssertTrue(known.isRunning)
+        XCTAssertFalse(known.waitForEnd(0.1))
+        p.terminate()
+        XCTAssertTrue(known.waitForEnd(5))
+        XCTAssertNil(VaultProcess(pid: p.processIdentifier))
+        XCTAssertNil(VaultProcess(pid: 0))
+    }
+
+    func testRecoveryWordsState() throws {
+        func vault(_ kit: String) throws -> VaultEntry {
+            try LT.decoder.decode(VaultEntry.self, from: Data("""
+                {"id":"ab","backend":"drive","created_at":0,"default":true,"dir":"/tmp","quick_unlock":false,"mounted":null\(kit)}
+                """.utf8))
+        }
+        XCTAssertEqual(try vault(#","kit":"confirmed""#).kit, .confirmed)
+        XCTAssertEqual(try vault(#","kit":"unfinished""#).kit, .unfinished)
+        XCTAssertEqual(try vault(#","kit":"unknown""#).kit, .unknown)
+        XCTAssertNil(try vault("").kit)
+        XCTAssertEqual(String(decoding: try ControlRequest.confirmKit(words: "a b").json(), as: UTF8.self),
+                       #"{"cmd":"confirm_kit","words":"a b"}"#)
+        // Automatic uploads wait, and say why.
+        let online = NetworkState(online: true)
+        XCTAssertEqual(AutoUploadPolicy.decide(unlocked: true, staged: 1, jobRunning: false, network: online,
+                                               allowMetered: false), .run)
+        guard case .wait(let why) = AutoUploadPolicy.decide(unlocked: true, staged: 1, jobRunning: false, network: online,
+                                                            allowMetered: false, needsKit: true)
+        else { return XCTFail("it does not wait") }
+        XCTAssertTrue(why.contains("recovery words"))
+    }
+
     func testSleepLock() {
         XCTAssertEqual(SleepLock.now.action(jobRunning: true), .lock)
         XCTAssertEqual(SleepLock.now.action(jobRunning: false), .lock)

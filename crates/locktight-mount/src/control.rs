@@ -98,6 +98,12 @@ pub enum Request {
         current: String,
         new: String,
     },
+    /// Show that the person has the vault's 24 recovery words. It takes no files before that.
+    ConfirmKit {
+        words: String,
+    },
+    /// New recovery words for a vault that nobody has the words of. The person asked for them.
+    NewKit,
     /// What Resume Upload would publish and remove (an upload an interruption left), with a
     /// token.
     ResumePlan,
@@ -125,10 +131,12 @@ pub enum Request {
     Repair {
         token: u64,
     },
-    /// Keep what is left of a staged file whose contents went missing, so it can be uploaded.
+    /// Keep a held item as it is (of an incomplete file: what is left), so it can be uploaded.
     KeepIncomplete {
         path: String,
     },
+    /// The person has seen the status's notes.
+    ClearNotes,
     /// Throw away staged changes (all, or one item and everything below it).
     Discard {
         path: Option<String>,
@@ -157,8 +165,17 @@ pub enum Request {
         clear: bool,
     },
     Sync,
-    Unmount,
+    /// Lock. Refused while a job runs, unless `now`: then the job is stopped, and the process that
+    /// holds the keys ends within [`LOCK_AT_ONCE`], whatever it waits for. It has ended when the
+    /// vault is locked, not when this is answered.
+    Unmount {
+        #[serde(default)]
+        now: bool,
+    },
 }
+
+/// How long the process of an open vault may go on after `Unmount { now: true }`.
+pub const LOCK_AT_ONCE: std::time::Duration = std::time::Duration::from_secs(12);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Response {

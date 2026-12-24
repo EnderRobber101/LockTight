@@ -126,7 +126,7 @@ impl World {
         )
         .await
         .unwrap();
-        vault.accept_unconfirmed_kit().unwrap();
+        vault.confirm_recovery_kit(&words.to_words()).await.unwrap();
         // Narrow stripes in most runs so stripes fill, close and roll over often.
         let (k, m) = match seed % 4 {
             0 => (3, 2),

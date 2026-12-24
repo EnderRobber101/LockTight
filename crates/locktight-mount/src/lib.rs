@@ -4,6 +4,7 @@
 //! inside `.zip` files.
 
 pub mod actor;
+pub mod approval;
 pub mod cache;
 pub mod commit;
 pub mod control;

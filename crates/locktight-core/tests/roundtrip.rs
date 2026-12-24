@@ -83,7 +83,7 @@ async fn put_get_rm_undelete_recover() {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
 
     let plan = v.plan_put(std::slice::from_ref(&src), "/").unwrap();
     assert_eq!(plan.changes.added.len(), 5, "{}", plan.changes.render(50));
@@ -190,7 +190,7 @@ async fn new_vault(home: &Home, drive: &std::path::Path, pw: &[u8]) -> (Vault, S
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     (v, seed.to_words().to_string())
 }
 

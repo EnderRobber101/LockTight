@@ -76,6 +76,7 @@ public final class MountDaemon: @unchecked Sendable {
     private let lock = NSLock()
     private var stdinOpen = false
     private var ended = false
+    private var killed = false
     private let onEvent: @Sendable (MountEvent) -> Void
 
     public init(cli: CLI, vault: String, mountpoint: URL, options: MountOptions,
@@ -141,7 +142,8 @@ public final class MountDaemon: @unchecked Sendable {
             g.wait()
             exited.wait()
             self?.closeStdin()
-            let status = p.terminationStatus
+            let killed = self?.lock.withLock { self?.killed ?? false } ?? false
+            let status = killed ? MountDaemon.endedToLockStatus : p.terminationStatus
             let message = status == 0 ? nil
                 : CLIResult.errorMessage(stderr: stderrText, status: status)
             onEvent(.exited(status: status, message: message))
@@ -158,20 +160,34 @@ public final class MountDaemon: @unchecked Sendable {
         if wasOpen { try? stdin.fileHandleForWriting.close() }
     }
 
-    /// Lock and wait for it, at most `seconds`. For the moment before the Mac sleeps, which macOS
-    /// delays while this returns. False if the daemon still runs.
-    public func closeAndWait(_ seconds: TimeInterval) -> Bool {
-        closeStdin()
-        let end = Date().addingTimeInterval(seconds)
-        while Date() < end {
-            if lock.withLock({ ended }) { return true }
-            usleep(50_000)
-        }
-        return lock.withLock { ended }
+    /// The exit status of a daemon that had to be ended to lock the vault. Finder edits it had not
+    /// saved yet are held back at the next unlock.
+    public static let endedToLockStatus: Int32 = 6
+
+    /// Lock whatever the daemon is doing, and wait until its process has ended, at most `limit`
+    /// seconds. For the moment before the Mac sleeps. False if it still runs. `socketPath` is nil
+    /// while the vault is still being unlocked.
+    public func lockAtOnce(socketPath: String?, within limit: TimeInterval) -> Bool {
+        let asked = socketPath.flatMap { ControlClient(socketPath: $0).ask(.unmount(now: true)) }
+        if asked == nil { closeStdin() }
+        if withExtendedLifetime(asked, { waitForEnd(max(limit - 2, 0)) }) { return true }
+        endNow()
+        return waitForEnd(2)
     }
 
-    /// Last resort if the daemon does not exit after `closeStdin`.
-    public func terminate() {
-        if process.isRunning { process.terminate() }
+    private func waitForEnd(_ limit: TimeInterval) -> Bool {
+        let until = Date().addingTimeInterval(limit)
+        while !lock.withLock({ ended }) {
+            if Date() >= until { return false }
+            usleep(50_000)
+        }
+        return true
+    }
+
+    /// Last resort if the daemon does not exit when asked. macOS ends it even if it hangs, and its
+    /// keys are gone with it. A volume it leaves behind is removed at the next unlock.
+    public func endNow() {
+        lock.withLock { killed = killed || !ended }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
     }
 }

@@ -43,10 +43,11 @@ pub enum Error {
     /// This Mac is not the vault's designated writer.
     #[error("this Mac can only read this vault: {0}")]
     ReadOnly(String),
-    /// The vault was created, but nobody has shown that they have its recovery words.
+    /// Nobody has shown on this Mac that they have the vault's recovery words.
     #[error(
-        "this vault is not set up yet: its recovery kit was never confirmed, so it does not take \
-         files. Open LockTight to finish, or run `locktight kit new`"
+        "this vault takes no files yet: nobody has shown on this Mac that they have its recovery \
+         words. Open LockTight to do it, or run `locktight kit confirm`. Without the words, make \
+         new ones with `locktight kit new`"
     )]
     KitPending,
     /// An earlier upload did not finish; it waits for an explicit, reviewed resume.

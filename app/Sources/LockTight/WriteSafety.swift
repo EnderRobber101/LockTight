@@ -14,6 +14,7 @@ struct WriteStateBanners: View {
 
     var body: some View {
         if let st = model.status {
+            if st.needsKit, !st.readOnly { KitCard() }
             if let p = st.pending, !p.isEmpty {
                 Card("An earlier upload did not finish", symbol: "exclamationmark.arrow.circlepath", tint: .peach) {
                     HStack(alignment: .center) {

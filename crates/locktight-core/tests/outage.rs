@@ -217,7 +217,7 @@ async fn fixture_with(patience: Duration, lease_secs: u64) -> Fx {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     v.set_parity(4, 2).await.unwrap();
     Fx {
         _tmp: tmp,

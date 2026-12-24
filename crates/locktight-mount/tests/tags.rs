@@ -59,7 +59,7 @@ impl Fx {
         )
         .await
         .unwrap();
-        v.accept_unconfirmed_kit().unwrap();
+        v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
         let src = root.join("src");
         std::fs::create_dir_all(src.join("docs")).unwrap();
         for f in ["a.txt", "b.txt", "c.txt"] {

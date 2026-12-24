@@ -244,11 +244,12 @@ public enum AutoUploadPolicy {
 
     public static func decide(unlocked: Bool, staged: Int, jobRunning: Bool, network: NetworkState,
                               allowMetered: Bool, pendingResume: Bool = false,
-                              readOnly: Bool = false) -> Decision
+                              readOnly: Bool = false, needsKit: Bool = false) -> Decision
     {
         if !unlocked { return .wait("LockTight is locked; it uploads when you unlock") }
         if staged == 0 { return .nothingToDo }
         if readOnly { return .wait("this Mac can only read this vault; another Mac is its writer") }
+        if needsKit { return .wait("the vault takes no files until you show LockTight its recovery words") }
         if pendingResume {
             return .wait("an earlier upload did not finish; review it with Resume Upload first")
         }

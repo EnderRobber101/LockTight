@@ -10,6 +10,7 @@ use locktight_core::backend::{BackendSpec, DynBackend, RetryPolicy};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
 use locktight_core::home::Home;
+use locktight_core::kit::KitState;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
 use locktight_core::writer::{CatalogRecovery, UnlockWith};
 use std::collections::BTreeMap;
@@ -59,7 +60,7 @@ impl Fx {
         )
         .await
         .unwrap();
-        v.accept_unconfirmed_kit().unwrap();
+        v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
         for (name, data) in [
             ("one.txt", b"one".to_vec()),
             ("two.bin", pattern(1_500_000)),
@@ -521,7 +522,7 @@ async fn a_vault_takes_no_files_before_its_recovery_kit_is_confirmed() {
     // The process that made it is gone. The next one still refuses files, on every path.
     let mut v = fx.unlock().await.unwrap();
     assert!(v.kit_pending());
-    assert!(Vault::kit_pending_in(&fx.local()));
+    assert_eq!(Vault::kit_state_in(&fx.local()), KitState::Unfinished);
     let e = put(&mut v, fx.tmp.path(), "a.txt", b"a").await.unwrap_err();
     assert!(matches!(e, Error::KitPending), "{e:?}");
     let e = v.mkdir("/folder").await.unwrap_err();
@@ -538,7 +539,7 @@ async fn a_vault_takes_no_files_before_its_recovery_kit_is_confirmed() {
 
     // The right words do, once storage shows that they work.
     v.confirm_recovery_kit(&words).await.unwrap();
-    assert!(!Vault::kit_pending_in(&fx.local()));
+    assert_eq!(Vault::kit_state_in(&fx.local()), KitState::Confirmed);
     put(&mut v, fx.tmp.path(), "a.txt", b"a").await.unwrap();
     drop(v);
     assert!(!fx.unlock().await.unwrap().kit_pending());
@@ -587,17 +588,20 @@ async fn a_setup_that_was_cut_off_goes_on_with_new_words() {
             .await
             .unwrap();
         f.set_crash_after(Some(cut));
-        finished = v.new_recovery_kit().await.is_ok();
+        finished = v.new_recovery_kit(false).await.is_ok();
         drop(v);
-        assert!(Vault::kit_pending_in(&fx.local()));
+        assert_eq!(Vault::kit_state_in(&fx.local()), KitState::Unfinished);
 
         // The next start: new words, one settings file, and only the last words open the vault.
         let mut v = fx.unlock().await.unwrap();
-        let words = v.new_recovery_kit().await.unwrap().to_words().to_string();
-        assert!(v.confirm_recovery_kit(&lost).await.is_err());
+        let words = v.new_recovery_kit(false).await.unwrap().to_words();
+        let words = words.to_string();
         v.confirm_recovery_kit(&words).await.unwrap();
         put(&mut v, fx.tmp.path(), "a.txt", b"a").await.unwrap();
-        assert!(v.new_recovery_kit().await.is_err(), "confirmed words stay");
+        assert!(
+            v.new_recovery_kit(true).await.is_err(),
+            "confirmed words stay"
+        );
         assert!(v.check_control_files().await.unwrap().is_empty());
         let configs = fx.storage().list().await.unwrap();
         let ours = locktight_core::names::config_name(&v.config.recovery_public);

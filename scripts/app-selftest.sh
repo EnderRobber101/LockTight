@@ -22,7 +22,7 @@ export LOCKTIGHT_HOME="$T/home" LOCKTIGHT_MOUNTPOINT="$T/mnt" LOCKTIGHT_NOBROWSE
 
 echo "== Throwaway vault"
 printf 'NEW_PASSPHRASE=Selftest-Passphrase!\n\n' | "$LT" --stdin-secrets --json init \
-    --backend "local:$T/drive" --blob-size 4MiB --kdf-memory-mib 8 --parity 4+1 --no-kit-check >/dev/null 2>"$T/init.log" \
+    --backend "local:$T/drive" --blob-size 4MiB --kdf-memory-mib 8 --parity 4+1 --save-kit "$T/kit.txt" >/dev/null 2>"$T/init.log" \
     || { cat "$T/init.log"; exit 1; }
 
 # A second vault, made on "another Mac": the app recovers it next to the first one.
@@ -32,6 +32,7 @@ mkdir -p "$T/drive2"
     | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["words"])' >"$T/words2" ) || { cat "$T/init.log"; exit 1; }
 # The app makes a third vault itself and "quits" before its recovery kit is confirmed.
 mkdir -p "$T/drive3"
+export LOCKTIGHT_SELFTEST_KIT1="$T/kit.txt"
 export LOCKTIGHT_SELFTEST_BACKEND3="local:$T/drive3"
 export LOCKTIGHT_SELFTEST_BACKEND2="local:$T/drive2" LOCKTIGHT_SELFTEST_WORDS2="$T/words2"
 

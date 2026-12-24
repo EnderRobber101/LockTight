@@ -157,7 +157,7 @@ impl Fx {
         )
         .await
         .unwrap();
-        v.accept_unconfirmed_kit().unwrap();
+        v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
         Fx { tmp, line, seed, v }
     }
 

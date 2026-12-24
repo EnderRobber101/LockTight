@@ -74,7 +74,7 @@ async fn vault(root: &Path) -> Vault {
     let drive = root.join("drive");
     let home = Home::new(root.join("home")).unwrap();
     let backend: DynBackend = Arc::new(LocalBackend::new(&drive));
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -88,7 +88,7 @@ async fn vault(root: &Path) -> Vault {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let src = root.join("src/Project");
     write(&src.join("a.txt"), b"vault a");
     write(&src.join("sub/b.bin"), &rnd(2_500_000, 1));

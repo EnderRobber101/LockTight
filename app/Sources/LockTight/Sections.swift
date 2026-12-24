@@ -57,6 +57,9 @@ struct ChangesView: View {
             if let j = model.job {
                 Card { JobProgressView(job: j) }
             }
+            if let notes = model.status?.notes, !notes.isEmpty {
+                NotesCard(notes: notes) { Task { await settle(.clearNotes) } }
+            }
             if let cut = plan?.changes.incomplete, !cut.isEmpty {
                 IncompleteEditsCard(edits: cut, keep: { p in Task { await settle(.keepIncomplete(p)) } },
                                     discard: { discardEdit = $0 })
@@ -71,7 +74,7 @@ struct ChangesView: View {
                         if plan.changes.destructiveCount > 0 { confirmUpload = true } else { commit(plan) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.jobRunning || model.status?.readOnly == true || model.status?.hasPending == true)
+                    .disabled(model.jobRunning || model.status?.takesNoFiles == true)
                 }
             } else if loading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -108,7 +111,7 @@ struct ChangesView: View {
                             presenting: discardEdit) { p in
             Button("Discard My Edit", role: .destructive) { Task { await settle(.discard(p)) } }
         } message: { p in
-            Text("What is left of your edit to \(p) is thrown away. If the vault has an earlier version, that one stays.")
+            Text("Your edit to \(p) is thrown away. If the vault has an earlier version, that one stays.")
         }
         .confirmationDialog("Discard all Finder changes?", isPresented: $confirmDiscard) {
             Button("Discard", role: .destructive) { Task { await discard() } }
@@ -136,6 +139,7 @@ struct ChangesView: View {
                 plan = nil
                 await model.poll()
             } catch {
+                // Something changed since the preview: it shows what there is now.
                 model.show(error)
                 await load()
             }
@@ -144,7 +148,7 @@ struct ChangesView: View {
 
     func discard() async { await settle(.discard()) }
 
-    /// Discard changes, or keep what is left of an edit, and show what remains.
+    /// Discard changes, or keep an edit that is held back, and show what remains.
     func settle(_ request: ControlRequest) async {
         guard let c = model.control else { return }
         do {
@@ -157,8 +161,30 @@ struct ChangesView: View {
     }
 }
 
-/// Finder edits that were cut off (LockTight or the Mac stopped before the file was safely on
-/// disk). Uploading one would replace a good file with a broken one, so each waits for a decision.
+/// What happened to waiting Finder changes that the person did not do, until they have seen it.
+struct NotesCard: View {
+    let notes: [String]
+    let seen: () -> Void
+
+    var body: some View {
+        Card("What happened to your Finder changes", symbol: "info.circle.fill", tint: .sky) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(notes.prefix(20).enumerated()), id: \.offset) { _, n in
+                    Text(n).fixedSize(horizontal: false, vertical: true)
+                }
+                if notes.count > 20 { Text("and \(notes.count - 20) more").foregroundStyle(.secondary) }
+                HStack {
+                    Spacer()
+                    Button("OK", action: seen)
+                }
+            }
+        }
+    }
+}
+
+/// Finder edits that are held back: LockTight or the Mac stopped before the file was safely on disk,
+/// or an older version did not record which item in the vault they belong to. Uploading one could
+/// replace a good file with a broken or a wrong one, so each waits for a decision.
 struct IncompleteEditsCard: View {
     let edits: [LeftOut]
     let keep: (String) -> Void
@@ -167,10 +193,10 @@ struct IncompleteEditsCard: View {
     var body: some View {
         Card(tint: .peach) {
             VStack(alignment: .leading, spacing: 8) {
-                Label(edits.count == 1 ? "One Finder edit was cut off" : "\(edits.count) Finder edits were cut off",
+                Label(edits.count == 1 ? "One Finder edit is held back" : "\(edits.count) Finder edits are held back",
                       systemImage: "exclamationmark.triangle")
                     .font(.headline)
-                Text("Part of the file is missing on this Mac. LockTight does not upload it, and the vault keeps its last version. You can also save the file again from the app you made it in.")
+                Text("LockTight does not upload these until you decide, and the vault keeps its last version. The reason is under each name. If part of a file is missing, you can also save it again from the app you made it in.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 ForEach(edits.prefix(20), id: \.path) { e in
                     HStack(alignment: .firstTextBaseline) {
@@ -180,7 +206,7 @@ struct IncompleteEditsCard: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 12)
-                        Button("Keep What Is Left") { keep(e.path) }
+                        Button(e.isWhole ? "Keep My Edit" : "Keep What Is Left") { keep(e.path) }
                         Button("Discard My Edit…") { discard(e.path) }
                     }
                 }
@@ -212,6 +238,7 @@ struct UploadView: View {
             if let j = model.job {
                 Card { JobProgressView(job: j) }
             }
+            WriteStateBanners()
             if staged > 0 {
                 Label("Upload or discard your \(staged) Finder change\(staged == 1 ? "" : "s") first (Finder Changes), so the two can't conflict.",
                       systemImage: "exclamationmark.triangle.fill")
@@ -228,7 +255,7 @@ struct UploadView: View {
                     Spacer()
                     Button("Upload") { upload(plan) }
                         .buttonStyle(.borderedProminent)
-                        .disabled(plan.empty || model.jobRunning || staged > 0)
+                        .disabled(plan.empty || model.jobRunning || staged > 0 || model.status?.takesNoFiles == true)
                 }
             } else {
                 dropZone
@@ -261,7 +288,7 @@ struct UploadView: View {
             Task { await accept(providers) }
             return true
         }
-        .disabled(staged > 0 || model.jobRunning)
+        .disabled(staged > 0 || model.jobRunning || model.status?.takesNoFiles == true)
     }
 
     func choose() {
@@ -313,7 +340,10 @@ struct UploadView: View {
                 reset()
                 await model.poll()
             } catch {
+                // Something changed since the preview: show what there is now.
                 model.show(error)
+                plan = nil
+                await preview(urls)
             }
         }
     }
@@ -637,7 +667,10 @@ struct CheckView: View {
             repair = nil
             await model.poll()
         } catch {
+            // Something changed since the preview: show what there is now.
             model.show(error)
+            repair = nil
+            await planRepair()
         }
     }
 }

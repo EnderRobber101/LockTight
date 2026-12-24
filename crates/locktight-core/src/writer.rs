@@ -416,7 +416,7 @@ impl Vault {
             )),
             _ => None,
         };
-        let (mut missing_blobs, mut missing_parity) = (0, 0);
+        let (mut missing_blobs, mut missing_parity) = (Vec::new(), Vec::new());
         let mut affected = std::collections::BTreeSet::new();
         // A catalog that does not pass its check is not worth asking.
         if own.is_ok() || signed.is_some() {
@@ -431,15 +431,17 @@ impl Vault {
             }
             for b in c.blobs()? {
                 if b.state != crate::catalog::BlobState::PendingGc && !stored.contains(&b.blob_id) {
-                    missing_blobs += 1;
+                    missing_blobs.push(b.blob_id);
                     affected.extend(crate::repair::files_in_blob(c, &b.blob_id)?);
                 }
             }
-            missing_parity = c
-                .all_parity()?
-                .iter()
-                .filter(|p| !parity.contains(&p.object_id))
-                .count();
+            for p in c.all_parity()? {
+                if !parity.contains(&p.object_id) {
+                    missing_parity.push(p.object_id);
+                }
+            }
+            missing_blobs.sort_unstable();
+            missing_parity.sort_unstable();
         }
         let local_created = match &signed {
             Some(c) => Some(c.created_at),
@@ -447,14 +449,17 @@ impl Vault {
         };
         let cid = c.meta_get("commit_id").ok().flatten().unwrap_or_default();
         let versions: Vec<u8> = remote.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // Everything that is shown, by name: as many missing objects are not the same objects.
+        let files: Vec<&str> = affected.iter().map(String::as_str).collect();
         let token = token_of(&[
             b"catalog-recovery",
             &l.to_le_bytes(),
             cid.as_bytes(),
             &versions,
             &[remote_copy_damaged as u8, signed.is_some() as u8],
-            &(missing_blobs as u64).to_le_bytes(),
-            &(missing_parity as u64).to_le_bytes(),
+            missing_blobs.as_flattened(),
+            missing_parity.as_flattened(),
+            files.join("\0").as_bytes(),
         ]);
         let reason = refused.clone().unwrap_or_else(|| {
             format!(
@@ -477,9 +482,9 @@ impl Vault {
             remote_versions: remote,
             remote_copy_damaged,
             signed_copy: signed.is_some(),
-            missing_blobs,
+            missing_blobs: missing_blobs.len(),
             affected_files: affected.into_iter().collect(),
-            missing_parity,
+            missing_parity: missing_parity.len(),
             allowed: refused.is_none(),
             reason,
             token,

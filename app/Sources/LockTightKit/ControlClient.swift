@@ -24,6 +24,8 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
     public var new: String?
     public var otherMacStopped: Bool?
     public var maxReplacedOrDeleted: Int?
+    public var words: String?
+    public var now: Bool?
 
     public init(cmd: String) { self.cmd = cmd }
 
@@ -36,7 +38,10 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
     public static let uploadStop = ControlRequest(cmd: "upload_stop")
     public static let repairPlan = ControlRequest(cmd: "repair_plan")
     public static let storage = ControlRequest(cmd: "storage")
-    public static let unmount = ControlRequest(cmd: "unmount")
+    /// New recovery words for a vault that nobody has the words of.
+    public static let newKit = ControlRequest(cmd: "new_kit")
+    /// The person has seen the status's notes.
+    public static let clearNotes = ControlRequest(cmd: "clear_notes")
     public static let sync = ControlRequest(cmd: "sync")
     public static let deleted = ControlRequest(cmd: "deleted")
     public static let inspect = ControlRequest(cmd: "inspect")
@@ -129,7 +134,22 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
         return r
     }
 
-    /// Keep what is left of a Finder edit that was cut off.
+    /// Lock. Refused while a job runs, unless `now`: that stops the job, and the vault's process
+    /// ends within 12 seconds, whatever it waits for.
+    public static func unmount(now: Bool = false) -> ControlRequest {
+        var r = ControlRequest(cmd: "unmount")
+        r.now = now ? true : nil
+        return r
+    }
+
+    /// Show that the person has the vault's 24 recovery words.
+    public static func confirmKit(words: String) -> ControlRequest {
+        var r = ControlRequest(cmd: "confirm_kit")
+        r.words = words
+        return r
+    }
+
+    /// Keep a Finder edit that is held back as it is.
     public static func keepIncomplete(_ path: String) -> ControlRequest {
         var r = ControlRequest(cmd: "keep_incomplete")
         r.path = path
@@ -261,10 +281,52 @@ public struct ControlClient: Sendable {
         _ = try await send(req, as: JSONValue.self, timeout: timeout)
     }
 
+    /// Send a request without waiting for the answer. Blocks for 2 seconds at most. Nil if the mount
+    /// does not take it. Keep the result until the request has done its work: the mount asks macOS who
+    /// sent it, and refuses one whose sender has hung up.
+    public func ask(_ req: ControlRequest) -> OpenRequest? {
+        guard let line = try? req.json() + Data("\n".utf8),
+              let fd = try? ControlClient.sendLine(socketPath, line, 2) else { return nil }
+        return OpenRequest(fd: fd)
+    }
+
+    /// A request that was sent, with its connection.
+    public final class OpenRequest: Sendable {
+        private let fd: Int32
+        init(fd: Int32) { self.fd = fd }
+        deinit { close(fd) }
+    }
+
     static func roundTrip(_ path: String, _ line: Data, _ timeout: TimeInterval) throws -> Data {
+        let fd = try sendLine(path, line, timeout)
+        defer { close(fd) }
+        var reply = Data()
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = read(fd, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    throw LTError.control("the mount did not answer within \(Int(timeout)) s")
+                }
+                throw LTError.control("reading from the mount: \(String(cString: strerror(errno)))")
+            }
+            if n == 0 { break }
+            reply.append(contentsOf: chunk[0..<n])
+            if let nl = reply.firstIndex(of: UInt8(ascii: "\n")) {
+                return reply[reply.startIndex..<nl]
+            }
+        }
+        guard !reply.isEmpty else { throw LTError.control("the mount closed the connection") }
+        return reply
+    }
+
+    /// Connects and sends. The caller closes the socket.
+    private static func sendLine(_ path: String, _ line: Data, _ timeout: TimeInterval) throws -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LTError.control("socket: \(String(cString: strerror(errno)))") }
-        defer { close(fd) }
+        var sent = false
+        defer { if !sent { close(fd) } }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
@@ -299,25 +361,7 @@ public struct ControlClient: Sendable {
                 off += n
             }
         }
-
-        var reply = Data()
-        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            let n = read(fd, &chunk, chunk.count)
-            if n < 0 {
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK {
-                    throw LTError.control("the mount did not answer within \(Int(timeout)) s")
-                }
-                throw LTError.control("reading from the mount: \(String(cString: strerror(errno)))")
-            }
-            if n == 0 { break }
-            reply.append(contentsOf: chunk[0..<n])
-            if let nl = reply.firstIndex(of: UInt8(ascii: "\n")) {
-                return reply[reply.startIndex..<nl]
-            }
-        }
-        guard !reply.isEmpty else { throw LTError.control("the mount closed the connection") }
-        return reply
+        sent = true
+        return fd
     }
 }

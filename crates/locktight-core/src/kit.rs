@@ -3,8 +3,11 @@
 //! `kit_text`); read by `locktight recover --kit-file` and the app's "Import Text File…"
 //! (`RecoveryKit.wordsFromKitText` in LockTightKit follows the same rules).
 //!
-//! A new vault takes no files until its kit is confirmed with the words themselves. The words are
-//! only ever shown or saved, never kept: if the setup is cut off, it continues with new ones.
+//! A vault takes no files until its kit is confirmed with the words themselves. What counts is
+//! this Mac's record of that ([`KitState::Confirmed`]), which names the vault and the kit. Without
+//! one the vault can be read, repaired and recovered, and that is all: a lost record proves as
+//! little as a missing one. The words are only ever shown or saved, never kept: if the setup is
+//! cut off, it continues with new ones.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,9 +20,10 @@ use crate::backup::key::local_date;
 use crate::crypto::{RecoverySeed, sha512};
 use crate::error::{Error, Result};
 use crate::names::config_name;
-use crate::vault::Vault;
+use crate::vault::{LocalState, Vault};
 use crate::vaultfile::VaultConfig;
 use bytes::Bytes;
+use serde::Serialize;
 
 /// The suggested file name, without `.txt`.
 pub const KIT_FILE_NAME: &str = "LockTight Recovery Kit";
@@ -166,67 +170,124 @@ pub fn write_private_file(path: &Path, text: &str) -> Result<()> {
     written
 }
 
+/// What this Mac knows about the vault's recovery kit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KitState {
+    /// Someone has shown that they have the words, and that these open the vault from storage.
+    Confirmed,
+    /// The vault's setup was not finished. Its words may never have been seen.
+    Unfinished,
+    /// There is no record here: it was lost or damaged, or a version of LockTight that wrote none
+    /// made it. The words may well be in a drawer.
+    Unknown,
+}
+
+/// The vault and the kit that a confirmation is for. (The name is the one that the settings file
+/// has on storage; it is not secret.)
+pub(crate) fn kit_of(config: &VaultConfig) -> String {
+    format!(
+        "{} {}",
+        config.vault_id,
+        config_name(&config.recovery_public)
+    )
+}
+
+fn state_of(state: &LocalState, config: &VaultConfig) -> KitState {
+    if state.kit_confirmed.as_ref() == Some(&kit_of(config)) {
+        KitState::Confirmed
+    } else if state.kit_pending {
+        KitState::Unfinished
+    } else {
+        KitState::Unknown
+    }
+}
+
 impl Vault {
-    /// The vault takes no files yet, because its recovery kit was never confirmed.
+    pub fn kit_state(&self) -> KitState {
+        state_of(&self.state, &self.config)
+    }
+
+    /// The vault takes no files yet.
     pub fn kit_pending(&self) -> bool {
-        self.state.kit_pending
+        self.kit_state() != KitState::Confirmed
     }
 
-    /// The same, for a locked vault on this Mac.
-    pub fn kit_pending_in(vault_dir: &Path) -> bool {
-        std::fs::read(vault_dir.join("state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| v["kit_pending"] == true)
+    /// The same as [`Vault::kit_state`], for a locked vault on this Mac.
+    pub fn kit_state_in(vault_dir: &Path) -> KitState {
+        fn read<T: serde::de::DeserializeOwned>(p: std::path::PathBuf) -> Option<T> {
+            serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+        }
+        let state = read(vault_dir.join("state.json")).unwrap_or_default();
+        read(vault_dir.join("vault.json")).map_or(KitState::Unknown, |c| state_of(&state, &c))
     }
 
-    /// Finish creating the vault: someone shows that they have the recovery words, and the words
-    /// are proven to open the vault from what is on storage, as a new Mac would.
+    /// Someone shows that they have the recovery words, and the words are proven to open the
+    /// vault from what is on storage, as a new Mac would. From then on the vault takes files.
+    ///
+    /// While a kit is being replaced, the words of either one will do. The other one is given up.
     pub async fn confirm_recovery_kit(&mut self, words: &str) -> Result<()> {
         let seed = RecoverySeed::from_words(words)?;
-        if seed.kem_secret().public() != self.config.recovery_public {
-            return Err(Error::BadRecoveryKit(
-                "these words do not belong to this vault".into(),
-            ));
-        }
-        let name = config_name(&self.config.recovery_public);
+        let public = seed.kem_secret().public();
+        let name = config_name(&public);
         let copies = retry(&self.settings.retry, "download vault config", || {
             self.backend.get_copies(ObjectKind::VaultConfig, &name)
         })
         .await?;
-        let opens = copies.iter().any(|(_, b)| {
-            VaultConfig::open_from_drive(&seed, b).is_ok_and(|(c, k)| {
-                c.vault_id == self.config.vault_id
-                    && k.master().expose() == self.keys.master().expose()
-            })
+        let opened = copies.iter().find_map(|(_, b)| {
+            let (config, keys) = VaultConfig::open_from_drive(&seed, b).ok()?;
+            let ours = config.vault_id == self.config.vault_id
+                && keys.master().expose() == self.keys.master().expose();
+            ours.then(|| (config, hex::encode(sha512(b))))
         });
-        if !opens {
-            return Err(Error::Integrity(
-                "the words are right, but the vault's settings file on storage is missing or \
-                 damaged. Make a new recovery kit"
-                    .into(),
-            ));
+        let Some((config, sum)) = opened else {
+            return Err(if public == self.config.recovery_public {
+                Error::Integrity(
+                    "the words are right, but the vault's settings file on storage is missing or \
+                     damaged. Repair the vault, then confirm the words again"
+                        .into(),
+                )
+            } else {
+                Error::BadRecoveryKit("these words do not belong to this vault".into())
+            });
+        };
+        if public != self.config.recovery_public {
+            let other = config_name(&self.config.recovery_public);
+            self.state.old_configs.push(other);
+            self.save_state()?;
+            crate::home::write_atomic(
+                &self.dir.join("vault.json"),
+                &serde_json::to_vec_pretty(&config)?,
+            )?;
+            self.config = config;
         }
+        self.state.config_sha512 = Some(sum);
         self.trash_old_configs().await?;
-        self.state.kit_pending = false;
-        self.save_state()
-    }
-
-    /// Take files although nobody has shown that they have the recovery words. If this Mac is
-    /// lost, so is the vault. For tests.
-    pub fn accept_unconfirmed_kit(&mut self) -> Result<()> {
+        self.state.kit_confirmed = Some(kit_of(&self.config));
         self.state.kit_pending = false;
         self.save_state()
     }
 
     /// New recovery words for a vault that takes no files yet. The words are never stored, so
-    /// this is how a setup continues that was cut off after they were made. The earlier words
-    /// open nothing any more.
-    pub async fn new_recovery_kit(&mut self) -> Result<RecoverySeed> {
-        if !self.state.kit_pending {
-            return Err(Error::Invalid(
-                "this vault's recovery kit is confirmed; its words cannot be changed".into(),
-            ));
+    /// this is how a setup continues that was cut off after they were made. Where nobody knows
+    /// whether the earlier words were kept ([`KitState::Unknown`]), the person has to ask for the
+    /// replacement (`replace`). The earlier words go on working until the new ones are confirmed.
+    pub async fn new_recovery_kit(&mut self, replace: bool) -> Result<RecoverySeed> {
+        match self.kit_state() {
+            KitState::Unfinished => {}
+            KitState::Unknown if replace => {}
+            KitState::Unknown => {
+                return Err(Error::Invalid(
+                    "this vault may have recovery words already. If you have them, run `locktight \
+                     kit confirm`. To replace them, run `locktight kit new --replace`"
+                        .into(),
+                ));
+            }
+            KitState::Confirmed => {
+                return Err(Error::Invalid(
+                    "this vault's recovery kit is confirmed; its words cannot be changed".into(),
+                ));
+            }
         }
         self.check_writer()?;
         if let Err(e) = self.acquire_lease().await {
@@ -243,8 +304,8 @@ impl Vault {
             )?;
             let sealed = Bytes::from(config.seal_for_drive()?);
             let name = config_name(&config.recovery_public);
-            // Both names are noted first. Wherever this is cut off, the next attempt knows which
-            // files to remove: every one of these but the current one.
+            // Both names are noted first. Wherever this is cut off, it is known which files to
+            // remove once a kit is confirmed: every one of these but that kit's.
             let old = config_name(&self.config.recovery_public);
             self.state.old_configs.extend([old, name.clone()]);
             self.save_state()?;
@@ -257,7 +318,6 @@ impl Vault {
             self.config = config;
             self.state.config_sha512 = Some(hex::encode(sha512(&sealed)));
             self.save_state()?;
-            self.trash_old_configs().await?;
             Ok::<_, Error>(seed)
         }
         .await;

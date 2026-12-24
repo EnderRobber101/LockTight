@@ -142,7 +142,7 @@ impl ChangeSet {
             parts.push(format!("{} left out", self.left_out.len()));
         }
         if !self.incomplete.is_empty() {
-            parts.push(format!("{} incomplete, held back", self.incomplete.len()));
+            parts.push(format!("{} held back", self.incomplete.len()));
         }
         if !self.blobs_rewritten.is_empty() {
             parts.push(format!("{} blobs rewritten", self.blobs_rewritten.len()));
@@ -257,7 +257,7 @@ impl ChangeSet {
         );
         section(
             &mut out,
-            "Incomplete on this Mac, not uploaded",
+            "Held back on this Mac, not uploaded",
             &self.incomplete,
             limit,
             |l| format!("! {}  ({})", l.path, l.reason),

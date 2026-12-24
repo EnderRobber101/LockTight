@@ -236,9 +236,19 @@ under its own version. If that copy is missing, the working catalog is signed ag
 an object of its own next to the damaged one, reading it back by its id, and then trashing the damaged one by
 its id. Readers try every copy and use one that verifies.
 
-**Recovery kit** (`kit.rs`). `create` marks the vault as pending. Until `confirm_recovery_kit(words)` has
-opened the sealed config from storage with the words, every change that adds files fails with
-`Error::KitPending`. `new_recovery_kit` makes new words and seals the config to them.
+**Recovery kit** (`kit.rs`). Until `confirm_recovery_kit(words)` has opened the sealed config from storage
+with the words, every change that adds files fails with `Error::KitPending`. What counts is a record in
+`state.json` that names the vault and its current config (`KitState::Confirmed`). A missing, damaged or
+older `state.json` has none, so the state is `Unknown` and the vault takes no files. It still opens, can
+be read and restored, and `kit confirm` settles it. A setup that stopped half-way is `Unfinished`.
+`new_recovery_kit` makes new words and a second config object sealed to them. The earlier config stays
+until one of the two is confirmed, so working words are never replaced without a proof of the new ones.
+It is refused for a confirmed kit, and needs `--replace` while the state is unknown.
+
+**Previews and approvals** (`approval.rs` in the mount, `writer.rs`, `repair.rs`). A preview that is kept
+until it is approved gets a random number, and a newer preview makes it worthless. A plan that is made
+again on approval is compared as a whole with a hash of everything it said and of the vault's commit.
+The hash of Restore File List includes every missing object and every file it affects.
 
 ## Deletion, GC and defrag
 
@@ -364,9 +374,15 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
   as a Pre-Flight Diff (added, overwritten, deleted, renamed or moved, folders created).
 * **On the disk:** a WRITE is answered as unstable. A COMMIT runs `fsync` on the file and records that
   together with its row. A row is marked before its contents change, and the mark goes away once both are on
-  the disk. When the overlay opens, a row still marked from before the Mac's last start, or one whose
-  contents are missing or too short, is *incomplete*: reads fail, `commit` leaves it out, and the vault's
-  version stays. `keep-incomplete` and `discard` settle it.
+  the disk. When the overlay opens, a row that still has the mark, or one whose contents are missing or
+  have another length, is *incomplete*: reads fail, `commit` leaves it out, and the vault's
+  version stays. `keep-incomplete` and `discard` settle it. Closing the vault settles every edit first, so
+  a mark that is left always means that something stopped in the middle.
+- **Which item an edit belongs to:** every row notes the lasting identity (`node_uid`) of the item it
+  stands for and of its folder. The catalog gives an identity to every item of an older file list the first
+  time it is opened, worked out from the vault, the commit and the item, so every copy gets the same ones.
+  `uids_through` tells whether an older version changed the list since; then all are made again. A row
+  from a version that kept no identities is held until the person decides (`hold_unproven`).
 * **Commit:**
   1. Sync down (refuse if another Mac changed the vault since the preview).
   2. Check the preview token: any edit after the preview makes the commit refuse.
@@ -505,7 +521,13 @@ opens nothing. The passphrase slot is never affected.
 - **Auto-lock:** 15 minutes to 24 hours, or never, counted from unlocking.
 - **Sleep** (`SleepLock` in `Policy.swift`): `afterJob` (the default) locks before the Mac sleeps unless a
   job runs, and then locks when the job has ended after waking up. `now` always locks and stops the job.
-  `never` does nothing.
+  `never` does nothing. Locking before sleep blocks the `willSleep` notification for up to 15 seconds.
+  It sends `{"cmd":"unmount","now":true}`: the mount stops its job, unmounts by force if needed, and ends
+  its process within 12 seconds whatever it waits for. The app then waits for the process itself
+  (`VaultProcess`, known by its pid and start time), because only its end takes the keys out of memory. A
+  process the app started is killed if it does not end. For one from Terminal, or if even that fails, the
+  phase stays `.locking` with `lockProblem` set: the app says that the vault may not be locked, and tries
+  again on `didWake` and every 10 seconds.
 - **Jobs:** if an upload, check or repair is running, the timed lock waits until it ends, because locking
   stops the job.
 - **Quit:** quitting asks first if a job would stop, then locks before exiting.
@@ -516,7 +538,10 @@ opens nothing. The passphrase slot is never affected.
 printing (one page, through the macOS print system, which the screen warns about), asks the user
 to confirm they wrote them down, asks for three random words back, and then runs `kit confirm`. The vault
 takes no files before that. The words are not stored and cannot be shown again. If the app is closed in
-between, `vaults` reports `kit_pending`, and the lock screen offers **Finish Setting Up** (`kit new`).
+between, `vaults` reports `"kit": "unfinished"`, and the lock screen offers **Finish Setting Up**
+(`kit new`). With `"unknown"` (a vault from an older version) the vault opens, and `KitCard` asks for the
+words through the control socket (`confirm_kit`, or `new_kit` if nobody has them). Automatic uploads wait
+until then.
 
 ## Encrypted backups (Phase 5)
 
@@ -671,6 +696,7 @@ counts as due.
 | `tags` (mount, 4) | Companion files become attributes on commit; they follow the vault when another Mac changes it, unless they were changed here; removing the last tag is a change; a stopped upload keeps every change staged. |
 | `large` (ignored) | Production 256 MiB blobs with a 650 MB file: exactly 3 blobs of exactly 256 MiB, bit-exact restore. |
 | `reaudit` (core 13, mount 11) | The findings of the second developer review, one or more tests each (DESIGN.md §19 has the list): lost contents never empty a file, a lost file list put back by a new process, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage, control files replaced safely, a mixed batch as one version, and requests in the moment an upload ends. |
+| `third_review` (core 8, mount 9) | The findings of the third developer review (DESIGN.md §19 has the list), with a vault that version `dc6ac3c` made, kept in `tests/fixtures` |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
 | `locked_memory` | Everything still works when macOS refuses to lock keys in memory, and nothing claims that they are locked. |
 | mount unit tests | File id layout, RAM LRU and SSD pins, read runs, zip directory parsing and DOS dates, overlay persistence, which mounts count as ours, the kernel mount-table lookup |

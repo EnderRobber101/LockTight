@@ -37,6 +37,10 @@ pub enum CatalogOp {
 }
 const SCHEMA_VERSION: i64 = 1;
 
+/// The version up to which every item has an identity that can be trusted. Written with each
+/// commit; versions of LockTight that keep no identities leave it as it was.
+pub(crate) const UIDS_THROUGH: &str = "uids_through";
+
 /// Folders within folders. Far more than any path can have, so more than this means a loop.
 const MAX_DEPTH: usize = 10_000;
 
@@ -93,7 +97,8 @@ CREATE TABLE IF NOT EXISTS node_attrs (
 );
 -- A random number per item that is never used again. SQLite gives the node_id of a purged item to
 -- a new one, so node_id alone does not say that an item is still the same. Items from before this
--- table have none. Added without a new schema version, like node_attrs.
+-- table get theirs when the catalog is opened (`complete_uids`). Added without a new schema
+-- version, like node_attrs.
 CREATE TABLE IF NOT EXISTS node_uid (
     node_id          INTEGER PRIMARY KEY,
     uid              INTEGER NOT NULL
@@ -413,7 +418,53 @@ impl Catalog {
                 params![ROOT_ID, now_unix(), 0o755],
             )?;
         }
+        c.complete_uids()?;
         Ok(c)
+    }
+
+    /// Give every item from an older version its lasting identity, all in one step.
+    ///
+    /// The identities are worked out from the catalog's commit, so each copy of the same version
+    /// (this Mac's, another Mac's, the signed one) gets the same ones. An older version that
+    /// changed the catalog in between may have given a removed item's number to a new item and
+    /// left the old identity in place. It does not know [`UIDS_THROUGH`], which tells: then no
+    /// identity counts any more, and all are made again.
+    fn complete_uids(&self) -> Result<()> {
+        let version = self.meta_get("snapshot_version")?.unwrap_or("0".into());
+        let through = self.meta_get(UIDS_THROUGH)?;
+        if through.as_ref() == Some(&version) {
+            return Ok(());
+        }
+        let tx = self.begin()?;
+        if through.is_some() {
+            tx.execute("DELETE FROM node_uid", [])?;
+        } else {
+            tx.execute(
+                "DELETE FROM node_uid WHERE node_id NOT IN (SELECT node_id FROM nodes)",
+                [],
+            )?;
+        }
+        let vault = self.meta_get("vault_id")?.unwrap_or_default();
+        let commit = self.meta_get("commit_id")?.unwrap_or_default();
+        let without: Vec<i64> = {
+            let mut st = tx.prepare(
+                "SELECT node_id FROM nodes WHERE node_id NOT IN (SELECT node_id FROM node_uid)",
+            )?;
+            st.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        {
+            let mut add = tx.prepare("INSERT INTO node_uid (node_id, uid) VALUES (?1, ?2)")?;
+            for id in without {
+                let of = format!("locktight/node-uid/v1|{vault}|{commit}|{version}|{id}");
+                let h = crate::crypto::sha512(of.as_bytes());
+                let uid = i64::from_le_bytes(h[..8].try_into().unwrap());
+                add.execute(params![id, uid])?;
+            }
+        }
+        self.meta_set(UIDS_THROUGH, &version)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Refuse a catalog written by a newer version, before touching it.
@@ -702,7 +753,7 @@ impl Catalog {
         Ok(id)
     }
 
-    /// The item's lasting identity (none for items made by an older version).
+    /// The item's lasting identity (none if there is no such item).
     pub fn uid_of(&self, node_id: i64) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -1366,5 +1417,62 @@ mod tests {
             .unwrap();
         assert_eq!(c.subtree(ROOT_ID, true).unwrap().len(), 5);
         assert!(split_path("/a/../b").is_err());
+    }
+
+    /// Version `version` of a file list with three items, as a LockTight without identities left it.
+    fn older(path: &Path, version: &str) -> Vec<i64> {
+        let c = Catalog::open(path).unwrap();
+        c.meta_set("vault_id", "ab").unwrap();
+        c.meta_set("commit_id", "c1").unwrap();
+        c.meta_set("snapshot_version", version).unwrap();
+        c.mkdirs("/a/b", 1).unwrap();
+        c.mkdirs("/c", 1).unwrap();
+        c.conn.execute("DELETE FROM node_uid", []).unwrap();
+        c.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [UIDS_THROUGH])
+            .unwrap();
+        let mut st = c.conn.prepare("SELECT node_id FROM nodes").unwrap();
+        let ids = st.query_map([], |r| r.get(0)).unwrap();
+        ids.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn uids(path: &Path, ids: &[i64]) -> Vec<i64> {
+        let c = Catalog::open(path).unwrap();
+        ids.iter()
+            .map(|id| c.uid_of(*id).unwrap().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_older_file_list_gets_the_same_identities_everywhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, two) = (tmp.path().join("1.db"), tmp.path().join("2.db"));
+        let ids = older(&one, "7");
+        std::fs::copy(&one, &two).unwrap();
+        let first = uids(&one, &ids);
+        let mut different = first.clone();
+        different.sort();
+        different.dedup();
+        assert_eq!(different.len(), ids.len(), "two items share an identity");
+        assert_eq!(uids(&one, &ids), first, "opening it again changed them");
+        assert_eq!(uids(&two, &ids), first, "another copy got others");
+    }
+
+    #[test]
+    fn identities_do_not_outlive_a_change_by_an_older_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("1.db");
+        let ids = older(&db, "7");
+        let first = uids(&db, &ids);
+        // It publishes another version, and leaves the identities and the mark as they were.
+        let c = Connection::open(&db).unwrap();
+        for (k, v) in [("snapshot_version", "8"), ("commit_id", "c2")] {
+            c.execute("UPDATE meta SET value = ?2 WHERE key = ?1", params![k, v])
+                .unwrap();
+        }
+        drop(c);
+        let then = uids(&db, &ids);
+        assert!(first.iter().all(|u| !then.contains(u)));
+        assert_eq!(uids(&db, &ids), then);
     }
 }

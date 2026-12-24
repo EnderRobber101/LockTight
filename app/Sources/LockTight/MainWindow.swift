@@ -8,6 +8,8 @@ struct MainWindow: View {
     var body: some View {
         Group {
             switch model.phase {
+            case .unlocked where model.resumedSetup != nil:
+                SetupView(resuming: model.resumedSetup!)
             case .unlocked:
                 unlocked
             case .setup:
@@ -28,7 +30,7 @@ struct MainWindow: View {
         // While unlocked the banner sits in the page column (see `unlocked`), so it never
         // covers the sidebar's Lock button.
         .safeAreaInset(edge: .bottom) {
-            if model.phase != .unlocked { banner }
+            if model.phase != .unlocked || model.resumedSetup != nil { banner }
         }
         .frame(minWidth: 780, minHeight: 540)
         .tint(Color.ltAccent)
@@ -44,11 +46,20 @@ struct MainWindow: View {
 
     var lockedPage: some View {
         VStack(spacing: 18) {
-            TintIcon(symbol: "lock.fill", tint: .sky, size: 64)
-            Text("LockTight is locked").font(.title2.weight(.semibold))
             if model.phase == .locking {
-                ProgressView("Locking…")
+                if let p = model.lockProblem {
+                    TintIcon(symbol: "lock.trianglebadge.exclamationmark", tint: .peach, size: 64)
+                    Text("The vault may not be locked yet").font(.title2.weight(.semibold))
+                    Text(p).frame(width: 420).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { Task { await model.retryLock() } }
+                } else {
+                    TintIcon(symbol: "lock.rotation", tint: .sky, size: 64)
+                    ProgressView("Locking…")
+                }
             } else {
+                TintIcon(symbol: "lock.fill", tint: .sky, size: 64)
+                Text("LockTight is locked").font(.title2.weight(.semibold))
                 SignInCard().frame(width: 420)
                 if model.fileListLost != nil { FileListLostCard().frame(width: 420) }
                 UnlockForm().frame(width: 320)

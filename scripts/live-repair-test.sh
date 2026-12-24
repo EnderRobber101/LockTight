@@ -118,7 +118,7 @@ vault_test() {
     listing
 
     section "Vault on Google Drive: 1 MiB test blobs, parity 4+2"
-    LOCKTIGHT_NEW_PASSPHRASE=$(newpw "$W/v/pw") lt --json init --backend "$TARGET" --blob-size 1MiB --kdf-memory-mib 16 --parity 4+2 --no-kit-check
+    LOCKTIGHT_NEW_PASSPHRASE=$(newpw "$W/v/pw") lt --json init --backend "$TARGET" --blob-size 1MiB --kdf-memory-mib 16 --parity 4+2 --save-kit "$W/v/kit.txt"
     expect "init on Google Drive" rc_ok
     rc_ok || return
     : >"$OUT" # the init reply holds the recovery words: not kept

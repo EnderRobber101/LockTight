@@ -2,14 +2,17 @@
 //! maintenance, and the vault operations behind commit / sync / pin.
 
 use crate::actor::VaultActor;
+use crate::approval::{Preview, token};
 use crate::commit::{self, Prepared};
 use crate::control::{self, MountInfo, Request, Response};
 use crate::data::Store;
 use crate::fs::{MountFs, NfsFs, State};
 use crate::stage::Overlay;
 use locktight_core::consts::APP_NAME;
+use locktight_core::maintenance::{DefragPlan, GcPlan};
 use locktight_core::preflight::ChangeSet;
 use locktight_core::progress::Progress;
+use locktight_core::repair::RepairPlan;
 use locktight_core::vault::{PutPlan, SyncOutcome, Vault};
 use locktight_core::{Error, Result};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
@@ -19,7 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use zeroize::Zeroizing;
 
+/// The exit code of a vault's process that had to be ended to lock at once.
+const LOCKED_AT_ONCE_EXIT: i32 = 6;
 pub const DEFAULT_SSD_CAP: u64 = 10 * 1024 * 1024 * 1024;
 pub const DEFAULT_RAM_CAP: u64 = 1024 * 1024 * 1024;
 /// Normal and Fast modes return RAM after this long without reads.
@@ -53,8 +59,10 @@ pub struct Status {
     pub vault_version: u64,
     pub staged_items: usize,
     pub staged_bytes: u64,
-    /// Staged files whose contents went missing on this Mac. They are never uploaded.
+    /// Staged items that are held back until the person decides (see `stage`).
     pub incomplete_items: usize,
+    /// What happened to staged changes that the person did not do.
+    pub notes: Vec<String>,
     pub local_only_items: usize,
     pub committing: bool,
     /// The vault job running now (commit, upload, check, repair), with live progress.
@@ -69,6 +77,9 @@ pub struct Status {
     pub pending: locktight_core::writer::PendingWork,
     /// This Mac is the vault's designated writer (otherwise it can only read).
     pub this_mac_writes: bool,
+    /// What this Mac knows about the vault's recovery kit. The vault takes no files until it is
+    /// confirmed.
+    pub kit: locktight_core::kit::KitState,
     /// Google refuses this Mac's sign-in since this Unix time, until someone signs in again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_out_since: Option<i64>,
@@ -124,11 +135,56 @@ pub struct JobResult {
     pub data: serde_json::Value,
 }
 
-/// A token for a previewed plan: the hash of its Pre-Flight Diff.
-fn plan_token(changes: &ChangeSet) -> Result<u64> {
-    let h = locktight_core::crypto::sha512(&serde_json::to_vec(changes)?);
-    Ok(u64::from_le_bytes(h[..8].try_into().unwrap()))
+/// Plan a Clean Up, and the token that approves exactly it.
+async fn plan_cleanup(
+    v: &mut Vault,
+    older_than_days: Option<u64>,
+    repack: bool,
+) -> Result<(GcPlan, Option<DefragPlan>, u64)> {
+    let gc = v
+        .plan_gc_with(older_than_days.map(|d| d as i64 * 86_400), false)
+        .await?;
+    let defrag = match repack {
+        true => Some(v.plan_defrag(DEFRAG_THRESHOLD, None)?),
+        false => None,
+    };
+    let objects: Vec<&str> = gc
+        .orphans
+        .iter()
+        .chain(gc.strays.iter().map(|s| &s.object))
+        .map(|o| o.id.as_str())
+        .collect();
+    let token = token(&(
+        "cleanup",
+        v.commit_id()?,
+        older_than_days,
+        &gc.changes,
+        &gc.purge,
+        objects,
+        defrag.as_ref().map(|d| &d.changes),
+    ))?;
+    Ok((gc, defrag, token))
 }
+
+/// Plan a repair, and the token that approves exactly it.
+async fn plan_repair(v: &mut Vault) -> Result<(RepairPlan, u64)> {
+    let p = v.plan_repair().await?;
+    let token = token(&(
+        "repair",
+        v.commit_id()?,
+        &p.changes,
+        unrepairable_json(&p.unrepairable),
+    ))?;
+    Ok((p, token))
+}
+
+/// What the status shows about the vault, read when it can have changed: work an interruption
+/// left, whether this Mac writes, and the recovery kit.
+type VaultInfo = (
+    locktight_core::writer::PendingWork,
+    bool,
+    locktight_core::kit::KitState,
+);
 
 pub struct Mount {
     pub fs: Arc<MountFs>,
@@ -139,7 +195,7 @@ pub struct Mount {
     job: Mutex<Option<(String, i64)>>,
     last_job: Mutex<Option<JobResult>>,
     check_cancel: Arc<AtomicBool>,
-    pending_upload: Mutex<Option<(u64, PutPlan)>>,
+    pending_upload: Preview<PutPlan>,
     vault_dir: PathBuf,
     /// Keeps every other LockTight process away from the folder until this mount is gone.
     place: Mutex<Option<crate::place::Place>>,
@@ -154,7 +210,7 @@ pub struct Mount {
     fsid: Mutex<Option<[i32; 2]>>,
     pub shutdown: tokio::sync::Notify,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    info: Mutex<(locktight_core::writer::PendingWork, bool)>,
+    info: Mutex<VaultInfo>,
 }
 
 fn uid_gid() -> (u32, u32) {
@@ -411,6 +467,7 @@ impl Mount {
         let info = (
             vault.pending_work()?,
             vault.writer_status()?.this_mac_writes,
+            vault.kit_state(),
         );
         let job_speed = Arc::new(crate::speed::SpeedCell::new(opts.speed));
         let m = Arc::new(Mount {
@@ -421,7 +478,7 @@ impl Mount {
             job: Mutex::new(None),
             last_job: Mutex::new(None),
             check_cancel: Arc::new(AtomicBool::new(false)),
-            pending_upload: Mutex::new(None),
+            pending_upload: Preview::default(),
             vault_dir: vault_dir.clone(),
             place: Mutex::new(Some(place)),
             mountpoint: mp.clone(),
@@ -694,7 +751,7 @@ impl Mount {
         // struct literal below would live to its end and deadlock `job_view`.
         let job = self.job_view();
         let last_job = self.last_job.lock().unwrap().clone();
-        let (pending, this_mac_writes) = self.info.lock().unwrap().clone();
+        let (pending, this_mac_writes, kit) = self.info.lock().unwrap().clone();
         Status {
             mountpoint: self.mountpoint.clone(),
             mode: self.fs.store.speed().as_str(),
@@ -705,6 +762,7 @@ impl Mount {
             staged_items: staged,
             staged_bytes: st.ov.staged_bytes(),
             incomplete_items: st.ov.incomplete().len(),
+            notes: st.ov.notes().to_vec(),
             local_only_items: local,
             committing: job.as_ref().is_some_and(|j| j.kind == "commit"),
             job,
@@ -714,6 +772,7 @@ impl Mount {
             transfer: self.fs.store.stats(),
             pending,
             this_mac_writes,
+            kit,
             signed_out_since: locktight_core::backend::signed_out_since(),
             disk,
         }
@@ -724,7 +783,10 @@ impl Mount {
         let r = self
             .vault
             .run(|v| {
-                Box::pin(async move { Ok((v.pending_work()?, v.writer_status()?.this_mac_writes)) })
+                Box::pin(async move {
+                    let writes = v.writer_status()?.this_mac_writes;
+                    Ok((v.pending_work()?, writes, v.kit_state()))
+                })
             })
             .await;
         if let Ok(i) = r {
@@ -775,7 +837,12 @@ impl Mount {
         preview(&self.fs)
     }
 
-    /// Keep what is left of an incomplete file: it can be uploaded again after this.
+    /// The person has seen the status's notes.
+    pub fn clear_notes(&self) -> Result<()> {
+        self.fs.st.lock().unwrap().ov.clear_notes()
+    }
+
+    /// Keep a held item as it is: it can be uploaded again after this.
     pub fn keep_incomplete(&self, path: &str) -> Result<serde_json::Value> {
         self.refuse_if_busy()?;
         let bytes = self.fs.keep_incomplete(path)?;
@@ -1047,42 +1114,27 @@ impl Mount {
         dest: String,
     ) -> Result<serde_json::Value> {
         self.refuse_if_staged("uploading")?;
-        let (plan, token) = self
+        // From here on the preview that is on the screen is an old one, whatever comes next.
+        self.pending_upload.clear();
+        let plan = self
             .vault
-            .run(move |v| {
-                Box::pin(async move {
-                    let plan = v.plan_put(&paths, &dest)?;
-                    let token = plan_token(&plan.changes)?;
-                    Ok((plan, token))
-                })
-            })
+            .run(move |v| Box::pin(async move { v.plan_put(&paths, &dest) }))
             .await?;
-        let out = serde_json::json!({
-            "token": token,
+        let mut out = serde_json::json!({
             "empty": plan.changes.is_empty(),
             "summary": plan.changes.summary(),
             "diff": plan.changes.render(200),
             "changes": plan.changes,
         });
-        *self.pending_upload.lock().unwrap() = Some((token, plan));
+        out["token"] = self.pending_upload.show(plan).into();
         Ok(out)
     }
 
     /// Start the upload previewed by `upload_plan` with this token.
     pub fn upload(self: &Arc<Self>, token: u64) -> Result<serde_json::Value> {
         self.refuse_if_staged("uploading")?;
-        let plan = {
-            let mut p = self.pending_upload.lock().unwrap();
-            match p.take() {
-                Some((t, plan)) if t == token => plan,
-                other => {
-                    *p = other;
-                    return Err(Error::Invalid(
-                        "that upload preview is no longer current; preview it again".into(),
-                    ));
-                }
-            }
-        };
+        self.refuse_if_busy()?;
+        let plan = self.pending_upload.approve(token)?;
         self.spawn_job("upload", move |v, fs| {
             Box::pin(async move {
                 let r = v.execute_put(plan).await?;
@@ -1187,7 +1239,7 @@ impl Mount {
     }
 
     /// Clean Up preview: what `gc` would remove for good, and (with `repack`) what `defrag`
-    /// would rewrite. The token covers the removal list; the repacking is planned again when it
+    /// would rewrite. The token covers both lists; the repacking is planned again when it
     /// runs, after the removal.
     pub async fn cleanup_plan(
         &self,
@@ -1199,14 +1251,7 @@ impl Mount {
         self.vault
             .run(move |v| {
                 Box::pin(async move {
-                    let gc = v
-                        .plan_gc_with(older_than_days.map(|d| d as i64 * 86_400), false)
-                        .await?;
-                    let defrag = if repack {
-                        Some(v.plan_defrag(DEFRAG_THRESHOLD, None)?)
-                    } else {
-                        None
-                    };
+                    let (gc, defrag, token) = plan_cleanup(v, older_than_days, repack).await?;
                     let repack_json = defrag.as_ref().map(|d| {
                         serde_json::json!({
                             "blobs": d.sources.len(),
@@ -1216,7 +1261,7 @@ impl Mount {
                         })
                     });
                     Ok(serde_json::json!({
-                        "token": plan_token(&gc.changes)?,
+                        "token": token,
                         "empty": gc.changes.is_empty()
                             && defrag.as_ref().is_none_or(|d| d.changes.is_empty()),
                         "summary": gc.changes.summary(),
@@ -1245,11 +1290,9 @@ impl Mount {
         self.refuse_if_staged("cleaning up")?;
         self.spawn_job("cleanup", move |v, fs| {
             Box::pin(async move {
-                let gc = v
-                    .plan_gc_with(older_than_days.map(|d| d as i64 * 86_400), false)
-                    .await?;
-                if plan_token(&gc.changes)? != token {
-                    return Err(Error::Invalid(
+                let (gc, _, now) = plan_cleanup(v, older_than_days, repack).await?;
+                if now != token {
+                    return Err(Error::Stale(
                         "what Clean Up would remove changed since the preview; review it again"
                             .into(),
                     ));
@@ -1357,6 +1400,41 @@ impl Mount {
             .await
     }
 
+    /// Someone shows that they have the vault's recovery words, while the vault is open.
+    pub async fn confirm_kit(&self, words: Zeroizing<String>) -> Result<serde_json::Value> {
+        self.refuse_if_busy()?;
+        self.vault
+            .run(move |v| {
+                Box::pin(async move {
+                    v.confirm_recovery_kit(&words).await?;
+                    Ok(serde_json::json!({ "confirmed": true }))
+                })
+            })
+            .await
+    }
+
+    /// New recovery words, because nobody has the ones of this vault. The answer holds the words:
+    /// it goes to the app over the private socket and is kept nowhere.
+    pub async fn new_kit(&self) -> Result<serde_json::Value> {
+        self.refuse_if_busy()?;
+        self.vault
+            .run(move |v| {
+                Box::pin(async move {
+                    let words = v.new_recovery_kit(true).await?.to_words();
+                    let id = hex::encode(v.vault_id());
+                    let kit = locktight_core::kit::kit_text(&words, &id, crate::fs::now().0);
+                    Ok(serde_json::json!({
+                        "vault_id": id,
+                        "words": words.as_str(),
+                        "kit_text": kit.as_str(),
+                        "version": v.version(),
+                        "kit": v.kit_state(),
+                    }))
+                })
+            })
+            .await
+    }
+
     /// Change this Mac's passphrase after checking the current one.
     pub async fn passwd(&self, current: String, new: String) -> Result<serde_json::Value> {
         self.vault
@@ -1393,9 +1471,9 @@ impl Mount {
         self.vault
             .run(move |v| {
                 Box::pin(async move {
-                    let p = v.plan_repair().await?;
+                    let (p, token) = plan_repair(v).await?;
                     Ok(serde_json::json!({
-                        "token": plan_token(&p.changes)?,
+                        "token": token,
                         "empty": p.is_empty(),
                         "summary": p.changes.summary(),
                         "diff": p.changes.render(200),
@@ -1411,9 +1489,9 @@ impl Mount {
     pub fn repair(self: &Arc<Self>, token: u64) -> Result<serde_json::Value> {
         self.spawn_job("repair", move |v, fs| {
             Box::pin(async move {
-                let plan = v.plan_repair().await?;
-                if plan_token(&plan.changes)? != token {
-                    return Err(Error::Invalid(
+                let (plan, now) = plan_repair(v).await?;
+                if now != token {
+                    return Err(Error::Stale(
                         "what needs repairing changed since the preview; review it again".into(),
                     ));
                 }
@@ -1577,6 +1655,12 @@ impl Mount {
                 Request::Parity { set } => self.parity(set).await?,
                 Request::Name { set } => self.set_name(set).await?,
                 Request::Passwd { current, new } => self.passwd(current, new).await?,
+                Request::ConfirmKit { words } => {
+                    let r = self.confirm_kit(Zeroizing::new(words)).await;
+                    self.refresh_info().await;
+                    r?
+                }
+                Request::NewKit => self.new_kit().await?,
                 Request::ResumePlan => self.resume_plan().await?,
                 Request::Resume { token } => self.resume(token)?,
                 Request::TakeoverPlan => self.takeover_plan().await?,
@@ -1589,6 +1673,10 @@ impl Mount {
                 Request::RepairPlan => self.repair_plan().await?,
                 Request::Repair { token } => self.repair(token)?,
                 Request::KeepIncomplete { path } => self.keep_incomplete(&path)?,
+                Request::ClearNotes => {
+                    self.clear_notes()?;
+                    serde_json::json!({})
+                }
                 Request::Discard { path } => {
                     serde_json::json!({ "discarded": self.discard(path.as_deref())? })
                 }
@@ -1640,16 +1728,24 @@ impl Mount {
                     serde_json::json!({ "pages_freed": freed, "status": self.status() })
                 }
                 Request::Sync => self.sync().await?,
-                Request::Unmount => {
-                    if let Some(j) = self.job_view() {
+                Request::Unmount { now } => {
+                    if now {
+                        // Ending the process is what takes the keys out of memory. Edits that are
+                        // not settled by then are on this Mac and wait for the person.
+                        std::thread::spawn(|| {
+                            std::thread::sleep(control::LOCK_AT_ONCE);
+                            // SAFETY: ends the process at once; nothing runs after it.
+                            unsafe { libc::_exit(LOCKED_AT_ONCE_EXIT) }
+                        });
+                    } else if let Some(j) = self.job_view() {
                         return Err(Error::Invalid(format!(
                             "a {} is running; wait for it (or pause the check) before locking",
                             j.kind
                         )));
                     }
-                    self.unmount(false).await?;
+                    self.unmount(now).await?;
                     self.shutdown.notify_waiters();
-                    serde_json::json!({ "unmounted": true })
+                    serde_json::json!({ "unmounted": true, "pid": std::process::id() })
                 }
             })
         }
@@ -1694,8 +1790,7 @@ pub async fn stage_file_for_test(
             .await
             .map_err(|e| fail("write", e))?;
     }
-    fs.st.lock().unwrap().ov.flush()?;
-    Ok(())
+    fs.settle_all()
 }
 
 pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<MountFs>> {
@@ -1719,9 +1814,11 @@ pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<Moun
     store.set_speed(opts.speed);
     let ov = Overlay::open(&vault_dir.join("stage"))?;
     let mut st = State::new(vault.catalog_copy()?, ov);
+    st.hold_unproven()?;
     st.follow_tags(true)?;
+    // Nobody is looking yet, so what happened is kept until someone does.
     for n in st.reconcile()? {
-        tracing::warn!("{n}");
+        st.ov.add_note(n)?;
     }
     let (uid, gid) = uid_gid();
     let fs = Arc::new(MountFs::new(st, store, uid, gid));

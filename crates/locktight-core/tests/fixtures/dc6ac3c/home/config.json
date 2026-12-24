@@ -1,0 +1,12 @@
+{
+  "default_vault": "245fff3e40a8c3e37b6b173f13b58936",
+  "vaults": {
+    "245fff3e40a8c3e37b6b173f13b58936": {
+      "backend": {
+        "type": "local",
+        "path": "drive"
+      },
+      "created_at": 1798079374
+    }
+  }
+}

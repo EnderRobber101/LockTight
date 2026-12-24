@@ -54,9 +54,9 @@ public enum SleepLock: String, CaseIterable, Identifiable, Sendable {
     public var explanation: String {
         switch self {
         case .now:
-            return "The vault's keys are out of memory before the Mac sleeps. A running upload stops and starts over after you unlock; nothing half-uploaded gets into the vault."
+            return "macOS waits up to 15 seconds while LockTight locks. A running upload stops and starts over after you unlock; nothing half-uploaded gets into the vault. If LockTight cannot confirm the lock in that time, it says so and tries again when the Mac wakes."
         case .afterJob:
-            return "If an upload, check or repair is running or paused, the vault stays unlocked while the Mac sleeps. It locks when the job ends after waking up."
+            return "If an upload, check or repair is running or paused, the vault stays unlocked while the Mac sleeps, and its keys stay in memory. It locks when the job ends after waking up. Without a job it locks before the Mac sleeps."
         case .never:
             return "Only the timer above and the Lock button lock the vault."
         }

@@ -35,6 +35,7 @@ use crate::format::{BlobBuilder, Geometry, UploadChunk};
 use crate::home::{Home, write_atomic};
 use crate::names::{Names, ObjectName, object_name};
 use crate::progress::Progress;
+use crate::stable::freeze_for;
 use db::{BlobRec, FileRec, IndexDb, PieceRec, RunCommit, VersionRow};
 use key::BackupKey;
 use rayon::prelude::*;
@@ -664,6 +665,12 @@ fn scan(
 // ------------------------------------------------------------------------------------ writer
 
 /// Pieces compressed at once.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Backend(e.to_string()))
+}
+
 fn batch_len() -> usize {
     rayon::current_num_threads().clamp(1, 4)
 }
@@ -707,14 +714,6 @@ struct Writer {
     stored_bytes: u64,
     /// Folder for clones of files being read (see `stable`).
     clones: PathBuf,
-}
-
-/// How reading one source file ended.
-enum ReadEnd {
-    Done,
-    /// It changed while it was being read. Pieces already queued for it are never referenced.
-    Changed,
-    Failed(String),
 }
 
 impl Writer {
@@ -884,100 +883,75 @@ impl Writer {
         Ok(failed)
     }
 
-    /// Queue the contents of one file, named `path` and read from `from`, and record where they
-    /// go. Its record is only changed if it was read whole and held still meanwhile.
+    /// Queue the contents of one file, as it was at one moment, and record where they go. Returns
+    /// why it was left out, if so: then nothing of it was queued (see `stable`), and its record is
+    /// as it was.
     async fn write_file(
         &mut self,
         rec: &mut FileRec,
         path: &Path,
-        from: &Path,
         cur: &mut Option<RawPiece>,
         batch: &mut Vec<RawPiece>,
-    ) -> Result<ReadEnd> {
+    ) -> Result<Option<String>> {
         let piece_size = self.params.piece_size;
-        let opened = std::fs::File::open(from).and_then(|f| Ok((crate::stable::Stamp::of(&f)?, f)));
-        let (before, mut f) = match opened {
-            Ok(v) => v,
-            Err(e) => return Ok(ReadEnd::Failed(e.to_string())),
-        };
-        let unchanged =
-            |f: &std::fs::File| crate::stable::Stamp::of(f).is_ok_and(|s| s.same_contents(&before));
         let compressible = !stored_as_is(path);
-        let mut h = Sha512::new();
+        let frozen = {
+            let (path, clones) = (path.to_path_buf(), self.clones.clone());
+            let (rt, progress) = (tokio::runtime::Handle::current(), self.progress.clone());
+            blocking(move || freeze_for(&rt, &progress, &path, Some(&clones), piece_size, None))
+                .await??
+        };
+        let mut f = match frozen {
+            Ok(f) => f,
+            Err(why) => return Ok(Some(why)),
+        };
+        let (size, stamp, mut sha) = (f.size, f.stamp, f.sha512);
         let mut ext = Vec::new();
-        let mut total = 0u64;
-        if rec.size < piece_size as u64 {
-            let mut buf = Vec::with_capacity(rec.size as usize);
-            if let Err(e) = f.read_to_end(&mut buf) {
-                return Ok(ReadEnd::Failed(e.to_string()));
+        if size < piece_size as u64 {
+            // It shares a piece with other small files.
+            let buf = f.next_piece()?.map(|(b, _)| b).unwrap_or_default();
+            if cur
+                .as_ref()
+                .is_some_and(|c| c.raw.len() + buf.len() > piece_size)
+            {
+                batch.push(cur.take().unwrap());
             }
-            if !unchanged(&f) {
-                return Ok(ReadEnd::Changed);
-            }
-            if buf.len() < piece_size {
-                if cur
-                    .as_ref()
-                    .is_some_and(|c| c.raw.len() + buf.len() > piece_size)
-                {
-                    batch.push(cur.take().unwrap());
-                }
-                if !buf.is_empty() {
-                    let c = cur.get_or_insert_with(|| {
-                        self.next_piece += 1;
-                        RawPiece {
-                            id: self.next_piece - 1,
-                            raw: Vec::new(),
-                            compressible: false,
-                        }
-                    });
-                    ext.push((c.id, c.raw.len() as u64, buf.len() as u64));
-                    c.compressible |= compressible;
-                    c.raw.extend_from_slice(&buf);
-                }
-            } else {
-                // It grew past a piece since the scan: store it in piece-sized slices.
-                for part in buf.chunks(piece_size) {
+            if !buf.is_empty() {
+                let c = cur.get_or_insert_with(|| {
                     self.next_piece += 1;
-                    ext.push((self.next_piece - 1, 0, part.len() as u64));
-                    batch.push(RawPiece {
+                    RawPiece {
                         id: self.next_piece - 1,
-                        raw: part.to_vec(),
-                        compressible,
-                    });
-                }
+                        raw: Vec::new(),
+                        compressible: false,
+                    }
+                });
+                ext.push((c.id, c.raw.len() as u64, buf.len() as u64));
+                c.compressible |= compressible;
+                c.raw.extend_from_slice(&buf);
             }
-            h.update(&buf);
-            total = buf.len() as u64;
-            Progress::add(&self.progress.bytes_read, total);
+            sha = sha.or_else(|| Some(sha512(&buf)));
+            Progress::add(&self.progress.bytes_read, size);
         } else {
             if let Some(c) = cur.take() {
                 batch.push(c);
             }
             loop {
-                let mut buf = vec![0u8; piece_size];
-                let mut n = 0;
-                while n < piece_size {
-                    match f.read(&mut buf[n..]) {
-                        Ok(0) => break,
-                        Ok(k) => n += k,
-                        Err(e) => {
-                            Progress::sub(&self.progress.bytes_read, total);
-                            return Ok(ReadEnd::Failed(e.to_string()));
-                        }
-                    }
-                }
-                if n == 0 {
+                let (back, piece) = blocking(move || {
+                    let p = f.next_piece();
+                    (f, p)
+                })
+                .await?;
+                f = back;
+                let Some((raw, _)) = piece? else {
                     break;
-                }
-                buf.truncate(n);
-                h.update(&buf);
-                total += n as u64;
-                Progress::add(&self.progress.bytes_read, n as u64);
+                };
+                sha = sha.or_else(|| Some(sha512(&raw)));
+                Progress::add(&self.progress.bytes_read, raw.len() as u64);
                 self.next_piece += 1;
-                ext.push((self.next_piece - 1, 0, n as u64));
+                ext.push((self.next_piece - 1, 0, raw.len() as u64));
                 batch.push(RawPiece {
                     id: self.next_piece - 1,
-                    raw: buf,
+                    raw,
                     compressible,
                 });
                 if batch.len() >= batch_len() {
@@ -985,17 +959,13 @@ impl Writer {
                     self.compress_batch(b).await?;
                 }
             }
-            if !unchanged(&f) {
-                Progress::sub(&self.progress.bytes_read, total);
-                return Ok(ReadEnd::Changed);
-            }
         }
-        rec.size = total;
-        rec.mtime_ns = before.mtime_ns();
-        rec.mode = before.mode() & 0o7777;
-        rec.sha512 = hex::encode(h.finalize());
+        rec.size = size;
+        rec.mtime_ns = stamp.mtime_ns();
+        rec.mode = stamp.mode() & 0o7777;
+        rec.sha512 = hex::encode(sha.expect("every file has a first piece"));
         rec.ext = ext;
-        Ok(ReadEnd::Done)
+        Ok(None)
     }
 
     /// Read `todo` (indices into `files`) from this Mac and store them. Updates each entry's
@@ -1011,34 +981,12 @@ impl Writer {
         let mut cur: Option<RawPiece> = None;
         let mut batch: Vec<RawPiece> = Vec::new();
         for &i in todo {
-            let path = &abs[i];
-            let big = files[i].size >= crate::stable::CLONE_FIRST;
-            let mut end = ReadEnd::Changed;
-            for attempt in 0..2 {
-                let clone = if big || attempt == 1 {
-                    crate::stable::clone_of(path, &self.clones)
-                } else {
-                    None
-                };
-                if let Some(c) = &clone {
-                    end = self
-                        .write_file(&mut files[i], path, c.path(), &mut cur, &mut batch)
-                        .await?;
-                    if matches!(end, ReadEnd::Done) {
-                        break;
-                    }
-                }
-                end = self
-                    .write_file(&mut files[i], path, path, &mut cur, &mut batch)
-                    .await?;
-                if !matches!(end, ReadEnd::Changed) {
-                    break;
-                }
-            }
-            match end {
-                ReadEnd::Done => Progress::add(&self.progress.files_done, 1),
-                ReadEnd::Changed => failed.push((i, crate::stable::KEPT_CHANGING.into())),
-                ReadEnd::Failed(e) => failed.push((i, e)),
+            match self
+                .write_file(&mut files[i], &abs[i], &mut cur, &mut batch)
+                .await?
+            {
+                None => Progress::add(&self.progress.files_done, 1),
+                Some(why) => failed.push((i, why)),
             }
             if batch.len() >= batch_len {
                 let b = std::mem::take(&mut batch);

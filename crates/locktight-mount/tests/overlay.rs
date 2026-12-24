@@ -102,7 +102,7 @@ async fn fixture() -> Fx {
     let drive = root.join("drive");
     let home = Home::new(root.join("home")).unwrap();
     let backend: DynBackend = Arc::new(LocalBackend::new(&drive));
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -116,7 +116,7 @@ async fn fixture() -> Fx {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let src = root.join("src");
     let mut files = BTreeMap::new();
     let mut add = |p: &str, data: Vec<u8>| {
@@ -458,7 +458,8 @@ async fn staged_writes_survive_a_restart_and_can_be_discarded() {
     fs.op_rename(docs, &n("a.txt"), 1, &n("a-moved.txt"))
         .await
         .unwrap();
-    drop(fs); // no flush: sizes come back from the staged data files
+    fs.settle_all().unwrap(); // as when the mount ends
+    drop(fs);
 
     let fs = build_fs(&mut fx.v, &opts(&fx.root, false)).await.unwrap();
     let id = ino(&fs, "/docs/draft.txt").await.unwrap();

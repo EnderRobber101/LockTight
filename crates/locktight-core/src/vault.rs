@@ -91,12 +91,16 @@ pub(crate) struct LocalState {
     /// read-only until it is made the vault's writer (`Vault::take_over_writer`).
     #[serde(default)]
     pub(crate) new_install: bool,
-    /// Set from the creation of the vault until the recovery kit is confirmed
-    /// (`Vault::confirm_recovery_kit`). The vault takes no files before that.
+    /// The vault and the recovery kit that someone has shown to have, on this Mac
+    /// (`Vault::confirm_recovery_kit`). The vault takes no files without it. A record that is
+    /// lost, damaged or from a version that did not write this proves nothing.
+    #[serde(default)]
+    pub(crate) kit_confirmed: Option<String>,
+    /// Set when the vault is created, until its kit is confirmed: its setup is not finished.
     #[serde(default)]
     pub(crate) kit_pending: bool,
-    /// Names of the settings files of recovery kits that were replaced before they were
-    /// confirmed, noted before the replacement starts, until those files are in the trash.
+    /// Names of the settings files of recovery kits that are being replaced, noted before the
+    /// replacement starts. They go to the trash once a kit is confirmed.
     #[serde(default)]
     pub(crate) old_configs: Vec<String>,
 }
@@ -583,6 +587,8 @@ impl Vault {
         catalog.meta_set("snapshot_version", "0")?;
         let mut v = Vault::assemble(home, dir.clone(), config, keys, catalog, backend, settings)?;
         v.state.config_sha512 = Some(config_sha512);
+        // The words just opened the vault from what is on storage.
+        v.state.kit_confirmed = Some(crate::kit::kit_of(&v.config));
         v.state.new_install = true;
         v.save_state()?;
         let synced = match v.sync_down(false).await {
@@ -750,9 +756,14 @@ impl Vault {
     }
 
     pub(crate) async fn begin_write_checked(&mut self, allow_pending: bool) -> Result<()> {
-        if self.state.kit_pending && !self.setting_up {
+        if self.kit_pending() && !self.setting_up {
             return Err(Error::KitPending);
         }
+        self.begin_write_without_kit(allow_pending).await
+    }
+
+    /// The same for work that adds no files, and that must not wait for the recovery kit.
+    pub(crate) async fn begin_write_without_kit(&mut self, allow_pending: bool) -> Result<()> {
         self.acquire_lease().await?;
         if let SyncOutcome::LocalAheadReadOnly(v) = self.sync_down(false).await?
             && !allow_pending
@@ -1432,6 +1443,8 @@ impl Vault {
             let old = self.version();
             let v = old + 1;
             self.catalog.meta_set("snapshot_version", &v.to_string())?;
+            self.catalog
+                .meta_set(crate::catalog::UIDS_THROUGH, &v.to_string())?;
             // A random id per commit lets sync_down tell "Drive has my v{n}" from "another Mac
             // published its own v{n} while mine was never uploaded".
             let mut cid = [0u8; 16];

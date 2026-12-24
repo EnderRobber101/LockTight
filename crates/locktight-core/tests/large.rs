@@ -72,7 +72,7 @@ async fn production_blobs_with_a_650mb_file() {
         lease_settle: Duration::ZERO,
         ..Default::default()
     };
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -86,7 +86,7 @@ async fn production_blobs_with_a_650mb_file() {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
 
     let t = Instant::now();
     let plan = v.plan_put(std::slice::from_ref(&src), "/").unwrap();

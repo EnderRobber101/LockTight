@@ -40,7 +40,7 @@ final class IntegrationTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.2)
         }
         for d in daemons where d.isRunning {
-            d.terminate()
+            d.endNow()
         }
         if let root, Self.mounted(root.appendingPathComponent("mnt")) {
             let p = Process()
@@ -98,7 +98,8 @@ final class IntegrationTests: XCTestCase {
         let pass = ["PASSPHRASE": "Correct-Horse-Battery!"]
         let drive = root.appendingPathComponent("drive")
         let v = try await cli.json(InitReply.self, ["init", "--backend", "local:\(drive.path)", "--blob-size", "1MiB",
-                                                    "--kdf-memory-mib", "8", "--no-kit-check"],
+                                                    "--kdf-memory-mib", "8",
+                                                    "--save-kit", root.appendingPathComponent("kit.txt").path],
                                    secrets: ["NEW_PASSPHRASE": "Correct-Horse-Battery!"]).vaultId
         try await cli.check(["put", #filePath, "-y"], vault: v, secrets: pass)
         let listed = try await cli.run(["inspect"], vault: v, secrets: pass)
@@ -123,6 +124,70 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(String(decoding: opened.stdout, as: UTF8.self).contains("IntegrationTests.swift"))
     }
 
+    /// The Mac goes to sleep. Whatever the vault's process is doing, "locked" means that it has
+    /// ended, within the time that macOS waits.
+    func testLockAtOnce() async throws {
+        let pass = ["PASSPHRASE": "Correct-Horse-Battery!"]
+        let v = try await cli.json(InitReply.self, ["init", "--backend", "local:\(root.appendingPathComponent("drive").path)",
+                                                    "--blob-size", "1MiB", "--kdf-memory-mib", "8",
+                                                    "--save-kit", root.appendingPathComponent("kit.txt").path],
+                                   secrets: ["NEW_PASSPHRASE": "Correct-Horse-Battery!"]).vaultId
+        try await cli.check(["put", cli.binary.path, "-y"], vault: v, secrets: pass)
+        let mnt = root.appendingPathComponent("mnt")
+
+        // In the middle of a job: an ordinary lock is refused, and this one is not.
+        do {
+            let (d, events) = try startDaemon(secrets: pass, vault: v)
+            guard case .mounted(_, let socket, let pid) = try await events.next() else { return XCTFail("not mounted") }
+            let ctl = ControlClient(socketPath: socket)
+            try await ctl.send(.checkStart(maxRate: 100_000))
+            let running = try await ctl.send(.status, as: MountStatus.self).job?.kind
+            XCTAssertEqual(running, "check")
+            do {
+                try await ctl.send(.unmount())
+                XCTFail("an ordinary lock went through during a check")
+            } catch {}
+            let start = Date()
+            XCTAssertTrue(d.lockAtOnce(socketPath: socket, within: 15))
+            XCTAssertLessThan(-start.timeIntervalSinceNow, 15)
+            XCTAssertNil(VaultProcess(pid: pid))
+            XCTAssertFalse(Self.mounted(mnt))
+        }
+
+        // Its process hangs: it is ended, and the next unlock works.
+        do {
+            let (d, events) = try startDaemon(secrets: pass, vault: v)
+            guard case .mounted(_, let socket, let pid) = try await events.next() else { return XCTFail("not mounted") }
+            kill(pid, SIGSTOP)
+            XCTAssertTrue(d.lockAtOnce(socketPath: socket, within: 4))
+            XCTAssertNil(VaultProcess(pid: pid))
+            guard case .exited(let status, _) = try await events.next() else { return XCTFail("no exit reported") }
+            XCTAssertEqual(status, MountDaemon.endedToLockStatus)
+        }
+
+        // While it is still being unlocked there is no socket to ask.
+        do {
+            let (d, _) = try startDaemon(secrets: pass, vault: v)
+            XCTAssertTrue(d.lockAtOnce(socketPath: nil, within: 15))
+            XCTAssertNil(VaultProcess(pid: d.pid))
+            XCTAssertFalse(Self.mounted(mnt))
+        }
+
+        // One that LockTight did not start is asked, and not ended. If it hangs, the answer is no.
+        do {
+            let (d, events) = try startDaemon(secrets: pass, vault: v)
+            guard case .mounted(_, let socket, let pid) = try await events.next(),
+                  let process = VaultProcess(pid: pid) else { return XCTFail("not mounted") }
+            kill(pid, SIGSTOP)
+            XCTAssertFalse(VaultLock.atOnce(socketPath: socket, process: process, within: 1))
+            XCTAssertTrue(process.isRunning)
+            kill(pid, SIGCONT)
+            // The app asks again when the Mac wakes.
+            XCTAssertTrue(VaultLock.atOnce(socketPath: socket, process: process, within: 14))
+            XCTAssertFalse(d.isRunning)
+        }
+    }
+
     func testAppFlowEndToEnd() async throws {
         // 1. Create a vault the way the setup screen does.
         let initArgs = ["init", "--name=-Family photos", "--backend", "local:\(root.appendingPathComponent("drive").path)",
@@ -137,14 +202,14 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(vaults.first?.title, "-Family photos")
 
         // The vault takes no files until the recovery kit is confirmed.
-        XCTAssertEqual(vaults.first?.kitPending, true)
+        XCTAssertEqual(vaults.first?.kit, .unfinished)
         let early = try await cli.run(["put", #filePath, "-y"], vault: created.vaultId,
                                       secrets: ["PASSPHRASE": "Correct-Horse-Battery!"])
         XCTAssertEqual(early.status, 5)
         try await cli.check(["kit", "confirm"], vault: created.vaultId,
                             secrets: ["PASSPHRASE": "Correct-Horse-Battery!", "RECOVERY_WORDS": created.words])
         let ready = try await cli.json(VaultsReply.self, ["vaults"]).vaults
-        XCTAssertEqual(ready.first?.kitPending, false)
+        XCTAssertEqual(ready.first?.kit, .confirmed)
 
         // 2. A wrong passphrase fails before mounting, with the CLI's message.
         do {
@@ -202,7 +267,7 @@ final class IntegrationTests: XCTestCase {
             try await ctl.send(.upload(token: plan.token &+ 1))
             XCTFail("a stale token must be refused")
         } catch LTError.control(let m) {
-            XCTAssertTrue(m.contains("no longer current"), m)
+            XCTAssertTrue(m.contains("not the newest preview"), m)
         }
         try await ctl.send(.upload(token: plan.token))
         let up = try await waitForJob(ctl, kind: "upload")

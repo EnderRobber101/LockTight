@@ -86,7 +86,8 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
 - full parity groups of 40 production-size blobs;
 - Touch ID with a real fingerprint.
 
-The mount smoke test passed on 2026-12-23 with the fixes of the second review. The dropped-connection
+The mount smoke test passed on 2026-12-23 with the fixes of the second review, and again with those of the
+third (owner's runs). The dropped-connection
 test on the real Google Drive passed on the same day with the build before that review. A Mac that
 really falls asleep during an upload has not been tried.
 

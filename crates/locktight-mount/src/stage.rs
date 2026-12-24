@@ -6,13 +6,18 @@
 //! Staged file contents live in `data/<key>` on the SSD. Every change is written to `stage.db`
 //! before the NFS reply goes out, so staged work survives a crash or restart of LockTight.
 //!
-//! A crash of the whole Mac can still lose what was not on the disk for good. So a row whose
-//! contents changed is marked first (`unsynced`), and the mark goes away once the contents and the
-//! row are on the disk ([`Overlay::settled`]). When the overlay is opened, a marked row from before
-//! the last start of the Mac, and any row whose contents are missing or too short, is *incomplete*:
-//! it is shown as such, cannot be read, and is never uploaded, until the person keeps what is
-//! there, discards the edit, or saves the file again. Only creating or truncating a file makes it
-//! empty; missing contents never do.
+//! A crash can still lose what was not on the disk for good. So a row whose contents changed is
+//! marked first (`unsynced`), and the mark goes away once the contents and the row are on the disk
+//! ([`Overlay::settled`]). A row without the mark therefore says exactly how long its contents are.
+//! When the overlay is opened, whatever does not agree with that is *held*: a row that still has
+//! the mark (LockTight or the Mac stopped in the middle), and one whose contents are missing or
+//! have another length. It is shown as incomplete, cannot be read, and is never uploaded, until
+//! the person keeps what is there, discards the edit, or saves the file again. An empty file is
+//! one that was emptied and settled; missing contents never make one.
+//!
+//! Rows made by a version that kept no identities are held too ([`HELD_UPGRADE`], see
+//! `State::hold_unproven`). Their contents are fine and can be read. What is in a held folder is
+//! held with it.
 //!
 //! macOS clutter (`.DS_Store` and the like) is kept as local-only rows: Finder can read back what
 //! it wrote, but it is never uploaded. So are the `._name` companion files in which macOS keeps
@@ -94,8 +99,10 @@ pub struct Overlay {
     tag_base: HashMap<u64, Attrs>,
     /// Files whose newest contents may not be on the disk for good yet.
     unsynced: BTreeSet<u64>,
-    /// Files whose contents went missing, and why. Never uploaded.
+    /// Items that are held back, and why. Never uploaded.
     incomplete: BTreeMap<u64, String>,
+    /// What happened to staged changes that the person did not do, until they have seen it.
+    notes: Vec<String>,
     /// The lasting identity of the catalog items that rows stand for or sit in. An item's number
     /// alone can be given to another one after a purge.
     base_uid: HashMap<u64, i64>,
@@ -107,6 +114,10 @@ pub struct Overlay {
 pub const LOST_MISSING: &str = "its contents are no longer on this Mac";
 pub const LOST_SHORT: &str = "part of its contents is no longer on this Mac";
 pub const LOST_CRASH: &str = "the Mac stopped before the newest changes were safely on its disk";
+pub const LOST_STOPPED: &str = "LockTight stopped before the newest changes were safely saved";
+/// Not incomplete: only what it belongs to is in doubt. The app knows it by "older version".
+pub const HELD_UPGRADE: &str = "it was edited with an older version of LockTight, which did not \
+                                record exactly which item in the vault it belongs to";
 
 /// Changes with every start of the Mac, but not when only LockTight restarts.
 fn boot_id() -> String {
@@ -158,6 +169,7 @@ impl Overlay {
              CREATE TABLE IF NOT EXISTS unsynced (key INTEGER PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS incomplete (key INTEGER PRIMARY KEY, why TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS base_uid (key INTEGER PRIMARY KEY, uid INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS notes (n INTEGER PRIMARY KEY, text TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS boot (id TEXT NOT NULL);",
         )?;
         let mut ov = Overlay {
@@ -173,6 +185,7 @@ impl Overlay {
             tag_base: HashMap::new(),
             unsynced: BTreeSet::new(),
             incomplete: BTreeMap::new(),
+            notes: Vec::new(),
             base_uid: HashMap::new(),
             generation: 0,
         };
@@ -184,6 +197,10 @@ impl Overlay {
             let mut st = ov.db.prepare("SELECT key, why FROM incomplete")?;
             ov.incomplete = st
                 .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov.db.prepare("SELECT text FROM notes ORDER BY n")?;
+            ov.notes = st
+                .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut st = ov.db.prepare("SELECT key, uid FROM base_uid")?;
             ov.base_uid = st
@@ -247,20 +264,21 @@ impl Overlay {
         ov.clock = meta("clock")?;
         let mut lost = Vec::new();
         for mut r in loaded {
-            if r.staged && !r.deleted && !ov.incomplete.contains_key(&r.key) {
-                // Only the size is taken from the disk, and only for a file that was being written
-                // when LockTight ended (sizes are recorded a little later, see `touch`).
+            if r.staged && !r.deleted && ov.unreadable(r.key).is_none() {
                 let unsynced = ov.unsynced.contains(&r.key);
                 match std::fs::symlink_metadata(ov.data_path(r.key)) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         lost.push((r.key, LOST_MISSING.to_string()));
                     }
                     Err(e) => lost.push((r.key, format!("its contents cannot be read ({e})"))),
+                    // Finder's own files: nothing is lost with them, and they are never uploaded.
+                    Ok(m) if r.local_only && (unsynced || m.len() >= r.size) => r.size = m.len(),
+                    Ok(m) if m.len() < r.size => lost.push((r.key, LOST_SHORT.into())),
                     Ok(_) if unsynced && restarted => lost.push((r.key, LOST_CRASH.into())),
-                    Ok(m) if m.len() < r.size && !unsynced => {
-                        lost.push((r.key, LOST_SHORT.into()));
+                    Ok(m) if unsynced || m.len() > r.size => {
+                        lost.push((r.key, LOST_STOPPED.into()));
                     }
-                    Ok(m) => r.size = m.len(),
+                    Ok(_) => {}
                 }
             }
             ov.next = ov.next.max(r.key + 1);
@@ -277,6 +295,7 @@ impl Overlay {
                 ov.set_incomplete(key, why)?;
             }
         }
+        ov.remove_spare_names()?;
         if last_boot.as_deref() != Some(boot) {
             ov.db.execute_batch("BEGIN; DELETE FROM boot;")?;
             ov.db.execute("INSERT INTO boot (id) VALUES (?1)", [boot])?;
@@ -285,9 +304,49 @@ impl Overlay {
         Ok(ov)
     }
 
-    /// Files whose contents went missing, and why.
+    /// [`Overlay::rekey`] gives contents a second name for a moment. When it was cut off, one of
+    /// the two has no row.
+    fn remove_spare_names(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for f in std::fs::read_dir(self.dir.join("data"))? {
+            let f = f?;
+            let key = f.file_name().to_str().and_then(|n| n.parse::<u64>().ok());
+            let used = key.is_some_and(|k| self.rows.get(&k).is_some_and(|r| r.staged));
+            if !used && f.metadata().is_ok_and(|m| m.is_file() && m.nlink() > 1) {
+                std::fs::remove_file(f.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Items that are held back, and why.
     pub fn incomplete(&self) -> &BTreeMap<u64, String> {
         &self.incomplete
+    }
+
+    /// Why the contents of `key` cannot be used, if so. (Not every held file is broken.)
+    pub fn unreadable(&self, key: u64) -> Option<&str> {
+        let why = self.incomplete.get(&key)?;
+        (why != HELD_UPGRADE).then_some(why.as_str())
+    }
+
+    /// What happened to staged changes that the person did not do.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    pub fn add_note(&mut self, text: String) -> Result<()> {
+        self.db
+            .execute("INSERT INTO notes (text) VALUES (?1)", [&text])?;
+        self.notes.push(text);
+        Ok(())
+    }
+
+    /// The person has seen them.
+    pub fn clear_notes(&mut self) -> Result<()> {
+        self.db.execute("DELETE FROM notes", [])?;
+        self.notes.clear();
+        Ok(())
     }
 
     pub fn set_incomplete(&mut self, key: u64, why: String) -> Result<()> {
@@ -300,7 +359,7 @@ impl Overlay {
         Ok(())
     }
 
-    /// The file's contents were replaced as a whole, or the person keeps what is there.
+    /// The file's contents were replaced as a whole, or the person keeps it as it is.
     pub fn clear_incomplete(&mut self, key: u64) -> Result<()> {
         if self.incomplete.remove(&key).is_some() {
             self.db
@@ -315,7 +374,7 @@ impl Overlay {
     pub fn check_contents(&mut self) -> Result<()> {
         let mut lost = Vec::new();
         for r in self.rows.values() {
-            if !r.staged || r.deleted || self.incomplete.contains_key(&r.key) {
+            if !r.staged || r.deleted || self.unreadable(r.key).is_some() {
                 continue;
             }
             match std::fs::symlink_metadata(self.data_path(r.key)) {
@@ -341,18 +400,32 @@ impl Overlay {
         Ok(())
     }
 
-    /// Call it before a file's contents change: until they are on the disk for good, a crash of
-    /// the Mac makes the file incomplete.
+    /// Call it before a file's contents change: until they are on the disk for good, a crash
+    /// makes the file incomplete.
     pub fn will_change(&mut self, key: u64) -> Result<()> {
-        if self.unsynced.insert(key)
-            && let Err(e) = self.db.execute(
-                "INSERT OR IGNORE INTO unsynced (key) VALUES (?1)",
-                [key as i64],
-            )
-        {
-            self.unsynced.remove(&key);
-            return Err(e.into());
+        if self.unsynced.contains(&key) {
+            return Ok(());
         }
+        // Contents that were safe must not change on the disk before the mark is there for good.
+        // For a new file its row comes after the mark, and the two reach the disk in that order.
+        let safe = self
+            .rows
+            .get(&key)
+            .is_some_and(|r| r.staged && !r.local_only);
+        if safe {
+            self.db
+                .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=1")?;
+        }
+        let marked = self.db.execute(
+            "INSERT OR IGNORE INTO unsynced (key) VALUES (?1)",
+            [key as i64],
+        );
+        if safe {
+            self.db
+                .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=0")?;
+        }
+        marked?;
+        self.unsynced.insert(key);
         Ok(())
     }
 
@@ -363,7 +436,8 @@ impl Overlay {
 
     /// The contents of these files, as of the given versions, are on their way to the disk
     /// (`fsync`): record that together with the rows, and wait until all of it is there for good.
-    /// A file that changed again keeps its mark.
+    /// A file that changed again keeps its mark. Don't call it while a write is under way: that
+    /// one has not said yet that it changed the file.
     pub fn settled(&mut self, files: &[(u64, u64)]) -> Result<()> {
         // Off again below: only here must a reply wait for the disk.
         self.db
@@ -606,8 +680,9 @@ impl Overlay {
         Ok(v)
     }
 
-    /// Record a write: new size and time, in memory only (persisted by `flush`; after a crash
-    /// the data file's length is used). Bumps the version so a running commit keeps the row.
+    /// Record a write: new size and time, in memory only (persisted by `flush`; until the file is
+    /// settled, `unsynced` says that the row may be behind). Bumps the version so a running commit
+    /// keeps the row.
     pub fn touch(&mut self, key: u64, size: u64, mtime: (i64, u32)) {
         if let Some(r) = self.rows.get_mut(&key) {
             self.clock += 1;
@@ -680,41 +755,98 @@ impl Overlay {
         Ok(old)
     }
 
-    /// Give a row a new key (after a commit turned it into catalog node `new`).
+    /// Give a row a new key (after a commit turned it into catalog node `new`), and its contents
+    /// the name that goes with it. Wherever this is cut off, one of the two keys has everything.
+    /// Don't call it while a write is under way.
     pub fn rekey(&mut self, old: u64, new: u64) -> Result<()> {
         if old == new {
             return Ok(());
         }
-        let why = self.incomplete.get(&old).cloned();
-        let Some(mut r) = self.remove(old, true)? else {
+        let Some(row) = self.rows.get(&old).cloned() else {
             return Ok(());
         };
-        if r.staged {
-            self.will_change(new)?;
-            match std::fs::rename(self.data_path(old), self.data_path(new)) {
+        let why = self.incomplete.get(&old).cloned();
+        let (from, to) = (self.data_path(old), self.data_path(new));
+        if row.staged {
+            let _ = std::fs::remove_file(&to);
+            match std::fs::hard_link(&from, &to) {
                 Ok(()) => {}
-                // An incomplete file may have nothing left to rename.
+                // An incomplete file may have nothing left.
                 Err(e) if why.is_some() && e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        r.key = new;
-        self.store(r, false)?;
-        if let Some(why) = why {
-            self.set_incomplete(new, why)?;
+        let mut moved = row.clone();
+        moved.key = new;
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        let done = (|| -> Result<()> {
+            for table in ["rows", "tag_base", "incomplete", "unsynced"] {
+                self.db
+                    .execute(&format!("DELETE FROM {table} WHERE key = ?1"), [old as i64])?;
+            }
+            self.persist(&moved)?;
+            if row.staged {
+                // The new name is not on the disk for good yet.
+                self.db.execute(
+                    "INSERT OR IGNORE INTO unsynced (key) VALUES (?1)",
+                    [new as i64],
+                )?;
+            }
+            if let Some(why) = &why {
+                self.db.execute(
+                    "INSERT OR REPLACE INTO incomplete (key, why) VALUES (?1, ?2)",
+                    params![new as i64, why],
+                )?;
+            }
+            self.db.execute(
+                "UPDATE rows SET parent = ?2 WHERE parent = ?1",
+                [old as i64, new as i64],
+            )?;
+            Ok(())
+        })();
+        let done = done.and_then(|()| Ok(self.db.execute_batch("COMMIT")?));
+        if let Err(e) = done {
+            let _ = self.db.execute_batch("ROLLBACK");
+            if row.staged {
+                let _ = std::fs::remove_file(&to);
+            }
+            return Err(e);
         }
-        self.reparent(old, new)
+        if row.staged {
+            let _ = std::fs::remove_file(&from);
+            self.unsynced.insert(new);
+        }
+        self.unsynced.remove(&old);
+        self.dirty.remove(&old);
+        self.tag_base.remove(&old);
+        self.incomplete.remove(&old);
+        if let Some(why) = why {
+            self.incomplete.insert(new, why);
+        }
+        self.rows.remove(&old);
+        self.unindex(&row);
+        self.index(&moved);
+        self.rows.insert(new, moved);
+        let inside: Vec<u64> = self.children_of(old);
+        for k in inside {
+            let mut r = self.rows[&k].clone();
+            self.unindex(&r);
+            r.parent = new;
+            self.index(&r);
+            self.rows.insert(k, r);
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    fn children_of(&self, parent: u64) -> Vec<u64> {
+        let inside = self.rows.values().filter(|r| r.parent == parent);
+        inside.map(|r| r.key).collect()
     }
 
     /// Point rows whose parent is `old` at `new`.
     pub fn reparent(&mut self, old: u64, new: u64) -> Result<()> {
-        let keys: Vec<u64> = self
-            .rows
-            .values()
-            .filter(|r| r.parent == old)
-            .map(|r| r.key)
-            .collect();
-        for k in keys {
+        for k in self.children_of(old) {
             let mut r = self.rows[&k].clone();
             r.parent = new;
             self.store(r, false)?;
@@ -829,25 +961,108 @@ mod tests {
         }
     }
 
+    /// Whatever became of the contents of an edit that was cut off, it is held, and the vault's
+    /// version is not replaced by what is left.
     #[test]
-    fn a_crash_of_the_mac_is_told_from_a_crash_of_locktight() {
+    fn an_edit_that_was_cut_off_is_held_after_every_restart() {
+        for (boot, why) in [("a", LOST_STOPPED), ("b", LOST_CRASH)] {
+            let d = tempfile::tempdir().unwrap();
+            let mut ov = Overlay::open_since(d.path(), "a").unwrap();
+            let safe = staged(&mut ov, "safe", b"on disk");
+            let empty = staged(&mut ov, "empty", b"");
+            let longer = staged(&mut ov, "longer", b"on disk");
+            for k in [safe, empty, longer] {
+                settle(&mut ov, k);
+            }
+            let whole = staged(&mut ov, "whole", b"written");
+            let more = staged(&mut ov, "more", b"written");
+            let short = staged(&mut ov, "short", b"written");
+            let zero = staged(&mut ov, "zero", b"written");
+            let gone = staged(&mut ov, "gone", b"written");
+            // Emptied by an app that did not get to write the new contents.
+            let emptied = staged(&mut ov, "emptied", b"");
+            // Written further, and the size not recorded yet.
+            for k in [more, longer] {
+                std::fs::write(ov.data_path(k), b"written more").unwrap();
+            }
+            std::fs::write(ov.data_path(short), b"wri").unwrap();
+            std::fs::write(ov.data_path(zero), b"").unwrap();
+            std::fs::remove_file(ov.data_path(gone)).unwrap();
+            drop(ov);
+            for _ in 0..2 {
+                let ov = Overlay::open_since(d.path(), boot).unwrap();
+                let held = |k| ov.incomplete().get(&k).map(String::as_str);
+                assert_eq!((held(safe), held(empty)), (None, None));
+                assert_eq!(ov.get(empty).unwrap().size, 0);
+                assert_eq!(held(longer), Some(LOST_STOPPED));
+                for k in [whole, more, emptied] {
+                    assert_eq!(held(k), Some(why));
+                }
+                assert_eq!(
+                    (held(short), held(zero)),
+                    (Some(LOST_SHORT), Some(LOST_SHORT))
+                );
+                assert_eq!(held(gone), Some(LOST_MISSING));
+                assert_eq!(ov.get(zero).unwrap().size, 7, "its size is still known");
+                assert_eq!(std::fs::read(ov.data_path(more)).unwrap(), b"written more");
+            }
+        }
+    }
+
+    /// Cut off between any two steps, a new key never costs the contents.
+    #[test]
+    fn a_new_key_keeps_the_contents_wherever_it_is_cut_off() {
         let d = tempfile::tempdir().unwrap();
         let mut ov = Overlay::open_since(d.path(), "a").unwrap();
-        let safe = staged(&mut ov, "safe", b"on disk");
-        settle(&mut ov, safe);
-        let fresh = staged(&mut ov, "fresh", b"written");
-        // Written further, and the size not recorded yet.
-        std::fs::write(ov.data_path(fresh), b"written more").unwrap();
+        let k = staged(&mut ov, "f", b"contents");
+        settle(&mut ov, k);
+        // After the second name was made, before the rows changed.
+        std::fs::hard_link(ov.data_path(k), ov.data_path(12)).unwrap();
         drop(ov);
-        // LockTight alone ended: the disk has everything.
-        let ov = Overlay::open_since(d.path(), "a").unwrap();
+        let mut ov = Overlay::open_since(d.path(), "a").unwrap();
+        assert!(!ov.data_path(12).exists());
+        assert_eq!(std::fs::read(ov.data_path(k)).unwrap(), b"contents");
         assert!(ov.incomplete().is_empty());
-        assert_eq!(ov.get(fresh).unwrap().size, 12);
+        // After the rows changed, before the first name was removed.
+        ov.rekey(k, 12).unwrap();
+        assert!(!ov.data_path(k).exists());
+        settle(&mut ov, 12);
+        std::fs::hard_link(ov.data_path(12), ov.data_path(k)).unwrap();
+        // Contents without a row that nothing else has are never removed.
+        std::fs::write(ov.data_path(77), b"only copy").unwrap();
         drop(ov);
-        // The Mac went down before the contents were safe.
-        let ov = Overlay::open_since(d.path(), "b").unwrap();
-        assert_eq!(ov.incomplete().get(&fresh).unwrap(), LOST_CRASH);
-        assert!(!ov.incomplete().contains_key(&safe));
+        let ov = Overlay::open_since(d.path(), "a").unwrap();
+        assert!(!ov.data_path(k).exists());
+        assert_eq!(std::fs::read(ov.data_path(12)).unwrap(), b"contents");
+        assert_eq!(std::fs::read(ov.data_path(77)).unwrap(), b"only copy");
+        assert!(ov.incomplete().is_empty());
+        // What is inside a folder goes with it.
+        let mut ov = ov;
+        let mut dir = row(20, 1, "dir");
+        dir.kind = Kind::Dir;
+        ov.put(dir).unwrap();
+        ov.put(row(21, 20, "in")).unwrap();
+        ov.rekey(20, 30).unwrap();
+        assert_eq!(ov.live(30, "in").unwrap().parent, 30);
+        assert_eq!(ov.kids(30).len(), 1);
+        assert!(ov.kids(20).is_empty());
+        drop(ov);
+        let ov = Overlay::open_since(d.path(), "a").unwrap();
+        assert_eq!(ov.live(30, "in").unwrap().key, 21);
+    }
+
+    #[test]
+    fn notes_stay_until_they_were_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ov = Overlay::open(d.path()).unwrap();
+        ov.add_note("one".into()).unwrap();
+        ov.add_note("two".into()).unwrap();
+        drop(ov);
+        let mut ov = Overlay::open(d.path()).unwrap();
+        assert_eq!(ov.notes(), ["one", "two"]);
+        ov.clear_notes().unwrap();
+        drop(ov);
+        assert!(Overlay::open(d.path()).unwrap().notes().is_empty());
     }
 
     #[test]

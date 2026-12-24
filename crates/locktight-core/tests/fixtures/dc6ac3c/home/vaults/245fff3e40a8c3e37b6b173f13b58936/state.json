@@ -1,0 +1,13 @@
+{
+  "uploaded_version": 2,
+  "high_water": 2,
+  "tail": {
+    "blob_id": "e543bc13192e68ef5ede3668a964208d",
+    "len": 89,
+    "sha512": "46d7954f66472680016ae4139d8be73d2f3c4a80cad608c105cf7cf38d47d5e152105bf756eb4a33d0b536ca6416762a5be22219d2cc6c62ccff9366c2070277"
+  },
+  "parity_cache": null,
+  "recent_download_bps": null,
+  "config_sha512": "920b957145efad5bf86398487a1a6686b78837258c8f7ba4ce42ecb80e918bb0ca2ab13dc56c356c86c9cbc1d52a058ca65967e444fa15730d5227887b0d05d8",
+  "new_install": false
+}

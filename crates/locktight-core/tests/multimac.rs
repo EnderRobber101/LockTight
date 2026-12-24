@@ -82,7 +82,7 @@ async fn two_macs() -> Two {
     )
     .await
     .unwrap();
-    a.accept_unconfirmed_kit().unwrap();
+    a.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     put_file(&mut a, &files, "x.bin", &pattern(1, 300_000))
         .await
         .unwrap();

@@ -96,19 +96,19 @@ VJ=$("$LT" --json vaults)
 check "vaults --json lists the vault, not mounted, no quick unlock" \
     [ "$(echo "$VJ" | jget vaults.0.quick_unlock)" = False ] && [ "$(echo "$VJ" | jget vaults.0.mounted)" = None ]
 check "drive status --json answers without Drive set up" [ "$(LOCKTIGHT_HOME="$W/home" "$LT" --json drive status | jget configured)" != "" ]
-check "vaults --json says that the recovery kit is not confirmed" [ "$(echo "$VJ" | jget vaults.0.kit_pending)" = True ]
+check "vaults --json says that the vault's setup is not finished" [ "$(echo "$VJ" | jget vaults.0.kit)" = unfinished ]
 lt_s "PASSPHRASE=$PW" put "$W/src/docs" -y >/dev/null 2>"$W/err"
 check "before that, files are refused with exit code 5" [ $? -eq 5 ]
 check "and Finder does not get a folder either" bash -c "printf 'PASSPHRASE=%s\n\n' '$PW' | '$LT' --stdin-secrets mount --app --at '$W/none' --nobrowse >/dev/null 2>&1; [ \$? -eq 5 ]"
 NEW=$(lt_s "PASSPHRASE=$PW" --json kit new 2>/dev/null | jget words)
-lt_s "PASSPHRASE=$PW\nRECOVERY_WORDS=$WORDS" --json kit confirm >/dev/null 2>&1
-RC=$?
-check "after a restart new words replace the lost ones, which confirm nothing" [ $RC -ne 0 -a -n "$NEW" -a "$NEW" != "$WORDS" ]
-WORDS=$NEW
+check "after a restart there are new words" [ -n "$NEW" -a "$NEW" != "$WORDS" ]
+LOST=$WORDS WORDS=$NEW
 check "the new words are not written to any file either" bash -c "! grep -rqF '$WORDS' '$W/home'"
 check "kit confirm takes the 24 words" \
     [ "$(lt_s "PASSPHRASE=$PW\nRECOVERY_WORDS=$WORDS" --json kit confirm 2>/dev/null | jget confirmed)" = True ]
-check "and the vault is marked as ready" [ "$("$LT" --json vaults | jget vaults.0.kit_pending)" = False ]
+check "and the vault is marked as ready" [ "$("$LT" --json vaults | jget vaults.0.kit)" = confirmed ]
+LOCKTIGHT_HOME="$W/home-lost" lt_s "NEW_PASSPHRASE=$PW\nRECOVERY_WORDS=$LOST" recover --backend "local:$W/drive" >/dev/null 2>&1
+check "the lost words open nothing any more" [ $? -ne 0 ]
 lt_s "PASSPHRASE=$PW" put "$W/src/docs" -y >/dev/null 2>&1
 check "a write with the passphrase on stdin works" [ $? -eq 0 ]
 lt_s "PASSPHRASE=wrong passphrase" ls / >/dev/null 2>"$W/err"
@@ -164,6 +164,21 @@ ST=$(wait_job)
 check "the upload finishes and reports 1 file" [ "$(echo "$ST" | jget data.last_job.ok)" = True ] && [ "$(echo "$ST" | jget data.last_job.data.files)" = 1 ]
 R=$(ctl "{\"cmd\":\"upload\",\"token\":$TOK}")
 check "the same preview cannot run twice" [ "$(echo "$R" | jget ok)" = False ]
+# Two previews that look the same: one name, one size, the same number of files.
+mkdir -p "$W/src/two/A" "$W/src/two/B"
+echo "contents A" >"$W/src/two/A/same.txt"
+echo "contents B" >"$W/src/two/B/same.txt"
+plan_of() { ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/two/$1/same.txt\"],\"dest\":\"/\"}" | jget data.token; }
+TA=$(plan_of A)
+TB=$(plan_of B)
+check "two previews never have the same token" [ -n "$TA" -a "$TA" != "$TB" ]
+V0=$(ctl '{"cmd":"status"}' | jget data.vault_version)
+N0=$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')
+R=$(ctl "{\"cmd\":\"upload\",\"token\":$TA}")
+check "the older one cannot be approved any more" [ "$(echo "$R" | jget ok)" = False ]
+check "and it uploads nothing" [ "$(ctl '{"cmd":"status"}' | jget data.vault_version)" = "$V0" -a "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+ctl "{\"cmd\":\"upload\",\"token\":$TB}" >/dev/null
+check "the newer one uploads" [ "$(wait_job | jget data.last_job.ok)" = True ]
 
 section "Pause, continue and stop an upload (the app's buttons)"
 mkdir -p "$W/src/big"
@@ -291,7 +306,7 @@ check "the new passphrase unlocks (checked by changing it back)" [ "$(ctl "$J" |
 section "Two vaults, one folder in Finder"
 OTHER="$W/home4"
 LOCKTIGHT_HOME="$OTHER" lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive4" --blob-size 1MiB \
-    --kdf-memory-mib 8 --no-kit-check >/dev/null 2>&1
+    --kdf-memory-mib 8 --save-kit "$W/kit4.txt" >/dev/null 2>&1
 second() { LOCKTIGHT_HOME="$OTHER" lt_s "PASSPHRASE=$PW" mount --app --at "$1" --nobrowse >/dev/null 2>"$W/second.err"; }
 second "$MNT"
 check "a second vault cannot be opened at the same folder" grep -q "another vault is open at" "$W/second.err"
@@ -314,6 +329,89 @@ check "and the volume is unmounted" bash -c "! mount | grep -q ' on $MNT '"
 check "the last event says why" grep -q '"reason":"app closed"' "$W/events"
 MPID=""
 check "the vault still verifies fully" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
+lt_s "QUICK_KEY=$QK" get /same.txt "$W/same.txt" >/dev/null 2>&1
+check "and has the file that was approved, not the one before it" cmp -s "$W/same.txt" "$W/src/two/B/same.txt"
+
+section "A vault whose recovery words nobody has shown on this Mac"
+rm "$OTHER"/vaults/*/state.json
+check "vaults --json says that this is not known" [ "$(LOCKTIGHT_HOME="$OTHER" "$LT" --json vaults | jget vaults.0.kit)" = unknown ]
+mkfifo "$W/in4"
+LOCKTIGHT_HOME="$OTHER" "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in4" >"$W/events4" 2>/dev/null &
+MPID=$!
+exec 3>"$W/in4"
+printf 'PASSPHRASE=%s\n\n' "$PW" >&3
+for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events4" 2>/dev/null && break; sleep 0.25; done
+SOCK=$(head -1 "$W/events4" | jget socket)
+check "it opens, so that its files can be read" [ "$(ctl '{"cmd":"status"}' | jget data.kit)" = unknown ]
+upload_a() {
+    ctl "{\"cmd\":\"upload\",\"token\":$(plan_of A)}" >/dev/null
+    wait_job | jget data.last_job.ok
+}
+N0=$(ls "$W/drive4/LockTight" | wc -l | tr -d ' ')
+check "but it takes no files" [ "$(upload_a)" = False -a "$(ls "$W/drive4/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+K4=$(sed -nE 's/^ +[0-9].*/&/p' "$W/kit4.txt" | python3 -I -c 'import re, sys
+print(" ".join(w for _, w in sorted((int(n), w) for n, w in re.findall(r"(\d+)\. ([a-z]+)", sys.stdin.read()))))')
+J=$(printf '{"cmd":"confirm_kit","words":"%s"}' "$WORDS")
+check "words of another vault do not change that" [ "$(ctl "$J" | jget ok)" = False ]
+R=$(ctl '{"cmd":"new_kit"}')
+check "new words can be asked for" [ "$(echo "$R" | jget data.words | wc -w | tr -d ' ')" = 24 ]
+check "and it still takes no files" [ "$(upload_a)" = False ]
+J=$(printf '{"cmd":"confirm_kit","words":"%s"}' "$K4")
+check "the right words do, also the earlier ones" [ "$(ctl "$J" | jget data.confirmed)" = True ]
+check "the status says so" [ "$(ctl '{"cmd":"status"}' | jget data.kit)" = confirmed ]
+check "then it takes files" [ "$(upload_a)" = True ]
+exec 3>&-
+for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
+MPID=""
+LOCKTIGHT_HOME="$W/home5" lt_s "NEW_PASSPHRASE=$PW\nRECOVERY_WORDS=$K4" recover --backend "local:$W/drive4" --kdf-memory-mib 8 >/dev/null 2>&1
+LOCKTIGHT_HOME="$W/home5" lt_s "PASSPHRASE=$PW" get /same.txt "$W/same5.txt" >/dev/null 2>&1
+check "and another Mac gets them back with these words" cmp -s "$W/same5.txt" "$W/src/two/A/same.txt"
+
+section "Locking at once, as when the Mac goes to sleep, while a job runs"
+# lock_now JOB: opens the vault, starts JOB, locks at once, and prints how long its process lived.
+lock_now() {
+    rm -f "$W/in6"; mkfifo "$W/in6"
+    "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in6" >"$W/events6" 2>/dev/null &
+    MPID=$!
+    exec 3>"$W/in6"
+    printf 'QUICK_KEY=%s\n\n' "$QK" >&3
+    for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events6" 2>/dev/null && break; sleep 0.25; done
+    SOCK=$(head -1 "$W/events6" | jget socket)
+    if [ "$1" = check ]; then
+        ctl '{"cmd":"check_start","max_rate":200000,"restart":true}' >/dev/null
+    else
+        head -c 160000000 /dev/urandom >"$W/src/big/big.bin"
+        TOK=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/big\"],\"dest\":\"/\"}" | jget data.token)
+        ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
+    fi
+    sleep 0.3
+    BUSY=$(ctl '{"cmd":"status"}' | jget data.job.kind)
+    REFUSED=$(ctl '{"cmd":"unmount"}' | jget ok)
+    python3 -I - "$SOCK" "$MPID" <<'EOF'
+import os, socket, subprocess, sys, time
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+t = time.time()
+s.sendall(b'{"cmd":"unmount","now":true}\n')
+def alive():
+    st = subprocess.run(["ps", "-o", "stat=", "-p", sys.argv[2]], capture_output=True, text=True).stdout.strip()
+    return st and not st.startswith("Z")
+while alive() and time.time() - t < 30: time.sleep(0.1)
+print(f"{time.time() - t:.0f}")
+EOF
+    exec 3>&-
+    wait "$MPID" 2>/dev/null
+    MPID=""
+}
+for JOB in check upload; do
+    N0=$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')
+    lock_now $JOB >"$W/took"
+    T=$(cat "$W/took")
+    check "a running $JOB: an ordinary lock is refused" [ "$BUSY" = $JOB -a "$REFUSED" = False ]
+    check "a lock at once ends the vault's process ($T s, limit 14)" [ "$T" -le 14 ]
+    check "and the volume is gone" bash -c "! mount | grep -q ' on $MNT '"
+done
+check "the upload that was cut off left nothing on Drive" [ "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+check "and the vault verifies" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
 
 section "A folder left behind by a crash"
 mkfifo "$W/in2"
@@ -340,7 +438,7 @@ export LOCKTIGHT_HOME="$W/home3"
 MNT="$W/mnt3"
 mkdir -p "$W/src3" "$MNT"
 head -c 300000000 /dev/urandom >"$W/src3/big.bin"
-lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive3" --no-kit-check >/dev/null 2>&1
+lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive3" --save-kit "$W/kit3.txt" >/dev/null 2>&1
 mkfifo "$W/in3"
 "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in3" >"$W/events3" 2>/dev/null &
 MPID=$!

@@ -1421,8 +1421,12 @@ patches are listed in its README).
 - **On sleep** there are three choices in **Settings → General** (2026-12-23):
   - *Lock, but let a running job finish first* (the default). If a job runs, the vault stays unlocked
     while the Mac sleeps, and locks when the job has ended after waking up. The settings say so.
-  - *Lock, and stop a running job.* The keys are out of memory before the Mac sleeps.
+  - *Lock, and stop a running job.* macOS waits up to 15 seconds while LockTight locks.
   - *Stay unlocked.*
+- **"Locked" means that the process has ended** (2026-12-23, §19, R8). The keys are in the memory of the
+  mount process, so an answer from it is not enough. The app waits for its end. It kills its own process
+  if that hangs. A process from Terminal is asked and never killed. If its end cannot be confirmed, the
+  app says that the vault may not be locked, and tries again when the Mac wakes.
 - **Running jobs:** a running upload, check or repair postpones the timed lock until it ends, because
   locking stops the job. A paused upload counts as running (§12).
 - **Quitting** asks first if a job would stop, then locks.
@@ -1448,7 +1452,8 @@ patches are listed in its README).
   - the owner confirms the words were saved, then types 3 random words back;
   - the words are not stored and cannot be shown again;
   - **the vault takes no files before that** (2026-12-23, §19, F3). If the setup is cut off, the lock
-    screen offers **Finish Setting Up**, which makes new words.
+    screen offers **Finish Setting Up**, which makes new words. A vault from an older version asks for its
+    words once, on the Overview page (§19, R4).
 - **More than one vault (2026-12-22).** The lock screen has **Create or Recover Another Vault…**. It
   opens the same pages as the first run, and the vaults already on the Mac stay as they are. With
   two or more vaults, the lock screen and the menu show which one to unlock. Before, a second vault
@@ -1768,8 +1773,9 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
    secret over stdin.
 2. The process unwraps the master key, pulls the newest catalog, starts the NFS server and mounts.
    It reports `mounted`.
-3. **Lock** (by the menu, the timer, sleep or quitting) closes stdin. The process unmounts, zeroes
-   its keys and exits.
+3. **Lock** (by the menu, the timer or quitting) closes stdin. The process unmounts, zeroes
+   its keys and exits. Before sleep the app sends `unmount` with `now`, which also stops a running job
+   and has a time limit. The app shows "locked" when the process has ended.
 
 ### Changing files in Finder, then uploading
 
@@ -1894,15 +1900,15 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 219 passed. 4 are skipped by default: the 650 MB production-blob test (passed when run on its own), a benchmark, and two helpers for other tests |
+| Rust tests (`cargo test --workspace`) | 245 passed. 4 are skipped by default: the 650 MB production-blob test (passed when run on its own), a benchmark, and two helpers for other tests |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 55 passed, including the integration tests |
-| `scripts/feature-tests.sh` (damage and every command) | 154 of 154 |
+| Swift tests (`swift test`) | 58 passed, including the integration tests |
+| `scripts/feature-tests.sh` (damage and every command) | 166 of 166 |
 | `scripts/app-signin-test.sh` (Google's sign-out and a Drive API that is off, seen from the app) | 7 of 7 |
-| `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 84 of 84 |
+| `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 108 of 108 |
 | `scripts/build-dmg.sh` (the installer checks itself) | passed; the app installed from it opens its setup window on the first start |
-| `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, and a second vault recovered next to the first |
-| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review and again with its fixes, which changed the way writes are answered |
+| `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, a second vault recovered next to the first, sleep with a vault that Terminal opened (also one that hangs), and the recovery words of an older vault |
+| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review, with its fixes, and again with the fixes of the third review |
 | `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 |
 | `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22 |
 | `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, and again on 2026-12-23 with the audited build |
@@ -1919,6 +1925,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | `chaos` | 4 seeds × 120 random operations with 3% failures and random crashes; parity audited after every step; a fresh Mac recovers at the end. 4,400 operations with 114 crashes were run during development. |
 | `reaudit` (core) | The second review: a lost file list put back by a new process, a repair of the settings and the file list cut off at every point, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage |
 | `reaudit` (mount) | The second review: lost contents never empty a file, writes called safe only once they are, resizing, saving during uploads, a mixed batch as one version, a reused number, requests in the moment an upload ends |
+| `third_review` (core and mount) | The third review: edits made before an update, with a vault that the older version really made (`tests/fixtures/dc6ac3c`); edits cut off at each point, with and without a restart of the Mac; nothing of a left-out file in any decrypted blob; no files without a record of the recovery words; approvals that belong to exactly one preview |
 | `format_v1` and `FormatTests` | Files kept from version 1 of the format open with every later build, and with Apple's CryptoKit |
 | `locked_memory` | LockTight still works when macOS refuses to lock its keys in memory |
 | `multimac` | A recovered Mac is read-only until a confirmed takeover; a second operation on one Mac fails before writing; the lease never overwrites another holder; unpublished commits wait for Resume; the file list restored from this Mac; snapshots uploaded but not recorded |
@@ -2105,6 +2112,9 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
   led to 12 fixes and to the rule that LockTight always leaves 5 GiB on this Mac's disk (§19).
 - **A second developer review (2026-12-23).** It covered commit `dc6ac3c` and led to 11 changes. The main
   one is about edits in Finder that a power loss cuts off (§19).
+- **A third developer review (2026-12-23).** It covered commit `ec1b1a8` and led to 8 changes, four of
+  them for serious findings (§19). The common point was that a missing record had been read as "all is
+  well": no identity, no mark, no setup state. It now means "not known", and LockTight waits and asks.
 - **Ready for others as a beta (2026-12-23).** The owner decided that each person sets up their own
   Google Cloud project. That led to the setup guide, the steps in the app, the installer (§14), the
   license notices, and a README that says how AI was used.
@@ -2342,6 +2352,38 @@ somewhere else through a link, LockTight now says where the files will go.
 **What was not changed.** The reviewer recommends signed releases, a Developer ID and automatic tests on
 every change. Those are steps for the owner ([RELEASE.md](RELEASE.md)).
 
+### Third developer review (2026-12-23)
+
+The same developer reviewed commit `ec1b1a8`, the version with the 11 changes above. Three of those changes
+were incomplete in ways that could lose or send data (R1 to R3), one could be got around (R4), and four
+smaller points were open (R5 to R8). Each one was confirmed in the code, each change has a test, and the
+problems of R1 to R4, R7 and R8 were seen on the reviewed version first. The reviewer has not
+checked the changes yet.
+
+| # | What was found | What was changed |
+|---|---|---|
+| R1 | A Finder edit made before an update could be uploaded over an unrelated file that had been given the same number. The automatic upload did this without asking | Every item of an older file list gets a lasting identity before any edit is looked at. An edit from a version that recorded none is held back, with its contents, until the owner decides. An older version that changes the list in between is noticed, and then all identities are made again |
+| R2 | If LockTight stopped in the middle of a save and the contents were cut short, but the Mac had not restarted, the short or empty file was uploaded over the good one | A mark on every edit that is not settled is trusted after every restart of LockTight, not only of the Mac. Such an edit is held back whatever its length is. Emptying a file on purpose still works, because that edit was settled |
+| R3 | A file that changed after the review was left out of the file list, but its new contents were already inside an encrypted blob | A file is checked as a whole before any of it is packed. Files from 64 MiB are cloned first and read twice, and each piece must match its hash before it is used. The same holds for backups |
+| R4 | If the record of the setup was lost, or an older version had made the vault, it took files although nobody had shown that they have the recovery words | Only a record that names the vault and its current settings counts. Without one the vault can be read, but takes no files until someone enters the words, or asks for new ones and confirms them. Earlier words work until then |
+| R5 | The released helper had an option for tests that skipped this check (`--no-kit-check`) | The option is gone, from the tests as well. The app build stops if the helper accepts it |
+| R6 | Two previews with the same names and sizes got the same approval number, so approving an old one could send the newer files | Each preview has a random number of its own, and only the newest can be approved, once. Clean Up and Repair approvals cover everything they show and the exact version of the vault |
+| R7 | Restore File List accepted an approval even if other files had become affected since | The approval covers every missing object and every affected file. The README says that the working list is signed again if the signed copy is gone |
+| R8 | With **Lock, and stop a running job**, the app did not check that the vault had really locked before the Mac slept, and for a vault opened in Terminal it did not wait at all | See §14, Locking. The settings text says what macOS and LockTight can promise |
+
+**Found while testing the changes, and fixed:**
+- **A request whose sender hung up was refused.** The app first sent "lock now" and closed the connection at
+  once. The mount asks macOS who is calling, and macOS cannot tell after that. The app now keeps the
+  connection open until the process has ended.
+- **A hang could not be ended.** The app sent a polite signal that the mount process catches. It now ends
+  the process for good, and only its own.
+
+**The cost of R1 and R4.** After this update every vault asks once for its 24 words, and Finder changes
+that waited during the update can be held back. Both ask for a decision that LockTight cannot make by itself.
+
+**The cost of R3.** Files from 64 MiB are read twice. The first reading is shown as "checking a large
+file". On an internal SSD that is short compared with the upload.
+
 ### What changed for the owner
 
 - A Mac set up from the recovery kit can read the vault but cannot write until it is made the
@@ -2352,6 +2394,8 @@ every change. Those are steps for the owner ([RELEASE.md](RELEASE.md)).
 - A new vault asks for three of the recovery words before it takes files.
 - A Finder edit that a power loss cut off is shown under Finder Changes, and is not uploaded.
 - A file that changes between the review and the upload is left out and named.
+- A vault from an older version asks once for its 24 recovery words before it takes files.
+- If a lock cannot be confirmed, the app says so and does not show the vault as locked.
 
 ### Security audit (2026-12-23)
 
@@ -2437,7 +2481,7 @@ parity, 1,280 MiB went up at 22.4 MiB/s and the file came down at 34.3 MiB/s. Th
 
 - On the real Google Drive: Clean Up of duplicate and odd-sized strays (tested against the fake
   Drive).
-- Most developer-review fixes on the real Google Drive, those of the second review included. The upload
+- Most developer-review fixes on the real Google Drive, those of the second and third review included. The upload
   address check did run there in the speed tests (2026-12-21), and Google's upload addresses passed it.
 - The live damage test with its new safety rules. It has only run against the stand-in for Google.
 - A real power cut while a file is being saved. The tests take the contents away and pretend a restart.
@@ -2445,7 +2489,8 @@ parity, 1,280 MiB went up at 22.4 MiB/s and the file came down at 34.3 MiB/s. Th
 - Wi-Fi or the router really switched off during a transfer. The live test cuts LockTight's own
   connection to Google for 20 seconds, and the rest of the Mac stays online.
 - Pausing and stopping a backup on the real Google Drive.
-- A Mac that really sleeps and wakes during an upload.
+- A Mac that really sleeps and wakes during an upload. The tests call the same code that macOS's sleep
+  notice calls, also with a vault process that hangs.
 - Several real Macs on one vault (simulated in tests only).
 - Full parity groups of 40 production-size blobs (the largest live test had two full blobs and two
   parity files).
@@ -2504,6 +2549,11 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
   can therefore not be uploaded there directly. Backups are not affected.
 - **By default the vault stays unlocked while the Mac sleeps if a job is running.** Settings has a choice
   that locks at once.
+- **macOS does not wait for ever before it sleeps.** LockTight takes at most 15 seconds of that time. With
+  an empty battery macOS may not wait at all. If the lock is not confirmed, the keys can be in memory
+  during the sleep, and LockTight says so afterwards.
+- **A backup that is running has a key of its own** and goes on when the Mac wakes. Locking the vault does
+  not stop it.
 - **A brand-new Mac can be shown an older catalog** without noticing.
 - **Only one Mac writes.** Moving the writer to another Mac needs the owner to confirm that
   LockTight has stopped on the old one.

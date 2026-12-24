@@ -228,6 +228,11 @@ final class AppModel {
     var touchIDUnavailable: String?
     /// Lock as soon as the running job ends (asked for while it ran).
     var lockWhenIdle = false
+    /// The vault was asked to lock, but its process still runs, so the keys may still be in memory.
+    /// Shown instead of "locked". LockTight keeps trying.
+    var lockProblem: String?
+    /// How long macOS waits with sleeping while the vault locks.
+    @ObservationIgnored var sleepLockLimit: TimeInterval = 15
     /// A Touch ID unlock is waiting for the fingerprint.
     var awaitingTouchID = false
     var now = Date()
@@ -243,6 +248,10 @@ final class AppModel {
     @ObservationIgnored private(set) var daemon: MountDaemon?
     @ObservationIgnored private var socketPath: String?
     @ObservationIgnored private var ownsMount = false
+    /// The process of a vault that Terminal opened.
+    @ObservationIgnored private var attachedProcess: VaultProcess?
+    @ObservationIgnored private var retryingLock = false
+    @ObservationIgnored private var kitAsked = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var lastJobSeen: Int64?
@@ -250,6 +259,7 @@ final class AppModel {
     @ObservationIgnored private var storageWarned: String?
     @ObservationIgnored private var lockWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var sleepObserver: NSObjectProtocol?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var networkWatcher: NetworkWatcher?
     /// How the last Full Check was started from the app (sample, speed limit), to continue it.
     @ObservationIgnored private var checkOptions: (sample: Double?, maxRate: UInt64?) = (nil, nil)
@@ -326,6 +336,7 @@ final class AppModel {
     var menuSymbol: String {
         switch phase {
         case .unlocked: return "lock.open.fill"
+        case .locking where lockProblem != nil: return "lock.trianglebadge.exclamationmark"
         case .unlocking, .locking: return "lock.rotation"
         default: return "lock.fill"
         }
@@ -437,6 +448,11 @@ final class AppModel {
             // At once, on the main thread: macOS waits with sleeping until this returns.
             MainActor.assumeIsolated { self?.macWillSleep() }
         }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.retryLock() }
+        }
         let watcher = NetworkWatcher { [weak self] state in
             Task { @MainActor in self?.networkChanged(state) }
         }
@@ -475,6 +491,7 @@ final class AppModel {
     /// lock it through its control socket.
     private func attach(_ m: MountInfo) {
         ownsMount = false
+        attachedProcess = VaultProcess(pid: m.pid)
         socketPath = m.socket
         mountpoint = m.mountpoint
         unlockedAt = Date()
@@ -580,6 +597,10 @@ final class AppModel {
             clearUnlocked()
             if status == CLIResult.signedOutStatus {
                 noteSignedOut()
+            } else if status == MountDaemon.endedToLockStatus {
+                if banner == nil {
+                    show("The vault did not close in time, so LockTight ended its process to lock it. Finder edits that were not saved yet are kept on this Mac; look at them in Finder Changes after you unlock.", error: true)
+                }
             } else if status == CLIResult.fileListLostStatus {
                 fileListLost = message ?? ""
             } else if status != 0, let message, wasUnlocking || banner == nil {
@@ -601,6 +622,14 @@ final class AppModel {
         unlockedAt = nil
         lockWhenIdle = false
         ownsMount = false
+        attachedProcess = nil
+        if lockProblem != nil {
+            lockProblem = nil
+            show("The vault is locked now. It locked later than asked: if the Mac slept in between, the vault's keys were in memory while it slept.", error: true)
+        }
+        // New words for an open vault are confirmed through it.
+        if let r = resumedSetup, r.passphrase == nil { resumedSetup = nil }
+        kitAsked = false
         checkWaitsForNetwork = false
         pausedByNetwork = false
         // An upload that locking cut off is still due.
@@ -635,26 +664,37 @@ final class AppModel {
         phase = .locking
         if ownsMount, let d = daemon {
             d.closeStdin()
-            // The daemon forces the unmount after a short wait; stop it if it hangs anyway.
+            // The daemon forces the unmount after a short wait; end it if it hangs anyway.
             let watchdog = Task {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
-                d.terminate()
+                if !Task.isCancelled { d.endNow() }
             }
             await withCheckedContinuation { lockWaiters.append($0) }
             watchdog.cancel()
-        } else if let c = control {
+        } else if let p = attachedProcess, let c = control {
             do {
-                try await c.send(.unmount, timeout: 60)
+                try await c.send(.unmount(), timeout: 60)
+            } catch {
+                // Refused (a file is open there, or a job runs)? Then it still answers.
+                if p.isRunning, (try? await c.send(.status, timeout: 5)) != nil {
+                    phase = .unlocked
+                    show(error)
+                    return
+                }
+            }
+            // The answer comes before the process ends, and the keys are gone only with it.
+            if await Task.detached(operation: { p.waitForEnd(15) }).value {
                 clearUnlocked()
                 await refreshVaults()
-            } catch {
-                phase = .unlocked
-                show(error)
+            } else {
+                lockProblem = AppModel.notConfirmed
             }
         } else {
             clearUnlocked()
         }
     }
+
+    private static let notConfirmed = "LockTight asked the vault to lock, but its process is still running, so the vault's keys may still be in this Mac's memory. LockTight keeps trying. To be sure, restart this Mac."
 
     /// Before quitting: whether a job would be stopped.
     var quitWouldStopJob: Bool { phase == .unlocked && ownsMount && jobRunning }
@@ -665,19 +705,45 @@ final class AppModel {
     }
 
     func macWillSleep() {
-        guard phase == .unlocked else { return }
+        // A vault that is just being unlocked has the passphrase, and soon the keys.
+        guard phase == .unlocked || (phase == .unlocking && daemon != nil) else { return }
         switch settings.onSleep.action(jobRunning: jobRunning) {
         case .nothing: break
         case .lockWhenIdle: lockWhenIdle = true
-        case .lock:
-            // The keys are gone from memory before the Mac sleeps. Unmounting takes a second or
-            // two; if Finder holds it up longer, the lock finishes after waking up.
-            if ownsMount, let d = daemon {
-                phase = .locking
-                _ = d.closeAndWait(15)
-            }
-            Task { await lockNow() }
+        case .lock: lockBeforeSleep()
         }
+    }
+
+    /// Blocks the main thread, and macOS waits for it, until the vault's process has ended. That
+    /// takes a second or two. Only its end counts: "locked" is never shown on a promise.
+    private func lockBeforeSleep() {
+        phase = .locking
+        if ownsMount, let d = daemon {
+            // Its end arrives as an event, which shows the vault as locked.
+            if !d.lockAtOnce(socketPath: socketPath, within: sleepLockLimit) {
+                lockProblem = AppModel.notConfirmed
+            }
+        } else if let p = attachedProcess, !VaultLock.atOnce(socketPath: socketPath, process: p, within: sleepLockLimit) {
+            lockProblem = AppModel.notConfirmed
+        } else {
+            clearUnlocked()
+            Task { await refreshVaults() }
+        }
+    }
+
+    /// After waking up, and every 10 seconds: a lock that was not confirmed is tried again.
+    func retryLock() async {
+        guard phase == .locking, lockProblem != nil, !retryingLock else { return }
+        retryingLock = true
+        defer { retryingLock = false }
+        let (socket, d, p, limit) = (socketPath, ownsMount ? daemon : nil, attachedProcess, sleepLockLimit)
+        let gone = await Task.detached {
+            if let d { return d.lockAtOnce(socketPath: socket, within: limit) }
+            return p.map { VaultLock.atOnce(socketPath: socket, process: $0, within: limit) } ?? true
+        }.value
+        guard gone, d == nil, phase == .locking else { return }
+        clearUnlocked()
+        await refreshVaults()
     }
 
     /// Every 10 s, and after each status poll: the auto-lock timer, lock-when-idle and the
@@ -687,6 +753,7 @@ final class AppModel {
         if let t = settings.autoUploadsPausedUntil, t <= now { resumeAutoUploads() }
         maybeAutoUpload()
         Task { await checkSignIn() }
+        if lockProblem != nil { Task { await retryLock() } }
         guard phase == .unlocked, let t = unlockedAt else { return }
         if lockWhenIdle && !jobRunning {
             Task { await lockNow() }
@@ -719,6 +786,7 @@ final class AppModel {
         guard s.enabled else { return "Auto upload is off." }
         if let t = autoUploadPauseText { return "Automatic uploads are paused \(t)." }
         if let w = autoUploadWaiting { return "Auto upload waits: \(w)." }
+        if status?.needsKit == true { return "Auto upload waits until you have entered your recovery words." }
         if let n = nextAutoUpload { return "Uploads automatically \(AutoUploadSchedule.whenText(n, now: now))." }
         return "Uploads automatically \(s.summary())."
     }
@@ -795,7 +863,8 @@ final class AppModel {
         let decision = AutoUploadPolicy.decide(
             unlocked: phase == .unlocked && status != nil, staged: Int(status?.stagedItems ?? 0),
             jobRunning: jobRunning, network: network, allowMetered: settings.autoUploadOnMetered,
-            pendingResume: status?.hasPending ?? false, readOnly: status?.readOnly ?? false)
+            pendingResume: status?.hasPending ?? false, readOnly: status?.readOnly ?? false,
+            needsKit: status?.needsKit ?? false)
         switch decision {
         case .nothingToDo:
             settings.autoUploadHandledThrough = now
@@ -905,8 +974,14 @@ final class AppModel {
                 Notifier.post(d.title, d.advice(staged: st.stagedBytes, items: st.stagedItems), force: true)
             }
             if let n = st.incompleteItems, n > (previous?.incompleteItems ?? 0) {
-                Notifier.post(n == 1 ? "A Finder edit was cut off" : "\(n) Finder edits were cut off",
-                              "Part of the file is missing on this Mac, so it is not uploaded. The vault keeps its last version. See LockTight → Finder Changes.",
+                Notifier.post(n == 1 ? "A Finder edit is held back" : "\(n) Finder edits are held back",
+                              "LockTight does not upload it until you have looked at it. The vault keeps its last version. See LockTight → Finder Changes.",
+                              force: true)
+            }
+            if st.needsKit, !st.readOnly, !kitAsked {
+                kitAsked = true
+                Notifier.post("LockTight needs your recovery words once",
+                              "The vault takes no files from this Mac until you show that you have them. Open LockTight and choose Enter My Words.",
                               force: true)
             }
             if let lj = st.lastJob {
@@ -1228,13 +1303,35 @@ final class AppModel {
                                   secrets: ["NEW_PASSPHRASE": passphrase])
     }
 
-    /// A setup that was cut off before its recovery kit was confirmed, now going on with new words.
+    /// New recovery words that wait to be confirmed: for a setup that was cut off, or for the open
+    /// vault (without a passphrase then).
     struct ResumedSetup {
         let kit: InitReply
-        let passphrase: String
+        let passphrase: String?
     }
 
     var resumedSetup: ResumedSetup?
+
+    /// The person has the 24 words of the open vault. LockTight checks that these words open it
+    /// from Drive.
+    func confirmWords(_ words: String) async throws {
+        guard let c = control else { throw LTError.notFound("LockTight is locked.") }
+        try await c.send(.confirmKit(words: words), timeout: 180)
+        await poll()
+        await refreshVaults()
+    }
+
+    /// New words for the open vault, because nobody has the earlier ones. The earlier ones go on
+    /// working until the new ones are confirmed.
+    func newWordsForOpenVault() async {
+        guard let c = control else { return }
+        do {
+            resumedSetup = ResumedSetup(kit: try await c.send(.newKit, as: InitReply.self, timeout: 180), passphrase: nil)
+            await poll()
+        } catch {
+            show(error)
+        }
+    }
 
     /// New recovery words for the chosen vault, which takes no files yet. The earlier ones were
     /// never stored, so nobody can show them again.

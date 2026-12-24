@@ -155,7 +155,7 @@ async fn fixture() -> Fx {
     let home = Home::new(root.join("home")).unwrap();
     let net = Arc::new(Throttled::new(Arc::new(LocalBackend::new(&drive))));
     let backend: DynBackend = net.clone();
-    let (mut v, _) = Vault::create(
+    let (mut v, seed) = Vault::create(
         &home,
         BackendSpec::Local {
             path: drive.clone(),
@@ -175,7 +175,7 @@ async fn fixture() -> Fx {
     )
     .await
     .unwrap();
-    v.accept_unconfirmed_kit().unwrap();
+    v.confirm_recovery_kit(&seed.to_words()).await.unwrap();
     let src = root.join("src");
     let out = root.join("out");
     std::fs::create_dir_all(&src).unwrap();

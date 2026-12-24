@@ -22,16 +22,14 @@ use crate::backend::{
 };
 use crate::catalog::Compression;
 use crate::consts::*;
-use crate::crypto::VaultKeys;
+use crate::crypto::{VaultKeys, sha512};
 use crate::error::{Error, Result};
 use crate::format::{BlobBuilder, Geometry, UploadChunk};
 use crate::parity::ParityTxn;
 use crate::progress::Progress;
-use crate::stable::{CHANGED_SINCE, CLONE_FIRST, KEPT_CHANGING, Reviewed, Stamp, clone_of};
+use crate::stable::{Reviewed, freeze_for};
 use rayon::prelude::*;
-use sha2::{Digest, Sha512};
 use std::collections::HashMap;
-use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -106,8 +104,8 @@ pub struct PackOutput {
     pub blobs: Vec<PackedBlob>,
     pub extents: Vec<PackedExtent>,
     pub files: Vec<PackedFile>,
-    /// Files that could not be read, or kept changing while they were: key and reason. Nothing
-    /// in the layout refers to them.
+    /// Files that could not be read, kept changing while they were, or are not the reviewed ones:
+    /// key and reason. Nothing of them is in any blob.
     pub left_out: Vec<(u64, String)>,
     /// Index into `blobs` of the partially filled final blob (the new Active Tail) and its
     /// plaintext, if the last blob is not exactly full.
@@ -130,7 +128,7 @@ pub struct PackerConfig {
     /// once and a blob whose upload was lost can be sent again. `None`: stream each blob
     /// straight from RAM (one upload at a time in practice).
     pub spool: Option<PathBuf>,
-    /// Folder for a clone of a file that changed while it was being read (see `stable`).
+    /// Folder for a clone of a file that is big, or that changed while it was read (see `stable`).
     pub clones: Option<PathBuf>,
 }
 
@@ -198,27 +196,18 @@ struct Unit {
     /// True for the last unit of a file source.
     file_last: bool,
     from_file: bool,
-    /// SHA-512 computed in the parallel stage when the unit is a whole file.
-    whole_file_sha: Option<[u8; 64]>,
+    /// SHA-512 of the whole file, on its last unit. Where it is not known yet, the unit is the
+    /// whole file, and the parallel stage computes it.
+    file_sha: Option<[u8; 64]>,
     /// The file's time and permissions (files only).
     meta: (i64, u32),
 }
 
-/// How reading one source file ended. Failures to write or upload are errors instead: those stop
-/// the whole job.
-enum ReadEnd {
-    Done,
-    /// It changed while it was being read.
-    Changed,
-    /// It is not the version that was reviewed.
-    NotReviewed,
-    Failed(std::io::Error),
-}
-
 impl Unit {
     fn encode(&mut self, level: i32) {
-        if self.from_file && self.file_offset == 0 && self.file_last {
-            self.whole_file_sha = Some(Sha512::digest(&self.raw).into());
+        if self.file_last && self.file_sha.is_none() {
+            debug_assert_eq!(self.file_offset, 0);
+            self.file_sha = Some(sha512(&self.raw));
         }
         if self.encoded.is_some() || self.raw.is_empty() || !self.compressible {
             return;
@@ -276,9 +265,6 @@ pub struct Packer {
     files: Vec<PackedFile>,
     left_out: Vec<(u64, String)>,
     stats: PackStats,
-    file_hash: Option<(u64, Sha512, u64)>,
-    /// The hash each file must have, for those that were read for the review.
-    expected: HashMap<u64, [u8; 64]>,
     batch: Vec<Unit>,
     batch_bytes: usize,
     pending_seed: Option<Vec<u8>>,
@@ -334,8 +320,6 @@ impl Packer {
             files: Vec::new(),
             left_out: Vec::new(),
             stats: PackStats::default(),
-            file_hash: None,
-            expected: HashMap::new(),
             batch: Vec::new(),
             batch_bytes: 0,
             pending_seed: None,
@@ -389,7 +373,7 @@ impl Packer {
                             encoded: Some((c.data, c.compression, c.uncompressed_len)),
                             file_last: false,
                             from_file: false,
-                            whole_file_sha: None,
+                            file_sha: None,
                             meta: (0, 0),
                         },
                         n,
@@ -400,151 +384,49 @@ impl Packer {
         }
     }
 
-    /// Read, compress and place one file, as it was at one moment (see `stable`). A file that
-    /// cannot be read, or that never holds still, is left out; the others go on.
+    /// Read, compress and place one file, as it was at one moment. One that cannot be read, that
+    /// never holds still, or that is not the reviewed one is left out before any of it is packed
+    /// (see `stable`), and the others go on. `path` also tells its type.
     fn add_file(&mut self, key: u64, path: &Path, reviewed: Option<Reviewed>) -> Result<()> {
-        // Looked at before it is opened: something else may have its name by now.
-        let is_reviewed = || match &reviewed {
-            None => Ok(true),
-            Some(r) => std::fs::metadata(path).map(|m| m.is_file() && r.may_be(&(&m).into())),
+        let clones = self.cfg.clones.as_deref();
+        let mut f = match freeze_for(
+            &self.rt,
+            &self.progress,
+            path,
+            clones,
+            CHUNK_SIZE,
+            reviewed.as_ref(),
+        )? {
+            Ok(f) => f,
+            Err(why) => {
+                self.left_out.push((key, why));
+                return Ok(());
+            }
         };
-        match is_reviewed() {
-            Ok(true) => {}
-            Ok(false) => return self.leave_out(key, CHANGED_SINCE),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return self.leave_out(key, "it is no longer there");
-            }
-            Err(e) => return self.leave_out(key, &e.to_string()),
-        }
-        if let Some(h) = reviewed.and_then(|r| r.sha512) {
-            self.expected.insert(key, h);
-        }
-        let big = std::fs::metadata(path).is_ok_and(|m| m.len() >= CLONE_FIRST);
-        for attempt in 0..2 {
-            let clone = match &self.cfg.clones {
-                Some(dir) if big || attempt == 1 => clone_of(path, dir),
-                _ => None,
-            };
-            if let Some(c) = &clone {
-                // Untouched after the clone was made, so the clone is the reviewed version.
-                if !is_reviewed().unwrap_or(false) {
-                    return self.leave_out(key, CHANGED_SINCE);
-                }
-                if let ReadEnd::Done = self.read_file(key, path, c.path(), None)? {
-                    return Ok(());
-                }
-                // Not readable as a clone: try the file itself.
-                self.forget(key);
-            }
-            match self.read_file(key, path, path, reviewed)? {
-                ReadEnd::Done => return Ok(()),
-                ReadEnd::Changed => self.forget(key),
-                ReadEnd::NotReviewed => {
-                    self.forget(key);
-                    return self.leave_out(key, CHANGED_SINCE);
-                }
-                ReadEnd::Failed(e) => {
-                    self.forget(key);
-                    return self.leave_out(key, &e.to_string());
-                }
-            }
-        }
-        self.leave_out(key, KEPT_CHANGING)
-    }
-
-    fn leave_out(&mut self, key: u64, why: &str) -> Result<()> {
-        self.left_out.push((key, why.to_string()));
-        Ok(())
-    }
-
-    /// `path` names the file (for its type); its contents are read from `from`.
-    fn read_file(
-        &mut self,
-        key: u64,
-        path: &Path,
-        from: &Path,
-        reviewed: Option<Reviewed>,
-    ) -> Result<ReadEnd> {
-        macro_rules! source {
-            ($e:expr) => {
-                match $e {
-                    Ok(v) => v,
-                    Err(e) => return Ok(ReadEnd::Failed(e)),
-                }
-            };
-        }
-        let mut f = source!(std::fs::File::open(from));
-        let before = source!(Stamp::of(&f));
-        if reviewed.is_some_and(|r| !r.may_be(&before)) {
-            return Ok(ReadEnd::NotReviewed);
-        }
-        let meta = (before.mtime(), before.mode());
+        let meta = (f.stamp.mtime(), f.stamp.mode());
         let compressible = is_compressible_path(path);
-        let mut offset = 0u64;
-        // Read one chunk ahead so the last unit can be flagged.
-        let mut cur = source!(read_chunk(&mut f));
-        loop {
+        let mut file_offset = 0;
+        while let Some((raw, file_last)) = f.next_piece()? {
             self.rt.block_on(self.progress.control.checkpoint())?;
-            let next = if cur.len() == CHUNK_SIZE {
-                source!(read_chunk(&mut f))
-            } else {
-                Vec::new()
-            };
-            let last = next.is_empty();
-            let n = cur.len();
-            if last {
-                let after = source!(Stamp::of(&f));
-                if reviewed.is_some_and(|r| !r.may_be(&after)) {
-                    return Ok(ReadEnd::NotReviewed);
-                }
-                if !after.same_contents(&before) {
-                    return Ok(ReadEnd::Changed);
-                }
-            }
+            let n = raw.len();
             Progress::add(&self.progress.bytes_read, n as u64);
             self.push_unit(
                 Unit {
                     key,
-                    file_offset: offset,
-                    raw: cur,
+                    file_offset,
+                    raw,
                     compressible,
                     encoded: None,
-                    file_last: last,
+                    file_last,
                     from_file: true,
-                    whole_file_sha: None,
+                    file_sha: f.sha512.filter(|_| file_last),
                     meta,
                 },
                 n,
             )?;
-            offset += n as u64;
-            if last {
-                return Ok(ReadEnd::Done);
-            }
-            cur = next;
+            file_offset += n as u64;
         }
-    }
-
-    /// Take back everything packed for `key`, a file whose last chunk was never packed. Bytes
-    /// already placed in a blob stay there, unused, until Clean Up repacks it.
-    fn forget(&mut self, key: u64) {
-        let mut read = 0;
-        self.batch.retain(|u| {
-            let ours = u.key == key;
-            if ours {
-                read += u.raw.len() as u64;
-                self.batch_bytes -= u.raw.len();
-            }
-            !ours
-        });
-        if let Some((_, _, n)) = self.file_hash.take_if(|(k, _, _)| *k == key) {
-            read += n;
-            self.stats.bytes_in -= n;
-        }
-        // This file's extents are the newest ones.
-        while let Some(e) = self.extents.pop_if(|e| e.key == key) {
-            self.stats.bytes_stored -= e.stored_len;
-        }
-        Progress::sub(&self.progress.bytes_read, read);
+        Ok(())
     }
 
     fn push_unit(&mut self, u: Unit, n: usize) -> Result<()> {
@@ -572,20 +454,6 @@ impl Packer {
 
     fn consume_unit(&mut self, mut u: Unit) -> Result<()> {
         if u.from_file {
-            let hashed_in_parallel = u.whole_file_sha.is_some();
-            if !hashed_in_parallel {
-                match &mut self.file_hash {
-                    Some((k, h, n)) if *k == u.key => {
-                        h.update(&u.raw);
-                        *n += u.raw.len() as u64;
-                    }
-                    _ => {
-                        let mut h = Sha512::new();
-                        h.update(&u.raw);
-                        self.file_hash = Some((u.key, h, u.raw.len() as u64));
-                    }
-                }
-            }
             self.stats.bytes_in += u.raw.len() as u64;
         }
         let encoded = u.encoded.take();
@@ -597,27 +465,11 @@ impl Packer {
             self.stats.bytes_stored += payload.len() as u64;
             self.add_payload(u.key, u.file_offset, payload, ulen, comp)?;
         }
-        if u.from_file && u.file_last {
-            let (size, sha) = match u.whole_file_sha {
-                Some(sha) => (u.raw.len() as u64, sha),
-                None => {
-                    let (_, h, n) = self.file_hash.take().expect("file hash state");
-                    (n, h.finalize().into())
-                }
-            };
-            if self.expected.remove(&u.key).is_some_and(|h| h != sha) {
-                // These are not the contents that were reviewed. What is in the blob already
-                // stays there unused.
-                self.stats.bytes_in -= size;
-                while let Some(e) = self.extents.pop_if(|e| e.key == u.key) {
-                    self.stats.bytes_stored -= e.stored_len;
-                }
-                return self.leave_out(u.key, CHANGED_SINCE);
-            }
+        if u.file_last {
             self.files.push(PackedFile {
                 key: u.key,
-                size,
-                sha512: sha,
+                size: u.file_offset + u.raw.len() as u64,
+                sha512: u.file_sha.expect("the last unit of a file has its hash"),
                 mtime: u.meta.0,
                 mode: u.meta.1,
             });
@@ -991,21 +843,6 @@ async fn begin(
             backend.begin_blob(blob_id, total)
         }))
         .await
-}
-
-fn read_chunk(f: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut n = 0;
-    while n < CHUNK_SIZE {
-        match f.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(r) => n += r,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    buf.truncate(n);
-    Ok(buf)
 }
 
 async fn upload_blob(

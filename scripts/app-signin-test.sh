@@ -96,7 +96,7 @@ export LOCKTIGHT_CLI="$T/bin/locktight"
 
 echo "== Throwaway vault with a Finder change that waits"
 printf 'NEW_PASSPHRASE=Selftest-Passphrase!\n\n' | "$LT" --stdin-secrets --json init \
-    --backend "local:$T/drive" --blob-size 4MiB --kdf-memory-mib 8 --parity 4+1 --no-kit-check >/dev/null 2>"$T/log" \
+    --backend "local:$T/drive" --blob-size 4MiB --kdf-memory-mib 8 --parity 4+1 --save-kit "$T/kit.txt" >/dev/null 2>"$T/log" \
     || { cat "$T/log"; exit 1; }
 printf 'PASSPHRASE=Selftest-Passphrase!\n\n' | "$LT" --stdin-secrets test-stage waiting.bin --size 1MiB >"$T/log" 2>&1 \
     || { cat "$T/log"; exit 1; }
