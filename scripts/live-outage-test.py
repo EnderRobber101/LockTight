@@ -279,5 +279,6 @@ def run():
         live.clean_up(m, base, created)
 
 
-run()
-live.finish()
+if __name__ == "__main__":
+    run()
+    live.finish()
