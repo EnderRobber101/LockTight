@@ -176,7 +176,7 @@ pub fn decode_snapshot(keys: &VaultKeys, data: &[u8]) -> Result<(SnapshotInfo, V
         .enumerate()
         .try_for_each(|(i, (o, c))| cipher.decrypt_frame(i as u64, c, o))?;
     let zlen = u64::from_be_bytes(pt[0..8].try_into().unwrap()) as usize;
-    if zlen + 8 > pt.len() {
+    if zlen > pt.len() - 8 {
         return Err(Error::Integrity(
             "catalog snapshot length field is out of range".into(),
         ));

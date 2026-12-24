@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// 256 bits, 5 in each character.
+const KEY_CHARS: usize = 52;
 /// File name of a saved key (a number is added if one already exists).
 pub const KEY_FILE_NAME: &str = "LockTight Backup Key";
 
@@ -87,28 +89,42 @@ impl BackupKey {
                     })
             })
             .transpose()?;
-        let from_chars = section_chars(text, "as characters")
+        // The line that says so in a key file. Words or characters typed on their own have none.
+        let in_file = section_chars(text, "as characters");
+        let sum = field(text, "Checksum:");
+        let from_chars = in_file
+            .clone()
             .or_else(|| loose_chars(text))
             .map(|c| -> Result<BackupKey> {
+                if c.chars().filter(|c| *c != '-').count() != KEY_CHARS {
+                    return Err(Error::BadRecoveryKit(format!(
+                        "the key has {KEY_CHARS} characters, and this has more or fewer"
+                    )));
+                }
                 let b = Zeroizing::new(crockford_decode(&c)?);
-                let k = b
-                    .get(..32)
+                b.get(..32)
                     .and_then(SecretKey32::from_slice)
                     .map(BackupKey)
-                    .ok_or_else(|| {
-                        Error::BadRecoveryKit("the key characters are too short".into())
-                    })?;
-                if let Some(c) = field(text, "Checksum:")
-                    && !c.eq_ignore_ascii_case(&k.checksum())
-                {
-                    return Err(Error::BadRecoveryKit(
-                        "the key characters don't match their checksum (a typo or a damaged file)"
-                            .into(),
-                    ));
-                }
-                Ok(k)
+                    .ok_or_else(|| Error::BadRecoveryKit("the key characters are too short".into()))
             })
             .transpose()?;
+        for k in from_words.iter().chain(&from_chars) {
+            if sum
+                .as_ref()
+                .is_some_and(|c| !c.eq_ignore_ascii_case(&k.checksum()))
+            {
+                return Err(Error::BadRecoveryKit(
+                    "the key doesn't match its checksum (a typo or a damaged file)".into(),
+                ));
+            }
+        }
+        if from_words.is_none() && in_file.is_some() && sum.is_none() {
+            return Err(Error::BadRecoveryKit(
+                "this key file is damaged: the 24 words and the checksum are not readable, so the \
+                 key characters can't be checked"
+                    .into(),
+            ));
+        }
         match (from_words, from_chars) {
             (Some(w), Some(c)) if w.0.expose() != c.0.expose() => Err(Error::BadRecoveryKit(
                 "the words and the characters in this key file disagree (a typo?)".into(),
