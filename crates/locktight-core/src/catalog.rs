@@ -767,6 +767,13 @@ impl Catalog {
             .optional()?)
     }
 
+    /// The highest number that an item has. New ones get higher numbers, so if this one is
+    /// removed for good, its number is given out again.
+    pub fn last_number(&self) -> Result<i64> {
+        let last = "SELECT coalesce(max(node_id), 0) FROM nodes";
+        Ok(self.conn.query_row(last, [], |r| r.get(0))?)
+    }
+
     /// The item with this lasting identity, deleted or not.
     pub fn node_by_uid(&self, uid: i64) -> Result<Option<NodeRow>> {
         let id: Option<i64> = self

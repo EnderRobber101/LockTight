@@ -443,7 +443,7 @@ async fn requests_in_the_moment_an_upload_ends_reach_the_file() {
         let w = vec![write(old, 6, b" again"), write(new, 5, b" too"), resize];
         std::thread::sleep(Duration::from_millis(200));
         let mut st = fs.st.lock().unwrap();
-        commit::finish(&mut st, &prep.covered, cat).unwrap();
+        commit::finish(&mut st, &prep.covered, cat, true).unwrap();
         w
     };
     for w in waiting {

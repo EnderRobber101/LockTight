@@ -100,6 +100,8 @@ pub struct Overlay {
     tag_base: HashMap<u64, Attrs>,
     /// Files whose newest contents may not be on the disk for good yet.
     unsynced: BTreeSet<u64>,
+    /// Those of them that were safe, and have the mark only because they got another number.
+    renumbered: BTreeSet<u64>,
     /// How much had been written to `stage.db` when all of it was last on the disk for good.
     durable: u64,
     /// Files that were written to and that LockTight has not seen closed since (see `writers`).
@@ -121,8 +123,23 @@ pub struct Overlay {
     /// The lasting identity of the catalog items that rows stand for or sit in. An item's number
     /// alone can be given to another one after a purge.
     base_uid: HashMap<u64, i64>,
+    /// Rows that stand for items of a version of the vault that storage does not have yet.
+    attached: HashMap<u64, Attached>,
     /// Bumped on every change to any of this.
     generation: u64,
+}
+
+/// An upload was cut off after this Mac had made the new version of the vault, and before it was
+/// in storage. Its rows stay, because they may have the only copies. Each now stands for the item
+/// that it became, so that another edit, a move or a deletion is one of that item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attached {
+    /// What the row stood for before, and that item's lasting identity (none: it was new). It does
+    /// again if that version is dropped.
+    pub was: u64,
+    pub uid: Option<i64>,
+    /// The row as it was uploaded. If it still is, nothing is left to do once storage has it.
+    pub version: u64,
 }
 
 /// Length and modification time (seconds, nanoseconds) of a settled file.
@@ -224,6 +241,8 @@ impl Overlay {
                  accepted INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS incomplete (key INTEGER PRIMARY KEY, why TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS base_uid (key INTEGER PRIMARY KEY, uid INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS attached (key INTEGER PRIMARY KEY, was INTEGER NOT NULL,
+                 uid INTEGER, version INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS notes (n INTEGER PRIMARY KEY, text TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS boot (id TEXT NOT NULL);",
         )?;
@@ -239,6 +258,7 @@ impl Overlay {
             cleared: BTreeSet::new(),
             tag_base: HashMap::new(),
             unsynced: BTreeSet::new(),
+            renumbered: BTreeSet::new(),
             durable: 0,
             unsaved: BTreeSet::new(),
             wrote: HashMap::new(),
@@ -248,6 +268,7 @@ impl Overlay {
             incomplete: BTreeMap::new(),
             notes: Vec::new(),
             base_uid: HashMap::new(),
+            attached: HashMap::new(),
             generation: 0,
         };
         {
@@ -288,6 +309,19 @@ impl Overlay {
             let mut st = ov.db.prepare("SELECT key, uid FROM base_uid")?;
             ov.base_uid = st
                 .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut st = ov
+                .db
+                .prepare("SELECT key, was, uid, version FROM attached")?;
+            ov.attached = st
+                .query_map([], |r| {
+                    let a = Attached {
+                        was: r.get::<_, i64>(1)? as u64,
+                        uid: r.get(2)?,
+                        version: r.get::<_, i64>(3)? as u64,
+                    };
+                    Ok((r.get::<_, i64>(0)? as u64, a))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
         }
         // Without a recorded start, the folder comes from a version that did not keep track.
@@ -490,6 +524,7 @@ impl Overlay {
     }
 
     fn note_write(&mut self, key: u64) {
+        self.renumbered.remove(&key);
         self.writes += 1;
         self.wrote.insert(key, (self.writes, Instant::now()));
     }
@@ -654,6 +689,11 @@ impl Overlay {
         &self.unsynced
     }
 
+    /// Those that nobody wrote to since they were safe. They only got another number.
+    pub fn renumbered(&self) -> &BTreeSet<u64> {
+        &self.renumbered
+    }
+
     /// The contents of these files, as of the given versions, are on their way to the disk
     /// (`fsync`): record that together with the rows, and wait until all of it is there for good.
     /// A file that changed again keeps its mark. Don't call it while a write is under way: that
@@ -698,6 +738,7 @@ impl Overlay {
         self.durable = self.db.total_changes();
         for k in done {
             self.unsynced.remove(&k);
+            self.renumbered.remove(&k);
             self.dirty.remove(&k);
         }
         Ok(())
@@ -748,6 +789,29 @@ impl Overlay {
                     .execute("DELETE FROM base_uid WHERE key = ?1", [key as i64])?;
                 self.base_uid.remove(&key);
             }
+        }
+        Ok(())
+    }
+
+    pub fn attached(&self, key: u64) -> Option<Attached> {
+        self.attached.get(&key).copied()
+    }
+
+    pub fn set_attached(&mut self, key: u64, a: Attached) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO attached (key, was, uid, version) VALUES (?1, ?2, ?3, ?4)",
+            params![key as i64, a.was as i64, a.uid, a.version as i64],
+        )?;
+        self.attached.insert(key, a);
+        Ok(())
+    }
+
+    /// Storage has the newest version of the vault: what rows stood for before does not matter
+    /// any more.
+    pub fn clear_attached(&mut self) -> Result<()> {
+        if !self.attached.is_empty() {
+            self.db.execute("DELETE FROM attached", [])?;
+            self.attached.clear();
         }
         Ok(())
     }
@@ -976,9 +1040,14 @@ impl Overlay {
         self.clear_incomplete(key)?;
         self.set_conflict(key, None)?;
         self.set_seal(key, None)?;
+        self.renumbered.remove(&key);
         if self.unsynced.remove(&key) {
             self.db
                 .execute("DELETE FROM unsynced WHERE key = ?1", [key as i64])?;
+        }
+        if self.attached.remove(&key).is_some() {
+            self.db
+                .execute("DELETE FROM attached WHERE key = ?1", [key as i64])?;
         }
         self.finished(key, self.write_no(key))?;
         self.wrote.remove(&key);
@@ -1081,6 +1150,7 @@ impl Overlay {
             }
             self.dirty.remove(&g.key);
             self.unsynced.remove(&g.key);
+            self.renumbered.remove(&g.key);
             self.unsaved.remove(&g.key);
             self.wrote.remove(&g.key);
             self.seals.remove(&g.key);
@@ -1134,7 +1204,7 @@ impl Overlay {
         moved.key = new;
         self.db.execute_batch("BEGIN IMMEDIATE")?;
         let done = (|| -> Result<()> {
-            for table in ["unsaved", "seals", "conflicts"] {
+            for table in ["unsaved", "seals", "conflicts", "attached"] {
                 self.db.execute(
                     &format!("UPDATE OR REPLACE {table} SET key = ?2 WHERE key = ?1"),
                     [old as i64, new as i64],
@@ -1172,8 +1242,12 @@ impl Overlay {
             }
             return Err(e);
         }
+        let was_safe = self.renumbered.remove(&old) || !self.unsynced.contains(&old);
         if row.staged {
             let _ = std::fs::remove_file(&from);
+            if was_safe {
+                self.renumbered.insert(new);
+            }
             self.unsynced.insert(new);
         }
         self.unsynced.remove(&old);
@@ -1188,6 +1262,9 @@ impl Overlay {
         }
         if let Some(c) = self.conflicts.remove(&old) {
             self.conflicts.insert(new, c);
+        }
+        if let Some(a) = self.attached.remove(&old) {
+            self.attached.insert(new, a);
         }
         self.dirty.remove(&old);
         self.tag_base.remove(&old);

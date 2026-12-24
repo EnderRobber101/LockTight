@@ -24,7 +24,7 @@ use nfsserve::nfs::{
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use sha2::{Digest, Sha512};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn normalize(p: &str) -> String {
     let parts: Vec<&str> = p
@@ -207,6 +207,17 @@ impl View {
     }
 }
 
+/// What became of rows whose item the vault does not have any more ([`State::leave_gone`]).
+#[derive(Default)]
+pub struct Left {
+    /// Old key -> new key.
+    pub now: HashMap<u64, u64>,
+    /// Changed files that are new items now: key and name.
+    changed: Vec<(u64, String)>,
+    /// Those that moved to the top folder: key and old name.
+    moved: Vec<(u64, String)>,
+}
+
 /// Catalog copy + overlay + aliases, behind one lock.
 pub struct State {
     pub cat: Catalog,
@@ -215,7 +226,13 @@ pub struct State {
     pub ov: Overlay,
     /// node id -> file id the client knows it by (after a commit re-created it).
     n2i: HashMap<i64, u64>,
+    /// File id -> what it stands for. A file id never becomes another item's, because an app may
+    /// still have the file open.
     i2n: HashMap<u64, i64>,
+    /// The file ids of items whose number is another one's now, until `leave_gone` is through.
+    was_known: HashMap<u64, u64>,
+    /// The highest number that any catalog here had. See [`State::renumber`].
+    highest: i64,
     chunks: HashMap<i64, Arc<Vec<ChunkRef>>>,
     /// When folders last changed, so the client's directory caches are refreshed.
     dir_touched: HashMap<u64, (i64, u32)>,
@@ -297,11 +314,13 @@ const OLD_VERSION: &str = "It was done with an older version of LockTight, which
 impl State {
     pub fn new(cat: Catalog, ov: Overlay) -> State {
         State {
+            highest: cat.last_number().unwrap_or(i64::MAX),
             cat,
             generation: 0,
             ov,
             n2i: HashMap::new(),
             i2n: HashMap::new(),
+            was_known: HashMap::new(),
             chunks: HashMap::new(),
             dir_touched: HashMap::new(),
             epoch: (0, 0),
@@ -352,7 +371,11 @@ impl State {
     pub fn twins(&self, cat: &Catalog) -> Result<Vec<Twin>> {
         let mut found = Vec::new();
         for r in self.ov.rows() {
-            if r.deleted || (r.is_base() && !r.staged) || self.local_only(r.key) {
+            let attached = self.ov.attached(r.key);
+            if r.deleted
+                || (r.is_base() && !r.staged && attached.is_none())
+                || self.local_only(r.key)
+            {
                 continue;
             }
             let Some(path) = self.path_of(r.key) else {
@@ -361,6 +384,37 @@ impl State {
             let Some(n) = cat.resolve(&path)? else {
                 continue;
             };
+            if !self.same_folder(r.parent, n.parent_id, cat)? {
+                continue;
+            }
+            // Uploaded as it is, by an upload that was cut off before storage had all of it.
+            if r.key == n.node_id as u64
+                && attached.is_some_and(|a| a.version == r.version)
+                && self.ov.base_uid(r.key) == cat.uid_of(n.node_id)?
+            {
+                // Later writes are only in the file, not in the row, if LockTight was ended then.
+                let sure = !self.ov.unsynced().contains(&r.key)
+                    && !self.ov.incomplete().contains_key(&r.key);
+                let sha = match r.kind {
+                    Kind::File if r.staged && !sure => match n.sha512 {
+                        Some(sha) => Some(sha),
+                        None => continue,
+                    },
+                    _ => None,
+                };
+                found.push(Twin {
+                    key: r.key,
+                    version: r.version,
+                    uid: n.node_id,
+                    path,
+                    data: self.ov.data_path(r.key),
+                    sha,
+                });
+                continue;
+            }
+            if r.is_base() && !r.staged {
+                continue;
+            }
             let id = n.node_id as u64;
             let uid = cat.uid_of(n.node_id)?.unwrap_or(n.node_id);
             // An edit of that very item, or one whose place is taken here by something else.
@@ -387,6 +441,26 @@ impl State {
             });
         }
         Ok(found)
+    }
+
+    /// Is folder `here` the vault's folder `there`, or a new one that became it? The same path is
+    /// not enough: a folder may have been moved away, and another one to its place.
+    fn same_folder(&self, here: u64, there: Option<i64>, cat: &Catalog) -> Result<bool> {
+        let (mut here, mut there) = (here, there);
+        while let Some(t) = there {
+            if here < OVERLAY_BASE {
+                return Ok(here == t as u64);
+            }
+            // One that has a place of its own here is not it.
+            if self.ov.get(t as u64).is_some_and(|x| !x.deleted) {
+                return Ok(false);
+            }
+            let (Some(r), Some(n)) = (self.ov.get(here), cat.node(t)?) else {
+                return Ok(false);
+            };
+            (here, there) = (r.parent, n.parent_id);
+        }
+        Ok(false)
     }
 
     /// These are not the same after all.
@@ -514,10 +588,18 @@ impl State {
         Ok(key)
     }
 
-    /// Switch to the vault's current catalog, and let companion files follow it.
-    pub fn follow_vault(&mut self, cat: Catalog, changed_remotely: bool) -> Result<()> {
-        self.set_catalog(cat, changed_remotely);
-        self.follow_tags(true)
+    /// Switch to the vault's current catalog, and let companion files follow it. Next comes
+    /// [`State::reconcile`].
+    pub fn follow_vault(
+        &mut self,
+        cat: Catalog,
+        changed_remotely: bool,
+        published: bool,
+    ) -> Result<Left> {
+        self.set_catalog(cat, changed_remotely)?;
+        let left = self.leave_gone(published)?;
+        self.follow_tags(true)?;
+        Ok(left)
     }
 
     /// Compare companion files with the vault. With `update`, those not changed on this Mac now
@@ -578,7 +660,15 @@ impl State {
     }
 
     pub fn canon(&self, ino: u64) -> u64 {
-        self.i2n.get(&ino).map(|&n| n as u64).unwrap_or(ino)
+        let mut at = ino;
+        while let Some(&n) = self.i2n.get(&at) {
+            at = n as u64;
+            // Only keys of the overlay are never given out again, so only those are file ids too.
+            if at < OVERLAY_BASE {
+                break;
+            }
+        }
+        at
     }
 
     /// The same, for something that will be changed. An item gets another key when its upload
@@ -591,15 +681,78 @@ impl State {
         Ok(self.canon(ino))
     }
 
-    /// Remember that catalog node `node` is what the client knows as `ino`.
-    pub fn alias(&mut self, node: i64, ino: u64) {
-        if node as u64 == ino {
-            return;
-        }
-        if let Some(old) = self.i2n.insert(ino, node) {
+    /// Remember that item `key` is what the client knows as `ino`.
+    pub fn alias(&mut self, key: u64, ino: u64) -> Result<()> {
+        let old = match key == ino {
+            true => self.i2n.remove(&ino),
+            false => self.i2n.insert(ino, key as i64),
+        };
+        if let Some(old) = old
+            && self.n2i.get(&old) == Some(&ino)
+        {
             self.n2i.remove(&old);
         }
-        self.n2i.insert(node, ino);
+        if key == ino {
+            self.n2i.remove(&(key as i64));
+            return Ok(());
+        }
+        if key < OVERLAY_BASE {
+            self.n2i.insert(key as i64, ino);
+        }
+        // The item with that number, if it is there or comes back, needs another file id.
+        if ino < OVERLAY_BASE && !self.n2i.contains_key(&(ino as i64)) {
+            let own = self.ov.new_key()?;
+            self.n2i.insert(ino as i64, own);
+            self.i2n.insert(own, ino as i64);
+        }
+        Ok(())
+    }
+
+    /// Nobody has seen any file id yet.
+    pub fn forget_file_ids(&mut self) {
+        self.n2i.clear();
+        self.i2n.clear();
+    }
+
+    /// The catalog was `old`. A number in the new one may be another item's now: that of an item
+    /// that was removed for good, or of one in an unfinished version that was dropped for another
+    /// Mac's. The client may know that number, so such items get new file ids.
+    ///
+    /// A new item gets a number above all others. So below the highest one that is still the same
+    /// item, no number was given out again.
+    fn renumber(&mut self, old: &Catalog) -> Result<()> {
+        let last = self.cat.last_number()?;
+        let mut same = last.min(old.last_number()?);
+        while same > 0 {
+            let uid = self.cat.uid_of(same)?;
+            if uid.is_some() && uid == old.uid_of(same)? {
+                break;
+            }
+            same -= 1;
+        }
+        for x in same + 1..=last.min(self.highest) {
+            if self.cat.node(x)?.is_none() {
+                continue;
+            }
+            let ino = self.n2i.remove(&x).unwrap_or(x as u64);
+            self.was_known.insert(x as u64, ino);
+            self.i2n.insert(ino, OVERLAY_BASE as i64); // no item ever has that key
+            let own = self.ov.new_key()?;
+            self.alias(x as u64, own)?;
+        }
+        self.highest = self.highest.max(last);
+        Ok(())
+    }
+
+    /// What was `old` before the catalog changed is `new` now. Files that are open stay open.
+    fn follow(&mut self, old: u64, new: u64) -> Result<()> {
+        let there = (self.cat.node(old as i64)?).is_some_and(|n| n.deleted_at.is_none());
+        let ino = match self.was_known.remove(&old) {
+            Some(ino) => ino,
+            None if there => return Ok(()),
+            None => self.present(old),
+        };
+        self.alias(new, ino)
     }
 
     pub fn view(&self, key: u64) -> Option<View> {
@@ -692,6 +845,13 @@ impl State {
         false
     }
 
+    /// Has something else taken the place that item `n` has in the vault?
+    pub fn place_is_taken(&self, n: &NodeRow) -> bool {
+        n.parent_id
+            .and_then(|d| self.lookup(d as u64, &n.name))
+            .is_some_and(|k| k != n.node_id as u64)
+    }
+
     /// Is `anc` the same as, or a parent of, `key`?
     fn is_within(&self, key: u64, anc: u64) -> bool {
         let mut k = key;
@@ -756,8 +916,9 @@ impl State {
 
     /// Replace the catalog copy (after a commit or sync). `changed_remotely` refreshes every
     /// folder's time so the client re-reads listings.
-    pub fn set_catalog(&mut self, cat: Catalog, changed_remotely: bool) {
-        self.cat = cat;
+    pub fn set_catalog(&mut self, cat: Catalog, changed_remotely: bool) -> Result<()> {
+        let old = std::mem::replace(&mut self.cat, cat);
+        self.renumber(&old)?;
         self.generation += 1;
         self.chunks.clear();
         let mut c = self.tags.borrow_mut();
@@ -767,6 +928,7 @@ impl State {
         if changed_remotely {
             self.epoch = now();
         }
+        Ok(())
     }
 
     /// Make every folder look changed, so the client re-reads listings.
@@ -779,14 +941,14 @@ impl State {
         own.max(t).max(self.epoch)
     }
 
-    /// After the catalog changed underneath (another Mac's commit), fix rows whose catalog node
-    /// is gone: staged contents and folders become new items, deletes and moves are dropped,
-    /// and rows left without a parent move to the top folder.
+    /// The first step after the catalog changed underneath (another Mac's commit): fix rows whose
+    /// catalog node is gone. Staged contents and folders become new items, deletes and moves are
+    /// dropped, and rows left without a parent move to the top folder.
     ///
-    /// Whatever would now replace something that it was not made from is held back.
-    pub fn reconcile(&mut self) -> Result<Vec<String>> {
-        let mut notes = Vec::new();
-        let mut changed = Vec::new();
+    /// `published`: storage has this version. If not, another Mac's may still take its place, so
+    /// what was deleted with it stays noted.
+    pub fn leave_gone(&mut self, published: bool) -> Result<Left> {
+        let mut left = Left::default();
         let gone: Vec<u64> = self
             .ov
             .referenced()
@@ -807,16 +969,58 @@ impl State {
             .cloned()
             .collect();
         for r in base {
+            if r.deleted
+                && !published
+                && self.ov.base_uid(r.key).is_some()
+                && self.cat.uid_of(r.key as i64)? == self.ov.base_uid(r.key)
+            {
+                continue;
+            }
+            if let Some(a) = self.ov.attached(r.key) {
+                // The version that it was uploaded with never got to storage, and another Mac's
+                // took its place. So it is what it was before that.
+                let there = a.uid.is_some()
+                    && (a.was == r.key || self.ov.get(a.was).is_none())
+                    && self.cat.uid_of(a.was as i64)? == a.uid
+                    && (self.cat.node(a.was as i64)?).is_some_and(|n| n.deleted_at.is_none());
+                if r.deleted {
+                    self.ov.remove(r.key, false)?;
+                    if there && let Some(mut d) = self.row_of(a.was) {
+                        d.deleted = true;
+                        self.put(d)?;
+                    }
+                    continue;
+                }
+                if !there && !r.staged && r.kind == Kind::File {
+                    // Its contents were only in the vault, and the other Mac removed them there.
+                    self.ov.remove(r.key, false)?;
+                    continue;
+                }
+                let free = a.was >= OVERLAY_BASE && self.ov.get(a.was).is_none();
+                let k = if there || free {
+                    a.was
+                } else {
+                    self.ov.new_key()?
+                };
+                self.ov.rekey(r.key, k)?;
+                self.note_uid(k)?;
+                self.follow(r.key, k)?;
+                left.now.insert(r.key, k);
+                continue;
+            }
             if r.deleted || (!r.staged && r.kind != Kind::Dir) {
                 self.ov.remove(r.key, false)?;
             } else {
                 let k = self.ov.new_key()?;
                 self.ov.rekey(r.key, k)?;
+                self.follow(r.key, k)?;
+                left.now.insert(r.key, k);
                 if r.kind != Kind::Dir {
-                    changed.push((k, r.name));
+                    left.changed.push((k, r.name));
                 }
             }
         }
+        self.was_known.clear();
         // A folder changed here got a new number above, and what is in it went along. For the rest,
         // the folder is gone.
         let orphans: Vec<Row> = self
@@ -832,16 +1036,31 @@ impl State {
             }
             r.parent = ROOT;
             let name = self.free_name(&r.name);
-            notes.push(format!(
-                "{}: its folder is gone; moved to the top as {name}",
-                r.name
-            ));
+            left.moved.push((r.key, r.name));
             r.name = name;
             self.put(r)?;
         }
+        Ok(left)
+    }
+
+    /// The last step after the catalog changed underneath. Whatever would now replace something
+    /// that it was not made from is held back. Returns what to tell the person.
+    pub fn reconcile(&mut self, left: Left) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
+        for (key, was) in left.moved {
+            if let Some(r) = self.ov.get(key) {
+                notes.push(format!(
+                    "{was}: its folder is gone; moved to the top as {}",
+                    r.name
+                ));
+            }
+        }
         self.note_uids()?;
         self.hold_conflicts()?;
-        for (key, name) in changed {
+        for (key, name) in left.changed {
+            if self.ov.get(key).is_none() {
+                continue; // the vault has the very same
+            }
             notes.push(if self.ov.conflict(key).is_some() {
                 format!(
                     "The vault got another version of {name} after you changed it. Yours is held \
@@ -2448,10 +2667,19 @@ impl MountFs {
 
     /// Settle everything (before the mount ends).
     pub fn settle_all(&self) -> Result<()> {
+        self.settle_these(|ov| ov.unsynced())
+    }
+
+    /// Settle the files that were settled before they got another number.
+    pub fn settle_renumbered(&self) -> Result<()> {
+        self.settle_these(|ov| ov.renumbered())
+    }
+
+    fn settle_these(&self, which: impl Fn(&Overlay) -> &BTreeSet<u64>) -> Result<()> {
         let keys: Vec<u64> = {
             let mut st = self.st.lock().unwrap();
             st.ov.flush()?;
-            st.ov.unsynced().iter().copied().collect()
+            which(&st.ov).iter().copied().collect()
         };
         self.settle(&keys)
     }

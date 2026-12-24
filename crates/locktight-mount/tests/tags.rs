@@ -293,7 +293,7 @@ async fn companion_files_follow_the_vault_unless_changed_here() {
     fs.st
         .lock()
         .unwrap()
-        .follow_vault(fx.v.catalog_copy().unwrap(), true)
+        .follow_vault(fx.v.catalog_copy().unwrap(), true, true)
         .unwrap();
     assert_eq!(seen(&fs, "/docs", "a.txt").await, Some(tag("theirs")));
     assert_eq!(ino(&fs, "/docs/._a.txt").await.unwrap(), id, "same file");

@@ -16,7 +16,7 @@
 
 use crate::fs::{State, View};
 use crate::ino::OVERLAY_BASE;
-use crate::stage::{HELD_CONFLICT, Kind, Row};
+use crate::stage::{Attached, HELD_CONFLICT, Kind, Row};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, CatalogOp, NodeRow};
 use locktight_core::preflight::{ChangeSet, FileChange, LeftOut, MetaChange, Overwrite, Rename};
@@ -194,17 +194,29 @@ struct Places<'a> {
     rows: &'a [Row],
     /// The item that the vault has where a row goes (looked up once).
     there: HashMap<u64, NodeRow>,
+    /// The same for rows in a new folder that becomes one with a deleted one, if that one stays.
+    inside: HashMap<u64, NodeRow>,
 }
 
 impl<'a> Places<'a> {
     fn new(st: &'a State, rows: &'a [Row]) -> Result<Places<'a>> {
-        let mut there = HashMap::new();
+        let mut p = Places {
+            st,
+            rows,
+            there: HashMap::new(),
+            inside: HashMap::new(),
+        };
         for r in rows.iter().filter(|r| !r.deleted) {
             if let Some(n) = st.vault_item_at(r)? {
-                there.insert(r.key, n);
+                p.there.insert(r.key, n);
+            } else if let Some(d) = st.ov.get(r.parent).and_then(|d| p.one_with(d))
+                && let Some(n) = st.cat.child(d as i64, &r.name)?
+                && n.node_id as u64 != r.key
+            {
+                p.inside.insert(r.key, n);
             }
         }
-        Ok(Places { st, rows, there })
+        Ok(p)
     }
 
     /// The file or folder in the vault that `r` takes the place of (not one that was moved away).
@@ -212,6 +224,22 @@ impl<'a> Places<'a> {
         let n = self.there.get(&r.key)?;
         let moved = |x: &Row| !x.deleted;
         (!self.st.ov.get(n.node_id as u64).is_some_and(moved)).then_some(n)
+    }
+
+    /// The folder in the vault, deleted here, that has the place of new folder `r`. Not by where
+    /// that one was last, because it may have been moved before, and not by the path, because a
+    /// folder around it may have been.
+    fn one_with(&self, r: &Row) -> Option<u64> {
+        if r.is_base() || r.deleted || r.kind != Kind::Dir {
+            return None;
+        }
+        let around = match r.parent < OVERLAY_BASE {
+            true => r.parent,
+            false => self.one_with(self.st.ov.get(r.parent)?)?,
+        };
+        let n = self.st.cat.child(around as i64, &r.name).ok()??;
+        let key = n.node_id as u64;
+        (n.is_dir() && self.st.ov.get(key).is_some_and(|x| x.deleted)).then_some(key)
     }
 
     /// `rows` and everything that cannot go without them.
@@ -273,10 +301,13 @@ impl<'a> Places<'a> {
                 }
             };
             // Does what is in its place stay there after all?
-            let taken = self.there.get(&r.key).is_some_and(|n| {
-                let both = !r.is_base() && r.kind == Kind::Dir && n.is_dir();
+            let there = self.there.get(&r.key).or_else(|| self.inside.get(&r.key));
+            let taken = there.is_some_and(|n| {
                 let k = n.node_id as u64;
-                !both && (out.kept.contains(&k) || out.rows.contains(&k))
+                // Two folders become one, but not if the one in the vault was moved: then it is
+                // still a folder of its own, in another place.
+                let both = !r.is_base() && r.kind == Kind::Dir && n.is_dir();
+                out.rows.contains(&k) || (!both && out.kept.contains(&k))
             });
             if inside || taken {
                 out.rows.insert(r.key);
@@ -462,9 +493,12 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
             continue;
         }
         bind.row(r);
-        let node = st
-            .cat
-            .node(r.key as i64)?
+        let node = st.cat.node(r.key as i64)?;
+        if r.deleted && node.as_ref().is_some_and(|n| n.deleted_at.is_some()) {
+            // Already done, by an upload that is not finished.
+            continue;
+        }
+        let node = node
             .filter(|n| n.deleted_at.is_none())
             .ok_or_else(|| Error::NotFound(format!("staged item {} is gone", r.name)))?;
         let base_path = st.cat.path_of(node.node_id)?;
@@ -472,19 +506,22 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
         if out.kept.contains(&r.key) {
             // The new folder in its place becomes one with it, so it is not deleted any more. With
             // its row left, it would hide what is held in there.
-            let one = |x: &Row| {
-                !x.deleted
-                    && !x.is_base()
-                    && x.kind == Kind::Dir
-                    && (x.parent, &x.name) == (r.parent, &r.name)
-                    && !out.rows.contains(&x.key)
-            };
+            let one = |x: &Row| !out.rows.contains(&x.key) && places.one_with(x) == Some(r.key);
             if node.is_dir() && rows.iter().any(one) {
                 covered.push((r.key, r.version, None));
                 continue;
             }
             changes.notes.push(format!(
                 "{base_path} stays in the vault, because what replaces it is not uploaded yet"
+            ));
+            continue;
+        }
+        if local && !st.place_is_taken(&node) {
+            // Some programs put the old version there for a moment while they save, and take it
+            // back if that fails.
+            changes.notes.push(format!(
+                "{base_path} stays in the vault. On this Mac it is in a place for macOS helper \
+                 files, which are not uploaded"
             ));
             continue;
         }
@@ -710,7 +747,17 @@ pub fn stage_files(st: &State, p: &Prepared, work: &Path) -> Result<Vec<(PathBuf
 /// After a successful commit: drop the rows it covered (unless they changed meanwhile, in
 /// which case they are re-keyed onto the new catalog node), keep the client's file ids stable,
 /// and switch to the new catalog. Returns keys whose staged files are gone.
-pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u64>> {
+///
+/// If storage does not have that catalog yet (`published` is false), all rows with contents or a
+/// place stay, and stand for the items that they became: see [`crate::stage::Attached`].
+///
+/// Call it once for a commit: a row that is not there any more counts as deleted meanwhile.
+pub fn finish(
+    st: &mut State,
+    covered: &[Covered],
+    cat: Catalog,
+    published: bool,
+) -> Result<Vec<u64>> {
     let mut dropped_fds = Vec::new();
     // Resolve each covered item's new node in the new catalog; shallow paths first so folders
     // are re-keyed before their contents.
@@ -724,7 +771,7 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
         resolved.push((d, *key, *version, node));
     }
     resolved.sort_by_key(|r| r.0);
-    st.set_catalog(cat, false);
+    st.set_catalog(cat, false)?;
     for (_, key, version, node) in resolved {
         // Tags removed while the commit ran stay removed on the item's new node.
         if let Some(n) = node
@@ -737,12 +784,31 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
         }
         let ino = st.present(key);
         let cur = st.ov.get(key).cloned();
+        if !published
+            && let Some(n) = node
+            && cur.is_some()
+            && st.ov.attached(key).is_none()
+        {
+            let uid = match key < OVERLAY_BASE {
+                true => st.ov.base_uid(key),
+                false => None,
+            };
+            debug_assert!(n as u64 != key || uid.is_some());
+            st.ov.set_attached(
+                key,
+                Attached {
+                    was: key,
+                    uid,
+                    version,
+                },
+            )?;
+        }
         match (cur, node) {
-            (Some(c), Some(n)) if c.version == version => {
+            (Some(c), Some(n)) if c.version == version && published => {
                 st.ov.remove(key, false)?;
                 st.ov.reparent(key, n as u64)?;
                 st.note_uid(n as u64)?;
-                st.alias(n, ino);
+                st.alias(n as u64, ino)?;
                 dropped_fds.push(key);
             }
             (Some(_), Some(n)) => {
@@ -752,10 +818,22 @@ pub fn finish(st: &mut State, covered: &[Covered], cat: Catalog) -> Result<Vec<u
                     dropped_fds.push(key);
                 }
                 st.note_uid(n as u64)?;
-                st.alias(n, ino);
+                st.alias(n as u64, ino)?;
             }
             (Some(c), None) if c.version == version => {
-                st.ov.remove(key, false)?;
+                let deleted =
+                    c.deleted && (st.cat.node(key as i64)?).is_none_or(|n| n.deleted_at.is_some());
+                if deleted && !published {
+                    // Noted until storage has that version: see `State::reconcile`.
+                } else if c.staged && !c.deleted {
+                    // It was moved to where only macOS's helper files are, with an edit that is
+                    // nowhere else. The vault has given up its item, so this is one of its own.
+                    let own = st.ov.new_key()?;
+                    st.ov.rekey(key, own)?;
+                    dropped_fds.push(key);
+                } else {
+                    st.ov.remove(key, false)?;
+                }
             }
             (Some(_), None) => {}
             (None, Some(n)) => {

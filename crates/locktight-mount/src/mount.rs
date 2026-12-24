@@ -1920,6 +1920,7 @@ pub async fn stage_file_for_test(
     }
     if closed {
         fs.op_commit(id).await.map_err(|e| fail("close", e))?;
+        fs.all_closed()?;
     }
     fs.settle_all()
 }
@@ -1946,21 +1947,24 @@ pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<Moun
     let ov = Overlay::open(&vault_dir.join("stage"))?;
     let mut st = State::new(vault.catalog_copy()?, ov);
     st.hold_unproven()?;
+    let published = vault.is_published();
+    let left = st.leave_gone(published)?;
     st.follow_tags(true)?;
-    if vault.is_published() {
-        let (same, other): (Vec<_>, Vec<_>) =
-            st.twins(&st.cat)?.into_iter().partition(|t| t.is_same());
-        st.note_differs(&other);
-        if !same.is_empty() {
-            tracing::info!("{} file(s) had been uploaded already", same.len());
-            let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
-            commit::finish(&mut st, &done, vault.catalog_copy()?)?;
-        }
+    let (same, other): (Vec<_>, Vec<_>) = st.twins(&st.cat)?.into_iter().partition(|t| t.is_same());
+    st.note_differs(&other);
+    if !same.is_empty() {
+        tracing::info!("{} file(s) had been uploaded already", same.len());
+        let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
+        commit::finish(&mut st, &done, vault.catalog_copy()?, published)?;
     }
     // Nobody is looking yet, so what happened is kept until someone does.
-    for n in st.reconcile()? {
+    for n in st.reconcile(left)? {
         st.ov.add_note(n)?;
     }
+    if published {
+        st.ov.clear_attached()?;
+    }
+    st.forget_file_ids();
     let (uid, gid) = uid_gid();
     let fs = Arc::new(MountFs::new(st, store, uid, gid));
     fs.zip_folders.store(opts.zip_folders, Ordering::Relaxed);
@@ -2003,17 +2007,30 @@ pub async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Ve
         // Items may get other keys here too: not in the middle of a write.
         let _still = fs.hold_writes();
         let mut st = fs.st.lock().unwrap();
-        st.follow_vault(cat, remote)?;
+        let published = vault.is_published();
+        let left = st.follow_vault(cat, remote, published)?;
         st.note_differs(&other);
         // One that was written to meanwhile is a new version of the vault's file.
-        let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
-        if !done.is_empty() {
-            commit::finish(&mut st, &done, vault.catalog_copy()?)?;
+        let mut done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
+        for c in &mut done {
+            c.0 = left.now.get(&c.0).copied().unwrap_or(c.0);
         }
-        st.reconcile()?
+        if !done.is_empty() {
+            commit::finish(&mut st, &done, vault.catalog_copy()?, true)?;
+        }
+        let notes = st.reconcile(left)?;
+        if published {
+            st.ov.clear_attached()?;
+        }
+        notes
     };
     fs.store.set_blobs(ctx.blobs.clone());
     fs.drop_all_fds();
+    // Files that got another number are marked as not safely saved until this. Without it, they
+    // would be held back if the process ended now.
+    if let Err(e) = fs.settle_renumbered() {
+        tracing::warn!("saving the waiting files after an upload: {e}");
+    }
     let live = fs.store.blob_ids();
     let pc = fs.store.pages.clone();
     tokio::task::spawn_blocking(move || pc.retain_blobs(&live))
@@ -2198,6 +2215,8 @@ async fn commit_held(
     }
     let fs = fs.clone();
     let progress = vault.progress.clone();
+    let before = vault.commit_id()?;
+    let mut noted = false;
     let result = async {
         // Before the renames and deletions too: all of these changes go, or none.
         let size = |p: &Path| std::fs::symlink_metadata(p).map_or(0, |m| m.len());
@@ -2219,7 +2238,8 @@ async fn commit_held(
             // A write under way must not land in a file that is removed here.
             let _still = fs.hold_writes();
             let mut st = fs.st.lock().unwrap();
-            commit::finish(&mut st, &prep.covered, cat)?
+            noted = true;
+            commit::finish(&mut st, &prep.covered, cat, true)?
         };
         for k in gone {
             fs.drop_fd(k);
@@ -2228,6 +2248,20 @@ async fn commit_held(
     }
     .await;
     let _ = std::fs::remove_dir_all(&work);
+    // It failed after the vault had got its new version on this Mac, maybe not yet in storage.
+    if result.is_err() && !noted && vault.commit_id()? != before {
+        let r = (|| -> Result<()> {
+            let cat = learn_new_data(vault, &fs)?;
+            let _still = fs.hold_writes();
+            let mut st = fs.st.lock().unwrap();
+            commit::finish(&mut st, &prep.covered, cat, vault.is_published())?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            tracing::warn!("noting what an upload that was cut off had done: {e}");
+        }
+        fs.drop_all_fds();
+    }
     // Whatever happened, show the vault as it now is.
     let refreshed = progress
         .control
