@@ -149,6 +149,25 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// The trash of the place where a vault or a backup is: `drive`, or `local:` and a folder.
+public struct TrashPlace: Sendable {
+    /// Nobody but the person empties the one on a disk.
+    let folder: String?
+
+    public init(of place: String) {
+        folder = place.hasPrefix("local:") ? String(place.dropFirst("local:".count)) + "/LockTight/Trash" : nil
+    }
+
+    /// Its name within a sentence.
+    public var name: String { folder == nil ? "the Drive trash" : "the folder LockTight/Trash" }
+
+    /// What happens to the files in it, as sentences.
+    public var about: String {
+        guard let folder else { return "Google Drive empties its trash after 30 days." }
+        return "On a disk, the trash is the folder \(folder). It takes up space until you delete it."
+    }
+}
+
 public struct VaultsReply: Codable, Sendable {
     public var vaults: [VaultEntry]
 }
@@ -176,11 +195,15 @@ public struct DriveStatus: Codable, Equatable, Sendable {
     /// The Google Cloud project works, but the Drive API is not turned on in it. Known only after
     /// asking Google (`drive status --verify`).
     public var apiOff: Bool?
+    /// A sign-in is saved, but macOS did not hand it over (somebody clicked Deny, say): why, and
+    /// what to do. Google did not sign LockTight out.
+    public var kept: String?
 
-    public init(configured: Bool, signedIn: Bool, apiOff: Bool? = nil) {
+    public init(configured: Bool, signedIn: Bool, apiOff: Bool? = nil, kept: String? = nil) {
         self.configured = configured
         self.signedIn = signedIn
         self.apiOff = apiOff
+        self.kept = kept
     }
 }
 
@@ -374,6 +397,8 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var kit: KitState?
     /// What happened to waiting Finder changes that the person did not do.
     public var notes: [String]?
+    /// Why what is kept offline is not all on this Mac.
+    public var offlineProblem: String?
 
     /// What the mode allows at once (older mounts do not report it).
     public var downloadsAtOnce: Int?
@@ -520,8 +545,11 @@ public struct LeftOut: Codable, Equatable, Sendable, Identifiable {
     /// Nothing of a held Finder edit is missing. LockTight only does not know where it belongs, or
     /// whether it may replace what the vault has there.
     public var isWhole: Bool {
-        ["older version of LockTight", "different version of", "something other than LockTight"].contains { reason.contains($0) }
+        isRecovered || ["older version of LockTight", "different version of", "something other than LockTight"].contains { reason.contains($0) }
     }
+
+    /// A folder with files that LockTight found on this Mac and that it knows no names for.
+    public var isRecovered: Bool { reason.contains("without their names") }
 
     /// The vault has something else in its place, so keeping this one replaces that one.
     public var replacesAnother: Bool { reason.contains("different version of") }
@@ -741,6 +769,8 @@ public struct CheckPlanReply: Codable, Equatable, Sendable {
     public var bytesRemaining: UInt64
     /// Nil until a download speed has been measured.
     public var estSecs: Double?
+    /// How many objects a paused check has already looked at that this one does not continue.
+    public var discards: UInt64?
 }
 
 public struct BlobDamage: Codable, Equatable, Sendable, Identifiable {
@@ -911,7 +941,7 @@ public struct StorageSpace: Codable, Equatable, Sendable {
     /// Everything in the account (Drive, Gmail, Photos) or on the disk.
     public var used: UInt64
     public var free: UInt64?
-    /// In the Drive trash (still counts until emptied).
+    /// In the Drive trash, or in the folder LockTight/Trash of a disk (counts until emptied).
     public var trash: UInt64?
 }
 
@@ -963,7 +993,7 @@ public struct CleanupPlanReply: Codable, Equatable, Sendable {
     public var repack: RepackInfo?
     /// Whole uploads nothing records (deleted; counted in `blobsFreed`). Nil from an older mount.
     public var orphans: Int?
-    /// Other unused leftovers of this vault, moved to the Drive trash.
+    /// Other unused leftovers of this vault, moved to the trash.
     public var strays: Int?
     public var strayBytes: UInt64?
     /// Files in the folder that aren't this vault's: never touched.
@@ -977,7 +1007,7 @@ public struct CleanupJobData: Codable, Equatable, Sendable {
     public var blobsWritten: Int
     public var bytesMoved: UInt64
     public var filesVerified: Int
-    /// Stray files moved to the Drive trash. Nil from an older mount.
+    /// Stray files moved to the trash. Nil from an older mount.
     public var straysTrashed: Int?
     /// The repacking was not done, because it would have been other work than the preview showed.
     public var repackLeftOut: Bool?

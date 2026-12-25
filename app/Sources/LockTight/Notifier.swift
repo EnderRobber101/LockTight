@@ -13,7 +13,11 @@ enum Notifier {
             && ProcessInfo.processInfo.environment["LOCKTIGHT_NO_NOTIFICATIONS"] == nil
     }
 
+    /// What was posted last, for the self-tests.
+    private(set) static var last = ""
+
     static func post(_ title: String, _ body: String, force: Bool = false) {
+        last = "\(title): \(body)"
         guard available, force || !NSApp.isActive else { return }
         let center = UNUserNotificationCenter.current()
         let send = {

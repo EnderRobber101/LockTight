@@ -26,10 +26,35 @@ public struct AutoLockPolicy: Equatable, Sendable {
         minutes.map { unlockedAt.addingTimeInterval(TimeInterval($0 * 60)) }
     }
 
-    public func shouldLock(now: Date, unlockedAt: Date, jobRunning: Bool) -> Bool {
-        guard let d = deadline(unlockedAt: unlockedAt) else { return false }
-        return now >= d && !jobRunning
+    /// `openFor`: seconds since the unlock, by a `Stopwatch`.
+    public func shouldLock(openFor: TimeInterval, jobRunning: Bool) -> Bool {
+        guard let m = minutes else { return false }
+        return openFor >= TimeInterval(m * 60) && !jobRunning
     }
+}
+
+/// The time since a moment. It goes on while the Mac sleeps, and does not change when somebody
+/// sets the Mac's clock.
+public struct Stopwatch: Sendable {
+    private let start = ContinuousClock.now
+    public init() {}
+
+    public var elapsed: TimeInterval {
+        let d = start.duration(to: .now).components
+        return TimeInterval(d.seconds) + TimeInterval(d.attoseconds) / 1e18
+    }
+}
+
+extension Date {
+    /// Seconds since this time. Nil for a time that is still to come: this Mac's clock was wrong
+    /// when it was noted, so it says nothing, and must not hold anything up until it comes.
+    public func age(at now: Date = Date()) -> TimeInterval? {
+        let s = now.timeIntervalSince(self)
+        return s < -60 ? nil : max(0, s)
+    }
+
+    /// This time, unless it is still to come.
+    func ifPast(_ now: Date) -> Date? { age(at: now) == nil ? nil : self }
 }
 
 /// What happens to an unlocked vault when the Mac goes to sleep.

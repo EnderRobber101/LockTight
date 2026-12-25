@@ -49,6 +49,9 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     public let unread: [BackupUnread]?
     /// Backups made with earlier keys that are still kept.
     public let oldBackups: [OldBackup]?
+    /// Versions that this Mac did not make, and how long they stay.
+    public let unknownVersions: [UInt64]?
+    public let unknownUntil: Int64?
 
     /// Something that the last backup could not read is there again, so the next one need not wait
     /// for its time.
@@ -90,7 +93,7 @@ public struct BackupStatus: Codable, Equatable, Sendable {
         if isHalfDeleted { return "deleting this backup is not finished" }
         switch placeProblem {
         case .uncertain: return "LockTight has to know which folder this backup is in"
-        case .missing: return "the backup disk isn't connected"
+        case .missing: return "its folder isn't there, maybe because the disk isn't connected"
         case .empty: return isDriveTarget ? nil : "its folder holds none of this backup's files"
         case nil: return nil
         }
@@ -100,8 +103,9 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     /// A stopped one waits for its next time instead of starting again an hour later.
     public var handledAt: Date? {
         let stopped = lastRun.flatMap { $0.stopped == true ? $0.startedAt : nil }
-        return [lastSuccessAt, stopped].compactMap { $0 }.max()
-            .map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        let now = Date()
+        return [lastSuccessAt, stopped]
+            .compactMap { $0.flatMap { Date(timeIntervalSince1970: TimeInterval($0)).ifPast(now) } }.max()
     }
 
     public var isDriveTarget: Bool { target == "drive" }
@@ -137,19 +141,30 @@ public struct OldBackup: Codable, Equatable, Sendable, Identifiable {
     public let versions: [[Int64]]
     /// How many files are only in it, if this Mac knows.
     public let onlyThere: UInt64?
+    /// How many of them were deleted on this Mac.
+    public let deleted: UInt64?
     public let examples: [String]
+    /// Its version that the person keeps.
+    public let pinned: UInt64?
     public let why: String
     public var id: String { backupId ?? why }
 
     /// What is lost when it is given up.
     public var loss: String {
+        var s: String
         switch onlyThere {
-        case nil: "This Mac has no list of its files, so nobody can say what only it has."
-        case 0: "The new backup has every file of it."
+        case nil: s = "This Mac has no list of its files, so nobody can say what only it has."
+        case 0: s = "The new backup has every file of it."
         case let n?:
-            "\(n) file\(n == 1 ? " is" : "s are") only in it: \(examples.prefix(5).joined(separator: ", "))"
+            s = "\(n) file\(n == 1 ? " is" : "s are") only in it: \(examples.prefix(5).joined(separator: ", "))"
                 + (n > 5 && examples.count >= 5 ? ", and \(n - 5) more." : ".")
+            if let d = deleted, d > 0 {
+                s += d < n ? " \(d) of them \(d == 1 ? "was" : "were") deleted on this Mac."
+                    : n == 1 ? " It was deleted on this Mac." : " All of them were deleted on this Mac."
+            }
         }
+        if let pinned { s += " It also has version \(pinned), which you chose to keep." }
+        return s
     }
 }
 
@@ -668,6 +683,13 @@ public enum BackupSchedule {
         return calendar.date(bySettingHour: hour, minute: 0, second: 0, of: slot) ?? slot
     }
 
+    /// Whole days since the last good backup, once that is so long ago that the person should hear
+    /// of it: 3 days with a daily backup, 14 with a weekly one.
+    public static func overdueDays(_ schedule: String, lastSuccess: Date?, now: Date = Date()) -> Int? {
+        guard let days = lastSuccess?.age(at: now).map({ Int($0 / 86_400) }) else { return nil }
+        return days >= (schedule == "weekly" ? 14 : 3) ? days : nil
+    }
+
     /// The next scheduled time after `now`.
     public static func nextSlot(_ schedule: String, after now: Date, calendar: Calendar = .current) -> Date {
         let step = schedule == "weekly" ? 7 : 1
@@ -682,10 +704,11 @@ public enum BackupSchedule {
                              now: Date, retryAfter: TimeInterval = 3600,
                              calendar: Calendar = .current) -> Bool
     {
-        if let a = lastAttempt, now.timeIntervalSince(a) < retryAfter, a > (lastSuccess ?? .distantPast) {
+        let success = lastSuccess?.ifPast(now)
+        if let a = lastAttempt?.ifPast(now), now.timeIntervalSince(a) < retryAfter, a > (success ?? .distantPast) {
             return false
         }
-        guard let s = lastSuccess else { return true }
+        guard let s = success else { return true }
         return s < lastSlot(schedule, now: now, calendar: calendar)
     }
 }

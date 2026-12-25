@@ -109,6 +109,10 @@ struct MenuContent: View {
                 Label("Backing Up…", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
             }
             .disabled(true)
+        } else if b.unreadable != nil {
+            Button { openBackups() } label: {
+                Label("Fix Backup…", systemImage: "exclamationmark.triangle").frame(maxWidth: .infinity)
+            }
         } else if b.status?.needsKeyCheck == true {
             Button { openBackups() } label: {
                 Label("Check Key…", systemImage: "key").frame(maxWidth: .infinity)

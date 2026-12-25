@@ -221,7 +221,10 @@ final class AppModel {
     var storageUpdated: Date?
     var storageLoading = false
     var mountpoint: String?
-    var unlockedAt: Date?
+    var unlockedAt: Date? {
+        didSet { open = unlockedAt.map { _ in Stopwatch() } }
+    }
+    @ObservationIgnored private var open: Stopwatch?
     var banner: Banner?
     var section: Section = .overview
     /// Why Touch ID can't be used, or nil if it can.
@@ -306,6 +309,8 @@ final class AppModel {
 
     /// The setup pages are open to create or recover one more vault, while the others are locked.
     var addingVault = false
+    /// Its passphrase was forgotten. The setup pages set a new one with the recovery words.
+    var forgotten: VaultEntry?
 
     var control: ControlClient? { socketPath.map(ControlClient.init) }
     var job: JobView? { status?.job }
@@ -380,7 +385,7 @@ final class AppModel {
     func noteSignedOut() {
         guard !googleSignedOut else { return }
         // A command that started before the new sign-in may still report the old one.
-        if let t = signedInAt, -t.timeIntervalSinceNow < 60 { return }
+        if let a = signedInAt?.age(), a < 60 { return }
         googleSignedOut = true
         Notifier.post("Sign in with Google again",
                       "Google signed LockTight out. Open LockTight and choose Sign In with Google. Uploads wait until then.")
@@ -391,14 +396,15 @@ final class AppModel {
     private func checkSignIn() async {
         guard let cli, usesDrive, signInTask == nil, phase == .locked || phase == .setup else { return }
         // While signed out it looks more often, in case someone signed in from Terminal.
-        if let t = signInChecked, -t.timeIntervalSinceNow < (googleSignedOut ? 300 : 6 * 3600) { return }
+        if let a = signInChecked?.age(), a < (googleSignedOut ? 300 : 6 * 3600) { return }
         signInChecked = Date()
-        guard let s = try? await cli.json(DriveStatus.self, ["drive", "status", "--verify"]), s.configured else { return }
+        guard let s = try? await cli.json(DriveStatus.self, ["drive", "status", "--verify"]), s.configured,
+              s.kept == nil else { return }
         if s.signedIn { googleSignedOut = false } else { noteSignedOut() }
     }
 
-    /// Sign in through the browser. `sameAccount` refuses a Google account that does not hold
-    /// this Mac's LockTight folder, so a wrong choice in the browser changes nothing.
+    /// Sign in through the browser. `sameAccount` refuses any other Google account than the one
+    /// this Mac uses for LockTight, so a wrong choice in the browser changes nothing.
     func signInWithGoogle(sameAccount: Bool = true) {
         guard let cli, signInTask == nil else { return }
         let t = CLITask(cli: cli, args: ["drive", "login"] + (sameAccount ? ["--same-account"] : []))
@@ -798,18 +804,16 @@ final class AppModel {
     /// auto upload.
     private func tick() {
         now = Date()
-        if let t = settings.autoUploadsPausedUntil, t <= now { resumeAutoUploads() }
+        if let t = settings.autoUploadsPausedUntil, AutoUploadPause.isOver(t, now: now) { resumeAutoUploads() }
         maybeAutoUpload()
         Task { await checkSignIn() }
         if lockProblem != nil { Task { await retryLock() } }
-        guard phase == .unlocked, let t = unlockedAt else { return }
+        guard phase == .unlocked, let open else { return }
         if lockWhenIdle && !jobRunning {
             Task { await lockNow() }
             return
         }
-        if AutoLockPolicy(minutes: settings.autoLockMinutes).shouldLock(now: now, unlockedAt: t,
-                                                                         jobRunning: jobRunning)
-        {
+        if AutoLockPolicy(minutes: settings.autoLockMinutes).shouldLock(openFor: open.elapsed, jobRunning: jobRunning) {
             Task { await lockNow() }
         }
     }
@@ -842,7 +846,7 @@ final class AppModel {
     // MARK: A break in automatic uploads
 
     /// Whether the person paused automatic uploads and scheduled backups.
-    var autoUploadsPaused: Bool { settings.autoUploadsPausedUntil.map { $0 > now } ?? false }
+    var autoUploadsPaused: Bool { settings.autoUploadsPausedUntil.map { !AutoUploadPause.isOver($0, now: now) } ?? false }
 
     /// "until tomorrow at 6:00 AM", while they are paused.
     var autoUploadPauseText: String? {
@@ -1019,7 +1023,7 @@ final class AppModel {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.poll()
-                if let self, self.storageUpdated.map({ -$0.timeIntervalSinceNow > 15 * 60 }) ?? !self.storageLoading {
+                if let self, self.storageUpdated.map({ $0.age().map { $0 > 15 * 60 } ?? true }) ?? !self.storageLoading {
                     Task { await self.refreshStorage() }
                 }
                 let fast = self?.jobRunning ?? false
@@ -1155,7 +1159,7 @@ final class AppModel {
                 var parts: [String] = []
                 if d.purged > 0 { parts.append("removed \(d.purged) deleted item\(d.purged == 1 ? "" : "s") for good") }
                 if d.blobsDeleted > 0 { parts.append("freed \(d.blobsDeleted) blob\(d.blobsDeleted == 1 ? "" : "s")") }
-                if let s = d.straysTrashed, s > 0 { parts.append("moved \(s) stray file\(s == 1 ? "" : "s") to the Drive trash") }
+                if let s = d.straysTrashed, s > 0 { parts.append("moved \(s) stray file\(s == 1 ? "" : "s") to \(trash.name)") }
                 if d.blobsWritten > 0 { parts.append("repacked \(Fmt.bytes(d.bytesMoved)) into \(d.blobsWritten) new blob\(d.blobsWritten == 1 ? "" : "s")") }
                 var text = parts.isEmpty ? "Clean Up finished: nothing needed removing." : "Clean Up finished: " + parts.joined(separator: ", ") + "."
                 if d.repackLeftOut == true {
@@ -1335,6 +1339,9 @@ final class AppModel {
         }
     }
 
+    /// The trash of the place where the open vault is.
+    var trash: TrashPlace { TrashPlace(of: vault?.backend ?? "drive") }
+
     /// Move this vault's files to the trash of its storage (Google Drive's trash keeps them for
     /// 30 days) and forget it on this Mac. Locks first; the passphrase unlocks it one last time.
     ///
@@ -1360,9 +1367,7 @@ final class AppModel {
             if r.status != 0 { throw r.failure }
             settings.selectedVault = nil
             await refreshVaults()
-            var text = v.backend == "drive"
-                ? "Vault deleted. Its files are in your Google Drive trash for 30 days."
-                : "Vault deleted. Its files are in the trash."
+            var text = "Vault deleted. Its files are in the trash. \(TrashPlace(of: v.backend).about)"
             if case .save(let dir) = unsent { text += " The changes that were not uploaded are in \(dir.lastPathComponent)." }
             show(text)
         } catch {
@@ -1475,6 +1480,8 @@ final class AppModel {
                                   secrets: ["PASSPHRASE": passphrase, "RECOVERY_WORDS": kit.words])
     }
 
+    /// Also for a vault that is on this Mac already: then it gets the new passphrase, and
+    /// everything else stays.
     func recoverVault(backend: String, words: [String], passphrase: String) async throws {
         guard let cli else { throw LTError.notFound("the locktight tool is missing") }
         let r = try await cli.json(RecoverReply.self, ["recover", "--backend", backend],
@@ -1487,6 +1494,7 @@ final class AppModel {
     func finishSetup(vaultId: String, passphrase: String) async {
         settings.selectedVault = vaultId
         addingVault = false
+        forgotten = nil
         resumedSetup = nil
         phase = .locked
         await refreshVaults()

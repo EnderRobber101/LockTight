@@ -56,6 +56,20 @@ final class BackupUnitTests: XCTestCase {
         XCTAssertEqual(st.oldBackups![0].loss, "7 files are only in it: /a, /b, /c, /d, /e, and 2 more.")
     }
 
+    func testGivingUpAnOldBackupSaysAllThatIsLost() throws {
+        func loss(_ fields: String) throws -> String {
+            try status("drive", #","old_backups":[{"backup_id":"OLD","versions":[],"why":"","# + fields + "}]").oldBackups![0].loss
+        }
+        XCTAssertEqual(try loss(#""only_there":0,"deleted":0,"examples":[],"pinned":null"#), "The new backup has every file of it.")
+        XCTAssertEqual(try loss(#""only_there":1,"deleted":1,"examples":["/a"],"pinned":3"#),
+                       "1 file is only in it: /a. It was deleted on this Mac. It also has version 3, which you chose to keep.")
+        XCTAssertEqual(try loss(#""only_there":3,"deleted":1,"examples":["/a","/b","/c"]"#),
+                       "3 files are only in it: /a, /b, /c. 1 of them was deleted on this Mac.")
+        XCTAssertEqual(try loss(#""only_there":2,"deleted":2,"examples":["/a","/b"]"#),
+                       "2 files are only in it: /a, /b. All of them were deleted on this Mac.")
+        XCTAssertTrue(try loss(#""only_there":null,"examples":[],"pinned":2"#).hasSuffix("version 2, which you chose to keep."))
+    }
+
     func testNothingIsReplacedBeforeThePersonSawWhichVersion() {
         func list(missing: UInt64? = nil, last: UInt64? = nil) -> BackupVersionsReply {
             var v = versions([(3, true), (2, true)])

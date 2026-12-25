@@ -257,7 +257,7 @@ struct CleanupView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let n = p.strays, n > 0 {
-                    Label("\(n) other leftover\(n == 1 ? "" : "s") (\(Fmt.bytes(p.strayBytes ?? 0))) moved to the Drive trash: second copies under one name, uploads of an odd size, old copies of the file list.",
+                    Label("\(n) other leftover\(n == 1 ? "" : "s") (\(Fmt.bytes(p.strayBytes ?? 0))) moved to \(model.trash.name): second copies under one name, uploads of an odd size, old copies of the file list.",
                           systemImage: "arrow.up.trash")
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -604,6 +604,9 @@ struct SecurityView: View {
                     if d.signedIn && !model.googleSignedOut {
                         Label("Signed in. LockTight can see only the files it created.", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(Tint.mint.base)
+                    } else if let why = d.kept {
+                        Label(why + ".", systemImage: "key.slash.fill")
+                            .foregroundStyle(Tint.peach.base).fixedSize(horizontal: false, vertical: true)
                     } else {
                         Label("Signed out. Uploads wait until you sign in again. Nothing is lost.", systemImage: "exclamationmark.circle.fill")
                             .foregroundStyle(Tint.rose.base)
@@ -622,6 +625,9 @@ struct SecurityView: View {
                         Button("Cancel") { signIn.cancel() }
                     } else if model.googleSignedOut || drive?.signedIn == false {
                         Spacer()
+                        if drive?.kept != nil {
+                            Button("Try Again") { Task { drive = nil; drive = await model.driveStatus() } }
+                        }
                         Button("Sign In with Google") { model.signInWithGoogle() }
                             .buttonStyle(.borderedProminent)
                     } else {
@@ -731,7 +737,7 @@ struct SecurityView: View {
 
     var deleteCard: some View {
         Card("Delete this vault", symbol: "trash.fill", tint: .rose) {
-            Text("Moves every file of this vault to the trash on \(model.vault?.backendLabel ?? "its storage") and removes it from this Mac. Other Macs lose access too.")
+            Text("Moves every file of this vault to the trash and removes it from this Mac. Other Macs lose access too. \(model.trash.about)")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -805,7 +811,7 @@ struct DeleteVaultSheet: View {
             }
             Text(vault.backend == "drive"
                 ? "Every file of \(vault.titleWithId) moves to your Google Drive trash. Google keeps trashed files for 30 days, then deletes them for good. This Mac forgets the vault, and other Macs can no longer open it."
-                : "Every file of \(vault.titleWithId) in \(vault.backendLabel) moves to the trash, and this Mac forgets the vault.")
+                : "Every file of \(vault.titleWithId) moves to the trash, and this Mac forgets the vault. \(TrashPlace(of: vault.backend).about)")
                 .fixedSize(horizontal: false, vertical: true)
             Text("Finder changes that you did not upload are not part of that. If there are any, LockTight shows them first and deletes nothing yet.")
                 .fixedSize(horizontal: false, vertical: true)

@@ -305,12 +305,20 @@ enum SelfTest {
               "a second vault is recovered from its words and opens")
         await model.lock()
         guard await wait("the second vault to lock", { model.phase == .locked }) else { return }
+        // Its passphrase is forgotten. The words set a new one.
         do {
-            try await model.recoverVault(backend: backend, words: RecoveryKit.cleanWords(text), passphrase: passphrase)
-            check(false, "recovering a vault that is already here is refused")
+            try await model.recoverVault(backend: backend, words: RecoveryKit.cleanWords(text), passphrase: passphrase + "3")
         } catch {
-            check("\(error)".contains("already set up"), "recovering a vault that is already here is refused")
+            check(false, "the words set a new passphrase for a vault that is here: \(error)")
         }
+        await model.unlock(passphrase: passphrase + "2")
+        check(model.phase == .locked && model.vaults.count == 2 && model.vault?.id == second,
+              "the forgotten passphrase no longer works, and there is still one vault of each")
+        await model.unlock(passphrase: passphrase + "3")
+        guard await wait("the second vault to unlock again", { model.phase == .unlocked }) else { return }
+        check(model.vault?.id == second, "the words set a new passphrase for a vault that is here")
+        await model.lock()
+        guard await wait("the second vault to lock again", { model.phase == .locked }) else { return }
         model.settings.selectedVault = first
         await model.unlock(passphrase: passphrase)
         guard await wait("the first vault to unlock", { model.phase == .unlocked }) else { return }
@@ -337,6 +345,17 @@ enum SelfTest {
         defaults.set(1000.0, forKey: "autoUploadConfiguredAt")
         let model = AppModel(settings: AppSettings(defaults: defaults))
         defer { defaults.removePersistentDomain(forName: name) }
+
+        // macOS keeps the saved sign-in back: nobody is signed out, and the app does not say so.
+        if let token = env["LOCKTIGHT_TOKEN_FILE"] {
+            try? fm.setAttributes([.posixPermissions: 0], ofItemAtPath: token)
+            let first = AppModel(settings: AppSettings(defaults: defaults))
+            await first.start()
+            let d = await first.driveStatus()
+            check(!first.googleSignedOut && d?.signedIn == false && d?.kept?.contains("Always Allow") == true,
+                  "a sign-in that macOS keeps back is not called signed out")
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token)
+        }
 
         await model.start()
         check(model.googleSignedOut, "the app notices at launch that Google signed it out")

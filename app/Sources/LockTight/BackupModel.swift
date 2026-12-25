@@ -9,6 +9,8 @@ final class BackupModel {
     var loaded = false
     var sets: [String] = []
     var status: BackupStatus?
+    /// There is a backup, but this Mac cannot read what it keeps about it: what the tool said.
+    var unreadable: String?
     var banner: Banner?
     /// A backup run is going on.
     var running = false
@@ -19,6 +21,14 @@ final class BackupModel {
     var waitingReason: String?
     /// The key file just made (setup or a new key), until it's checked.
     var newKeyFile: String?
+    /// A key file that cannot be checked before its own passphrase is typed.
+    struct LockedKey: Identifiable {
+        let file: URL
+        /// What was wrong with the last one typed.
+        var problem: String?
+        var id: String { file.path }
+    }
+    var lockedKey: LockedKey?
     var restoring = false
     var restoreProgress: BackupProgress?
     var restoreResult: BackupRestoreReply?
@@ -41,13 +51,16 @@ final class BackupModel {
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var lastAttempt: Date?
     @ObservationIgnored private var remindedKeyCheck = false
+    @ObservationIgnored private var remindedUnreadable = false
+    @ObservationIgnored private var remindedOverdue: Date?
 
     init() {}
 
     /// A model frozen with sample data, for screenshots.
-    init(preview status: BackupStatus?, sets: [String]) {
+    init(preview status: BackupStatus?, sets: [String], unreadable: String? = nil) {
         self.status = status
         self.sets = sets
+        self.unreadable = unreadable
         loaded = true
     }
 
@@ -67,6 +80,7 @@ final class BackupModel {
 
     /// One line for the menu bar window.
     var menuLine: String? {
+        if hasBackup, unreadable != nil { return "Backups have stopped and need you" }
         guard hasBackup, let s = status else { return nil }
         if running {
             let what = transferState.label.map { "Backup: \($0.lowercased())" } ?? "Backing up…"
@@ -129,9 +143,14 @@ final class BackupModel {
         do {
             sets = try await client.sets()
             status = hasBackup ? try await client.status(set: currentSet) : nil
+            unreadable = nil
             if let s = status, !s.needsKeyCheck { newKeyFile = nil }
         } catch {
-            show(error)
+            if hasBackup, status == nil {
+                unreadable = error.localizedDescription // the page shows it
+            } else {
+                show(error)
+            }
         }
         loaded = true
     }
@@ -174,6 +193,7 @@ final class BackupModel {
             }
             let r = try await client.verifyKey(set: currentSet, file: file, trashDownloadsCopy: false,
                                                keyPassphrase: passphrase)
+            lockedKey = nil
             await refresh()
             newKeyFile = nil
             if let c = r.keyCopyInDownloads { offerToTrashDownloadsCopy(c) }
@@ -182,8 +202,15 @@ final class BackupModel {
             } else if r.keyCopyInDownloads == nil {
                 show("Key file checked: it matches this backup (\(r.backupId)). Backups can run.")
             }
+        } catch LTError.keyPassphraseNeeded {
+            lockedKey = LockedKey(file: file)
         } catch {
-            show(error)
+            // The question stays open, and says what was wrong.
+            if lockedKey != nil {
+                lockedKey?.problem = error.localizedDescription
+            } else {
+                show(error)
+            }
         }
     }
 
@@ -213,8 +240,8 @@ final class BackupModel {
         offerToTrashDownloadsCopy(p)
     }
 
-    func newKey(keyFolder: URL?, passphrase: String?, allowSynced: Bool) async {
-        guard let client else { return }
+    func newKey(keyFolder: URL?, passphrase: String?, allowSynced: Bool) async -> Bool {
+        guard let client else { return false }
         busy = true
         defer { busy = false }
         do {
@@ -223,8 +250,10 @@ final class BackupModel {
             newKeyFile = r.keyFile
             await refresh()
             show("New key saved. Move it to a USB drive and check it; the next backup then uploads everything under the new key. Keep the old key file until this page no longer shows the old backup.")
+            return true
         } catch {
             show(error)
+            return false
         }
     }
 
@@ -308,9 +337,24 @@ final class BackupModel {
         if runTask?.send(.stop) != true { runTask?.cancel() }
     }
 
-    /// Run the scheduled backup if it's due and this Mac is ready for it.
+    /// Run the scheduled backup if it's due and this Mac is ready for it. One that has waited for
+    /// long is told once a week: nobody looks at a page to see that nothing happens.
     func maybeRunScheduled() async {
+        await runIfDue()
+        guard let why = waitingReason, let t = status?.lastSuccessAt, !running,
+              let days = BackupSchedule.overdueDays(status?.schedule ?? "", lastSuccess: Date(timeIntervalSince1970: TimeInterval(t))),
+              remindedOverdue?.age().map({ $0 > 7 * 86_400 }) ?? true
+        else { return }
+        remindedOverdue = Date()
+        Notifier.post("No backup for \(days) days", why, force: true)
+    }
+
+    private func runIfDue() async {
         await refresh()
+        if unreadable != nil, !remindedUnreadable {
+            remindedUnreadable = true
+            Notifier.post("Backups have stopped", "LockTight cannot read this backup's settings. Open Backups to go on.", force: true)
+        }
         guard let s = status, hasBackup, !running, !restoring else { return }
         if s.keyCheckDue, !remindedKeyCheck {
             remindedKeyCheck = true
@@ -326,7 +370,7 @@ final class BackupModel {
             waitingReason = nil
             return
         }
-        let recently = lastAttempt.map { Date().timeIntervalSince($0) < 3600 } ?? false
+        let recently = lastAttempt?.age().map { $0 < 3600 } ?? false
         guard BackupSchedule.isDue(s.schedule, lastSuccess: s.handledAt, lastAttempt: lastAttempt, now: Date())
             || (s.readableAgain() && !recently)
         else {
@@ -401,6 +445,9 @@ final class BackupModel {
         }
     }
 
+    /// The trash of the place where this backup is.
+    var trash: TrashPlace { TrashPlace(of: status?.target ?? "drive") }
+
     func deleteOldBackup() async {
         guard let client else { return }
         busy = true
@@ -408,7 +455,7 @@ final class BackupModel {
         do {
             try await client.deleteOld(set: currentSet)
             await refresh()
-            show("The old backup is in the trash. Google Drive keeps it for 30 days.")
+            show("The old backup is in the trash. \(trash.about)")
         } catch {
             show(error)
         }
@@ -428,12 +475,13 @@ final class BackupModel {
 
     func deleteBackup() async {
         guard let client else { return }
+        let trash = trash
         do {
             let r = try await client.delete(set: currentSet)
             lastReport = nil
             await refresh()
             let size = ByteCountFormatter.string(fromByteCount: Int64(r.bytes), countStyle: .file)
-            var text = "Moved the backup's \(r.files) files (\(size)) to the trash. Google Drive keeps them for 30 days."
+            var text = "Moved the backup's \(r.files) files (\(size)) to the trash. \(trash.about)"
             if r.filesOfEarlierKeys > 0 { text += " \(r.filesOfEarlierKeys) of them were made with an earlier key." }
             if let n = r.notes, !n.isEmpty { text += " " + n.joined(separator: " ") }
             show(text)

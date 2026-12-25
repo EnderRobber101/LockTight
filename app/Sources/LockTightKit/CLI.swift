@@ -10,10 +10,13 @@ public enum LTError: LocalizedError, Equatable {
     case invalid(String)
     /// Google no longer accepts this Mac's sign-in; the app's sign-in card fixes it.
     case signedOut(String)
+    /// The backup key file has a passphrase of its own, which was not given.
+    case keyPassphraseNeeded(String)
 
     public var errorDescription: String? {
         switch self {
-        case .cli(let m), .control(let m), .notFound(let m), .invalid(let m), .signedOut(let m): return m
+        case .cli(let m), .control(let m), .notFound(let m), .invalid(let m), .signedOut(let m),
+             .keyPassphraseNeeded(let m): return m
         }
     }
 }
@@ -33,8 +36,17 @@ public struct CLIResult: Sendable {
     /// The CLI exits with this status when Delete Vault found Finder changes that are nowhere else.
     public static let unsentStatus: Int32 = 7
 
+    /// The CLI exits with this status when a backup key file has a passphrase and none was given.
+    public static let keyPassphraseStatus: Int32 = 8
+
     /// Why the command failed.
-    public var failure: LTError { isSignedOut ? .signedOut(errorMessage) : .cli(errorMessage) }
+    public var failure: LTError {
+        switch status {
+        case CLIResult.signedOutStatus: .signedOut(errorMessage)
+        case CLIResult.keyPassphraseStatus: .keyPassphraseNeeded(errorMessage)
+        default: .cli(errorMessage)
+        }
+    }
 
     /// The CLI's own error message (its `error: …` lines), or the last stderr line.
     public var errorMessage: String { CLIResult.errorMessage(stderr: stderr, status: status) }

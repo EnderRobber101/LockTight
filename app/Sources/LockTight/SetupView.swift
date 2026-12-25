@@ -34,8 +34,16 @@ struct SetupView: View {
     @State private var answers = ["", "", ""]
     /// New words for the vault that is open.
     private var forOpenVault = false
+    /// A vault on this Mac that gets a new passphrase.
+    private var forgotten: VaultEntry?
 
     init() {}
+
+    init(forgotten v: VaultEntry) {
+        _step = State(initialValue: .recover)
+        _backend = State(initialValue: v.backend)
+        forgotten = v
+    }
 
     /// Go on with a vault whose recovery kit was never confirmed.
     init(resuming r: AppModel.ResumedSetup) {
@@ -276,9 +284,11 @@ struct SetupView: View {
     var recoverWords: [String] { RecoveryKit.cleanWords(wordsText) }
 
     var recoverStep: some View {
-        Page(title: "Recover with Your Recovery Kit",
-             subtitle: "Type or paste your 24 words. LockTight finds your vault on Drive from the words alone.",
-             showsSignIn: true) {
+        Page(title: forgotten == nil ? "Recover with Your Recovery Kit" : "Set a New Passphrase",
+             subtitle: forgotten.map {
+                 "Type or paste the 24 words of the recovery kit for “\($0.title)”. Your files stay as they are, and so do Finder changes that were not uploaded yet."
+             } ?? "Type or paste your 24 words. LockTight finds your vault on Drive from the words alone.",
+             showsSignIn: backend == "drive") {
             TextEditor(text: $wordsText)
                 .font(.body.monospaced())
                 .frame(maxWidth: 520, minHeight: 90, maxHeight: 120)
@@ -295,8 +305,14 @@ struct SetupView: View {
             .frame(maxWidth: 520)
             passphraseFields
             HStack {
-                Button("Back") { step = .choose }
-                Button("Recover") { Task { await recover() } }
+                if forgotten == nil {
+                    Button("Back") { step = .choose }
+                } else {
+                    Button("Cancel") { model.forgotten = nil }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(working)
+                }
+                Button(forgotten == nil ? "Recover" : "Set New Passphrase") { Task { await recover() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(working || recoverWords.count != 24
                         || passphraseProblem(passphrase, confirm: confirmPassphrase) != nil)
@@ -315,7 +331,11 @@ struct SetupView: View {
             passphrase = ""
             confirmPassphrase = ""
             if let id = model.settings.selectedVault {
+                let other = forgotten.flatMap { $0.id == id ? nil : $0.title }
                 await model.finishSetup(vaultId: id, passphrase: p)
+                if let other {
+                    model.show("These words belong to another vault. It has the new passphrase now and is open. The passphrase of “\(other)” is the same as before.", error: false)
+                }
             }
         } catch {
             model.show(error)

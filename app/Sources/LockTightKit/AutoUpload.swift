@@ -125,9 +125,9 @@ public struct AutoUploadSchedule: Equatable, Sendable {
                       retryAfter: TimeInterval = 15 * 60, calendar: Calendar = .current) -> Bool
     {
         guard enabled, let slot = lastSlot(atOrBefore: now, calendar: calendar) else { return false }
-        let since = max(handledThrough ?? .distantPast, configuredAt)
+        let since = max(handledThrough?.ifPast(now) ?? .distantPast, configuredAt.ifPast(now) ?? .distantPast)
         guard slot > since else { return false }
-        if let a = lastAttempt, a > since, now.timeIntervalSince(a) < retryAfter { return false }
+        if let a = lastAttempt?.ifPast(now), a > since, now.timeIntervalSince(a) < retryAfter { return false }
         return true
     }
 
@@ -223,12 +223,20 @@ public enum AutoUploadPause: CaseIterable, Sendable, Identifiable {
         }
     }
 
+    /// Whether a break has ended. One that would go on for longer than any of them can began while
+    /// this Mac's clock was wrong.
+    public static func isOver(_ end: Date, now: Date) -> Bool {
+        end <= now || (!isForever(end) && end > now.addingTimeInterval(2 * 86_400))
+    }
+
+    /// Compared with a margin: a date kept in preferences comes back slightly rounded.
+    private static func isForever(_ end: Date) -> Bool { end > Date.distantFuture.addingTimeInterval(-86_400) }
+
     /// "until tomorrow at 6:00 AM", "until you resume them".
     public static func untilText(_ end: Date, now: Date = Date(), calendar: Calendar = .current,
                                  locale: Locale = .current) -> String
     {
-        // Compared with a margin: a date kept in preferences comes back slightly rounded.
-        if end > Date.distantFuture.addingTimeInterval(-86_400) { return "until you resume them" }
+        if isForever(end) { return "until you resume them" }
         return "until " + AutoUploadSchedule.whenText(end, now: now, calendar: calendar, locale: locale)
     }
 }

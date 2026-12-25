@@ -24,6 +24,10 @@ extension SelfTest {
         try step(h, "shown: \(text)", await h.shows(text, within: secs))
     }
 
+    static func pick(_ h: Hands, _ item: String) async throws {
+        try step(h, "chose \(item)", await h.pick(item))
+    }
+
     static func open(_ h: Hands, _ page: String) async throws {
         try step(h, "opened \(page)", await h.choose(page))
     }
@@ -33,7 +37,7 @@ extension SelfTest {
     }
 
     /// The command line tool next to the app, on the same (locked) vault. `home`: as another Mac.
-    static func tool(_ passphrase: String, _ args: [String], home: URL? = nil) async -> Bool {
+    static func tool(_ passphrase: String, _ args: [String], home: URL? = nil, more: [String: String] = [:]) async -> Bool {
         guard let bin = CLI.locate() else { return false }
         let p = Process()
         (p.executableURL, p.arguments) = (bin, ["--stdin-secrets"] + args)
@@ -41,7 +45,8 @@ extension SelfTest {
         let input = Pipe()
         (p.standardInput, p.standardOutput, p.standardError) = (input, FileHandle.nullDevice, FileHandle.nullDevice)
         guard (try? p.run()) != nil else { return false }
-        input.fileHandleForWriting.write(Data("PASSPHRASE=\(passphrase)\nNEW_PASSPHRASE=\(passphrase)\n\n".utf8))
+        let secrets = ["PASSPHRASE": passphrase, "NEW_PASSPHRASE": passphrase].merging(more) { $1 }
+        input.fileHandleForWriting.write(Data((secrets.map { "\($0)=\($1)\n" }.joined() + "\n").utf8))
         try? input.fileHandleForWriting.close()
         while p.isRunning { try? await Task.sleep(nanoseconds: 50_000_000) }
         return p.terminationStatus == 0
@@ -73,6 +78,11 @@ extension SelfTest {
             case "macs": try await macsStory(model, t, passphrase)
             case "unsent": try await unsentStory(model, t, passphrase)
             case "backup": try await backupStory(model, t)
+            case "care": try await careStory(model, t)
+            case "upkeep": try await upkeepStory(model, t, passphrase)
+            case "words": try await wordsStory(model, t, passphrase)
+            case "places": try await placesStory(model, t)
+            case "held": try await heldStory(model, t, passphrase)
             case "cut": try await cutStory(model, t, passphrase)
             default: check(false, "there is a story \(name)")
             }
@@ -189,11 +199,11 @@ extension SelfTest {
     }
 
     /// Finder changes that were never uploaded: discard them, and what Delete Vault does about them.
-    static func unsentStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+    static func unsentStory(_ model: AppModel, _ t: URL, _ old: String) async throws {
         let files = FileManager.default
         let drive = folder(t, "drive")
-        let made = await makeVault(t, drive, passphrase)
-        let staged = await tool(passphrase, ["test-stage", "one.bin", "--size", "300KiB"])
+        let made = await makeVault(t, drive, old)
+        let staged = await tool(old, ["test-stage", "one.bin", "--size", "300KiB"])
         await model.start()
         let main = mainWindow(model)
         try step(main, "a vault with one unsent file", made && staged)
@@ -209,6 +219,26 @@ extension SelfTest {
             try step(security, "Touch ID stays off", !model.touchIDEnabled)
         }
         security.window.orderOut(nil)
+
+        print("== The passphrase is forgotten")
+        try await press(main, "Forgot Your Passphrase?")
+        try await see(main, "Set a New Passphrase")
+        try await press(main, "Cancel")
+        try await press(main, "Forgot Your Passphrase?")
+        Hands.picks = [t.appendingPathComponent("kit.txt")]
+        try await press(main, "Import Text File…")
+        try await see(main, "24 of 24 words")
+        let passphrase = "New-" + old
+        try await type(main, passphrase, 1, as: "a new passphrase")
+        try await type(main, passphrase, 2, as: "it again")
+        try await press(main, "Set New Passphrase")
+        try await see(main, "What Google Sees", within: 60)
+        try await open(main, "Finder Changes")
+        try await see(main, "one.bin")
+        try await lock(main)
+        try await type(main, old, as: "the one that was forgotten")
+        try await press(main, "Unlock")
+        try await see(main, "wrong passphrase", within: 60)
 
         print("== Discard")
         try await unlock(main, passphrase)
@@ -257,7 +287,8 @@ extension SelfTest {
         try await see(main, "Connect Google Drive", within: 60)
         let size = try files.attributesOfItem(atPath: saved.appendingPathComponent("two.bin").path)[.size] as? Int
         try step(main, "the unsent file was saved first", size == 300 * 1024)
-        let left = try files.contentsOfDirectory(atPath: drive.appendingPathComponent("LockTight").path).filter { !$0.hasPrefix(".") }
+        let left = try files.contentsOfDirectory(atPath: drive.appendingPathComponent("LockTight").path)
+            .filter { !$0.hasPrefix(".") && $0 != "Trash" }
         try step(main, "and the vault is gone", left.isEmpty)
     }
 
@@ -384,6 +415,737 @@ extension SelfTest {
         let back = files.enumerator(at: out, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL }
             .first { $0.lastPathComponent == "a.bin" }
         try step(main, "the older a.bin is back", back.flatMap { try? Data(contentsOf: $0) } == first)
+
+        print("== What this Mac keeps about the backup is damaged")
+        func onDisk() -> [String] { (files.enumerator(atPath: disk.path)?.compactMap { $0 as? String } ?? []).sorted() }
+        let before = onDisk()
+        let record = folder(t, "home/backups/main")
+        for n in ["backup.json", "backup.copy"] { try Data("{}".utf8).write(to: record.appendingPathComponent(n)) }
+        let later = AppModel(settings: model.settings) // the app was started again
+        await later.start()
+        let page = Hands("Backups again", BackupsWindow().environment(later), size: NSSize(width: 760, height: 720))
+        try await see(page, "LockTight cannot read this backup's settings")
+        try step(page, "the menu bar says so", later.backups.menuLine == "Backups have stopped and need you")
+        try await press(page, "Try Again")
+        try await see(page, "LockTight cannot read this backup's settings")
+        try await press(page, "Set Up a New Backup…")
+        try await press(page, "Forget the Damaged One")
+        try await see(page, "Set Up Backup")
+        try step(page, "what the backup had made is still there", !before.isEmpty && onDisk() == before)
+    }
+
+    /// Looking after a backup: a key file with a passphrase, what is skipped and when it runs, a
+    /// new key, kept versions, and the two ways to end a backup.
+    static func careStory(_ model: AppModel, _ t: URL) async throws {
+        let files = FileManager.default
+        let src = folder(t, "src/Papers"), more = folder(t, "src/More"), disk = folder(t, "disk")
+        for n in ["a", "b"] { write(src.appendingPathComponent("\(n).bin"), 300_000) }
+        write(more.appendingPathComponent("c.bin"), 100_000)
+        write(more.appendingPathComponent("c.tmp"), 1000)
+        await model.start()
+        let main = Hands("Backups", BackupsWindow().environment(model), size: NSSize(width: 760, height: 720))
+        let pass = "Key-File-Passphrase!", newPass = "Second-Key-Passphrase!"
+        func onDisk() -> [String] {
+            (files.enumerator(atPath: disk.path)?.compactMap { $0 as? String } ?? []).filter { !$0.contains("LockTight/Trash") }.sorted()
+        }
+        /// Move the key file that was just made to the "USB drive".
+        func toUSB(_ from: URL, _ name: String) throws -> URL {
+            let made = try files.contentsOfDirectory(at: from, includingPropertiesForKeys: nil)
+                .filter { !$0.lastPathComponent.hasPrefix(".") }
+            try step(main, "one key file was saved", made.count == 1)
+            let to = folder(t, "usb").appendingPathComponent(name)
+            try files.moveItem(at: made[0], to: to)
+            return to
+        }
+        func check(_ key: URL, _ passphrase: String) async throws {
+            Hands.picks = [key]
+            try await press(main, "Verify Key File…", within: 30)
+            try await see(main, "This key file has a passphrase")
+            try await type(main, "Not-The-Passphrase!", as: "a wrong passphrase")
+            try await press(main, "Check Key File")
+            try await see(main, "wrong passphrase", within: 30)
+            try await type(main, passphrase, as: "the key file's passphrase")
+            try await press(main, "Check Key File")
+            try await see(main, "Key file checked", within: 30)
+        }
+        func run(_ versions: Int) async throws {
+            let before = model.backups.status?.lastRun?.startedAt
+            try await press(main, "Back Up Now")
+            _ = await wait("the backup to end", timeout: 60) {
+                !model.backups.running && model.backups.status?.lastRun?.startedAt != before
+            }
+            let s = model.backups.status
+            try step(main, "the backup finished (\(s?.versions.count ?? 0) versions): \(model.backups.lastReport?.summary ?? "no report")",
+                     s?.lastRun?.ok == true && s?.versions.count == versions)
+        }
+        func setUp(_ from: [URL], _ keys: URL, _ passphrase: String?) async throws {
+            try await press(main, "Remove") // Documents, which it offers first
+            Hands.picks = from
+            try await press(main, "Add Folder…")
+            try await press(main, "A folder on a disk")
+            Hands.picks = [disk]
+            try await press(main, "Choose…")
+            Hands.picks = [keys]
+            try await press(main, "Change…")
+            try await see(main, keys.path)
+            if let passphrase {
+                try await press(main, "Also protect the key file with a passphrase")
+                try await type(main, "short", 0, as: "a passphrase that is too weak")
+                try await type(main, "short", 1, as: "it again")
+                try step(main, "Set Up Backup cannot be pressed", !(await main.press("Set Up Backup", within: 1)))
+                try await type(main, passphrase, 0, as: "a good one")
+                try await type(main, passphrase, 1, as: "it again")
+            }
+            try await press(main, "Set Up Backup")
+            try await see(main, "Before the first backup: put the key file somewhere safe", within: 60)
+        }
+
+        print("== A key file with a passphrase")
+        let keys = folder(t, "keys")
+        try await setUp([src], keys, pass)
+        let key = try toUSB(keys, "first key.txt")
+        Hands.picks = [key]
+        try await press(main, "Verify Key File…")
+        try await see(main, "This key file has a passphrase")
+        try await press(main, "Cancel")
+        try step(main, "no backup before the key file is checked", !(await main.press("Back Up Now", within: 1)))
+        try await check(key, pass)
+
+        print("== What is backed up, and when")
+        Hands.picks = [more]
+        try await press(main, "Add Folder…")
+        try await see(main, more.path)
+        try await type(main, "*.tmp", as: "a name to skip")
+        try await press(main, "Add", nth: 1)
+        _ = await wait("the skipped name") { model.backups.status?.excludes.contains("*.tmp") == true }
+        try step(main, "*.tmp is skipped", model.backups.status?.excludes.contains("*.tmp") == true)
+        try await pick(main, "Daily (at 3:00)")
+        _ = await wait("the schedule") { model.backups.status?.schedule == "daily" }
+        try step(main, "it runs every day now", model.backups.status?.schedule == "daily")
+        try await run(1)
+        try step(main, "three files, and not the skipped one", model.backups.status?.versions.first?.files == 3)
+
+        print("== Every file is compared")
+        try await press(main, "Compare the contents of every file")
+        write(src.appendingPathComponent("a.bin"), 200_000)
+        try await run(2)
+
+        print("== Keep a version, and let it go")
+        try await press(main, "Keep This Version")
+        try await see(main, "Kept")
+        try await press(main, "Unpin")
+        _ = await wait("the version to be let go") { model.backups.status?.versions.contains { $0.pinned } == false }
+        try await see(main, "Keep This Version")
+
+        print("== A new key")
+        let first = onDisk()
+        try await pick(main, "Make a New Backup Key…")
+        try await see(main, "Make a new backup key")
+        try await press(main, "Cancel")
+        try await pick(main, "Make a New Backup Key…")
+        let newKeys = folder(t, "new keys")
+        Hands.picks = [newKeys]
+        try await press(main, "Change…")
+        try await press(main, "Also protect the key file with a passphrase")
+        try await type(main, newPass, 0, as: "a passphrase")
+        try await type(main, newPass, 1, as: "it again")
+        try await press(main, "Make a New Key")
+        try await see(main, "Before the first backup: put the key file somewhere safe", within: 60)
+        try await see(main, "The backup made with your earlier key is still kept")
+        try step(main, "the old backup is still there", Set(onDisk()).isSuperset(of: first))
+        let key2 = try toUSB(newKeys, "second key.txt")
+        try await check(key2, newPass)
+        try await run(1)
+        try step(main, "the old backup is in the trash", Set(onDisk()).isDisjoint(with: first.filter { $0 != "LockTight" })
+            && model.backups.status?.oldBackups?.isEmpty != false)
+
+        print("== Stop backing up")
+        let kept = onDisk()
+        try await pick(main, "Stop Backing Up This Mac…")
+        try await see(main, "Stop backing up this Mac?")
+        try await press(main, "Stop Backing Up")
+        try await see(main, "Set Up Backup")
+        try step(main, "what the backup had made is still there", onDisk() == kept)
+
+        print("== Restore with nothing but the key file")
+        let out = folder(t, "restored")
+        try await press(main, "Restore from a Backup…")
+        try await see(main, "Restore from a backup")
+        Hands.picks = [key2]
+        try await press(main, "Choose…")
+        try await press(main, "A folder on a disk")
+        Hands.picks = [disk]
+        try await press(main, "Choose…", nth: 1)
+        try await press(main, "Show Versions")
+        try await see(main, "This key file is protected with a passphrase: type it above", within: 30)
+        try await type(main, "Not-The-Passphrase!", as: "a wrong passphrase")
+        try await press(main, "Show Versions")
+        try await see(main, "wrong passphrase", within: 30)
+        try await type(main, newPass, as: "the key file's passphrase")
+        try await press(main, "Show Versions")
+        try await press(main, "Version 1", within: 30)
+        Hands.picks = [out]
+        try await press(main, "Change…")
+        try await see(main, out.path)
+        try await press(main, "Restore")
+        try await see(main, "Restored 3 file(s)", within: 60)
+        try await press(main, "Done")
+        let back = files.enumerator(at: out, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+        for (n, from) in [("a.bin", src), ("b.bin", src), ("c.bin", more)] {
+            let got = back.first { $0.lastPathComponent == n }.flatMap { try? Data(contentsOf: $0) }
+            try step(main, "\(n) is as it was", got != nil && got == (try? Data(contentsOf: from.appendingPathComponent(n))))
+        }
+
+        print("== Delete a backup, next to another one")
+        let thirdKeys = folder(t, "third keys")
+        try await setUp([src], thirdKeys, nil)
+        let key3 = try toUSB(thirdKeys, "third key.txt")
+        Hands.picks = [key3]
+        try await press(main, "Verify Key File…")
+        try await see(main, "Key file checked", within: 30)
+        try await run(1)
+        try step(main, "both backups are in the folder", Set(onDisk()).isStrictSuperset(of: kept))
+        try await pick(main, "Delete This Backup…")
+        try await press(main, "Cancel")
+        try await pick(main, "Delete This Backup…")
+        try await see(main, "Delete this backup?")
+        try await see(main, "\(disk.path)/LockTight/Trash. It takes up space until you delete it.")
+        try await press(main, "Move Backup to Trash")
+        try await see(main, "Moved the backup's", within: 60)
+        try step(main, "the trash is a folder that Finder shows",
+                 !(try files.contentsOfDirectory(atPath: disk.path + "/LockTight/Trash")).isEmpty)
+        try await see(main, "Set Up Backup")
+        try step(main, "only that backup is gone", onDisk() == kept)
+    }
+
+    /// Change one of this Mac's own records.
+    static func change(_ file: URL, _ how: (inout [String: Any]) -> Void) throws {
+        var d = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any] ?? [:]
+        how(&d)
+        d["sum"] = nil
+        try JSONSerialization.data(withJSONObject: d, options: .prettyPrinted).write(to: file)
+    }
+
+    /// Take entries out of one of them, as if an older version had written it.
+    static func forget(_ keys: [String], in file: URL) throws {
+        try change(file) { for k in keys { $0[k] = nil } }
+    }
+
+    /// The recovery words: a setup that was cut off, a vault without a record of its kit, new
+    /// words for it, and a second vault.
+    static func wordsStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let files = FileManager.default
+        let drive = folder(t, "drive")
+        /// Save the kit that is shown, and answer the three questions. Returns its file.
+        func keep(_ h: Hands, _ name: String, lookAgain: Bool = false) async throws -> URL {
+            try await see(h, "Your Recovery Kit", within: 60)
+            let kit = t.appendingPathComponent(name)
+            Hands.picks = [kit]
+            try await press(h, "Save as Text File…")
+            try await press(h, "I've written down")
+            try await press(h, "Continue")
+            if lookAgain {
+                try await press(h, "Show the Words Again")
+                try await see(h, "Your Recovery Kit")
+                try await press(h, "Continue")
+            }
+            let words = try RecoveryKit.wordsFromKitText(String(contentsOf: kit, encoding: .utf8))
+            let asked = h.dump().components(separatedBy: "Word #").dropFirst().compactMap { Int($0.prefix(while: \.isNumber)) }
+            for (i, n) in asked.enumerated() { try await type(h, words[n - 1], i, as: "word \(n)") }
+            try await press(h, "Finish")
+            return kit
+        }
+        func create(_ h: Hands, _ name: String) async throws {
+            Hands.picks = [drive]
+            try await press(h, "Testing without Google Drive")
+            try await press(h, "Use a Folder…")
+            try await press(h, "Create a New Vault")
+            try await type(h, name, 0, as: "a name")
+            try await type(h, passphrase, 1, as: "a passphrase")
+            try await type(h, passphrase, 2, as: "it again")
+            try await press(h, "Create Vault")
+            try await see(h, "Your Recovery Kit", within: 60)
+        }
+
+        print("== The app is quit before the words are confirmed")
+        await model.start()
+        try await create(mainWindow(model), "First")
+        let again = AppModel(settings: model.settings)
+        await again.start()
+        let main = Hands("LockTight again", MainWindow().environment(again), size: NSSize(width: 900, height: 620))
+        try await see(main, "This vault is not set up yet")
+        try await type(main, passphrase, as: "the passphrase")
+        try await press(main, "Finish Setting Up")
+        let first = try await keep(main, "first.txt", lookAgain: true)
+        try await see(main, "What Google Sees", within: 60)
+        let src = folder(t, "src")
+        func upload(_ n: String) async throws {
+            write(src.appendingPathComponent(n), 200_000)
+            Hands.picks = [src.appendingPathComponent(n)]
+            try await open(main, "Upload")
+            try await press(main, "Choose…")
+            try await see(main, n)
+            try await press(main, "Upload")
+            _ = await wait("the job to start", timeout: 3) { again.jobRunning || again.status?.lastJob != nil }
+            _ = await wait("the upload to end", timeout: 60) { !again.jobRunning }
+            await again.poll()
+            try step(main, "\(n) is in the vault", again.status?.lastJob?.ok == true)
+        }
+        try await upload("one.bin")
+        let id = again.vault?.id ?? ""
+        let state = t.appendingPathComponent("home/vaults/\(id)/state.json")
+
+        print("== This Mac has no record that anybody has the words")
+        try await lock(main)
+        try forget(["kit_confirmed"], in: state)
+        try await unlock(main, passphrase)
+        try await open(main, "Upload")
+        try await see(main, "Show LockTight your recovery words once")
+        try step(main, "nothing can be uploaded", !(await main.press("Choose…", within: 1)))
+        try await press(main, "Enter My Words…")
+        try await type(main, "abandon ability able", as: "three words")
+        try await see(main, "3 of 24 words")
+        try step(main, "too few to check", !(await main.press("Check My Words", within: 1)))
+        try await type(main, Array(repeating: "abandon", count: 23).joined(separator: " ") + " art", as: "words of another vault")
+        try await press(main, "Check My Words")
+        try await see(main, "these words", within: 60)
+        Hands.picks = [first]
+        try await press(main, "Import Text File…")
+        try await press(main, "Check My Words")
+        try await see(main, "Your recovery words open this vault", within: 60)
+        try await upload("two.bin")
+
+        print("== New words")
+        try await lock(main)
+        try forget(["kit_confirmed"], in: state)
+        try await unlock(main, passphrase)
+        try await open(main, "Upload")
+        try await press(main, "I Don't Have Them…")
+        try await press(main, "Make New Words")
+        try await see(main, "Your Recovery Kit", within: 60)
+        try await press(main, "Not Now")
+        try await see(main, "Show LockTight your recovery words once")
+        try await press(main, "I Don't Have Them…")
+        try await press(main, "Make New Words")
+        let second = try await keep(main, "second.txt")
+        try await see(main, "Your new recovery words work", within: 60)
+        try await upload("three.bin")
+        for (kit, works) in [(first, false), (second, true)] {
+            let words = try RecoveryKit.wordsFromKitText(String(contentsOf: kit, encoding: .utf8)).joined(separator: " ")
+            let mac = folder(t, "mac \(kit.lastPathComponent)")
+            let ok = await tool(passphrase, ["recover", "--backend", "local:\(drive.path)", "--kdf-memory-mib", "8"],
+                                home: mac, more: ["RECOVERY_WORDS": words])
+            try step(main, "the \(works ? "new" : "earlier") words \(works ? "open" : "do not open") it on another Mac", ok == works)
+        }
+
+        print("== A second vault")
+        try await lock(main)
+        try await press(main, "Create or Recover Another Vault…")
+        try await press(main, "Cancel")
+        try await see(main, "LockTight is locked")
+        try await press(main, "Create or Recover Another Vault…")
+        try await create(main, "Second")
+        _ = try await keep(main, "other vault.txt")
+        try await see(main, "What Google Sees", within: 60)
+        try step(main, "the new vault is open", again.vault?.name == "Second" && again.vaults.count == 2)
+        try await lock(main)
+        try await pick(main, "First (")
+        try await unlock(main, passphrase)
+        try step(main, "the first one again", again.vault?.id == id)
+        try await lock(main)
+        let menu = Hands("Menu", MenuContent().environment(again), size: NSSize(width: 340, height: 500))
+        try await pick(menu, "Second (")
+        try await type(menu, passphrase, as: "the passphrase")
+        try await press(menu, "Unlock")
+        try await see(main, "What Google Sees", within: 60)
+        try step(menu, "the second one is open", again.vault?.name == "Second")
+        menu.window.orderOut(nil)
+        try step(main, "nothing else is in the project's folder", files.fileExists(atPath: drive.path))
+        await again.lockNow()
+    }
+
+    /// A backup whose folder has moved, is empty or gone, the backup of an earlier key, and
+    /// restoring over files that are there.
+    static func placesStory(_ model: AppModel, _ t: URL) async throws {
+        let files = FileManager.default
+        let src = folder(t, "src/Papers"), disk = folder(t, "disk"), keys = folder(t, "keys"), usb = folder(t, "usb")
+        for n in ["a", "b", "c"] { write(src.appendingPathComponent("\(n).bin"), 200_000) }
+        await model.start()
+        let main = Hands("Backups", BackupsWindow().environment(model), size: NSSize(width: 760, height: 720))
+        func run(_ ok: Bool = true) async throws {
+            let before = model.backups.status?.lastRun?.startedAt
+            try? await Task.sleep(nanoseconds: 1_100_000_000) // runs are told apart by their second
+            try await press(main, "Back Up Now")
+            _ = await wait("the backup to end", timeout: 60) {
+                !model.backups.running && model.backups.status?.lastRun?.startedAt != before
+            }
+            let r = model.backups.status?.lastRun
+            try step(main, "the backup \(ok ? "finished" : "stopped"): \(r?.ok == true ? model.backups.lastReport?.summary ?? "" : r?.message ?? "no report")",
+                     r?.ok == ok)
+        }
+        func verify(_ name: String) async throws {
+            let made = try files.contentsOfDirectory(at: keys, includingPropertiesForKeys: nil)
+                .filter { !$0.lastPathComponent.hasPrefix(".") }
+            try files.moveItem(at: made[0], to: usb.appendingPathComponent(name))
+            Hands.picks = [usb.appendingPathComponent(name)]
+            try await press(main, "Verify Key File…", within: 30)
+            try await see(main, "Key file checked", within: 30)
+        }
+        try await press(main, "Remove")
+        Hands.picks = [src]
+        try await press(main, "Add Folder…")
+        try await press(main, "A folder on a disk")
+        Hands.picks = [disk]
+        try await press(main, "Choose…")
+        Hands.picks = [keys]
+        try await press(main, "Change…")
+        try await see(main, keys.path)
+        try await press(main, "Set Up Backup")
+        try await see(main, "Before the first backup", within: 60)
+        try await verify("first.txt")
+        try await run()
+
+        print("== The folder was moved")
+        let moved = t.appendingPathComponent("moved disk")
+        try files.moveItem(at: disk, to: moved)
+        try await run(false)
+        try await see(main, "The backup's folder is not there")
+        try step(main, "no new folder was made in its place", !files.fileExists(atPath: disk.path))
+        try change(t.appendingPathComponent("home/backups/main/backup.json")) {
+            $0["last_success_at"] = Int(Date().timeIntervalSince1970) - 20 * 86_400
+        }
+        let later = AppModel(settings: model.settings)
+        await later.start()
+        _ = await wait("the reminder", timeout: 30) { Notifier.last.hasPrefix("No backup for 20 days") }
+        try step(main, "20 days without a backup are told: \(Notifier.last)", Notifier.last.hasPrefix("No backup for 20 days: The scheduled backup waits"))
+        Hands.picks = [folder(t, "some other folder")]
+        try await press(main, "Choose Where It Is Now…")
+        try await see(main, "The backup's folder is not there")
+        Hands.picks = [moved]
+        try await press(main, "Choose Where It Is Now…")
+        try await see(main, "This backup is now kept in", within: 30)
+        write(src.appendingPathComponent("a.bin"), 210_000)
+        try await run()
+
+        print("== The folder is empty")
+        let aside = t.appendingPathComponent("aside")
+        try files.moveItem(at: moved.appendingPathComponent("LockTight"), to: aside)
+        try await run(false)
+        try await see(main, "There is no LockTight folder in \(moved.path)")
+        _ = folder(moved, "LockTight")
+        try await run(false)
+        try await see(main, "This backup is not in its folder")
+        let fresh = folder(t, "new disk")
+        Hands.picks = [fresh]
+        try await press(main, "Start Again in an Empty Folder…")
+        try await see(main, "Begin a new backup?")
+        try await press(main, "Cancel")
+        Hands.picks = [fresh]
+        try await press(main, "Start Again in an Empty Folder…")
+        try await press(main, "Begin a New Backup")
+        try await see(main, "A new backup begins in", within: 30)
+        try await run()
+
+        print("== Which version is kept")
+        write(src.appendingPathComponent("a.bin"), 220_000)
+        try await run()
+        try await press(main, "Keep This Version")
+        try await see(main, "Kept")
+        write(src.appendingPathComponent("a.bin"), 230_000)
+        try await run()
+        write(src.appendingPathComponent("a.bin"), 240_000)
+        try await run()
+        let pinned = model.backups.status?.versions.first { $0.pinned }?.version
+        try await press(main, "Keep This One Instead")
+        _ = await wait("the other version to be kept") {
+            model.backups.status?.versions.first { $0.pinned }.map { $0.version != pinned } == true
+        }
+        try step(main, "another version is kept now", model.backups.status?.versions.filter(\.pinned).count == 1)
+
+        print("== Restore over files that are there")
+        let out = folder(t, "restored")
+        func restore(_ replace: Bool) async throws {
+            try await press(main, "Restore Files…")
+            Hands.picks = [usb.appendingPathComponent("first.txt")]
+            try await press(main, "Choose…")
+            try await press(main, "Show Versions")
+            try await see(main, "Restore into", within: 60)
+            Hands.picks = [out]
+            try await press(main, "Change…")
+            try await see(main, out.path)
+            if replace { try await press(main, "Replace files that already exist there") }
+            try await press(main, "Restore")
+            if replace { try await press(main, "Replace with Version") }
+            try await see(main, "Restored ", within: 60)
+        }
+        try await restore(false)
+        try await see(main, "Restored 3 file(s)")
+        try await press(main, "Done")
+        guard let copy = files.enumerator(at: out, includingPropertiesForKeys: nil)?.compactMap({ $0 as? URL })
+            .first(where: { $0.lastPathComponent == "a.bin" }) else { throw Stop() }
+        try Data("changed since".utf8).write(to: copy)
+        try await restore(false)
+        try await see(main, "already existed and were kept")
+        try await press(main, "Done")
+        try step(main, "the changed file is untouched", (try? Data(contentsOf: copy)) == Data("changed since".utf8))
+        try await restore(true)
+        try await press(main, "Done")
+        try step(main, "the changed file is replaced", (try? Data(contentsOf: copy)) == (try? Data(contentsOf: src.appendingPathComponent("a.bin"))))
+
+        print("== The backup of an earlier key has files that are nowhere else")
+        try await pick(main, "Make a New Backup Key…")
+        Hands.picks = [keys]
+        try await press(main, "Change…")
+        try await press(main, "Make a New Key")
+        try await see(main, "New key saved", within: 60)
+        try files.removeItem(at: src.appendingPathComponent("c.bin"))
+        try await verify("second.txt")
+        try await run()
+        try await see(main, "The backup made with your earlier key is still kept")
+        try await press(main, "Give Up the Old Backup…")
+        try await see(main, "c.bin")
+        try await press(main, "Cancel")
+        try await see(main, "The backup made with your earlier key is still kept")
+        try await press(main, "Give Up the Old Backup…")
+        try await press(main, "Move Old Backup to Trash")
+        try await see(main, "The old backup is in the trash", within: 60)
+        try step(main, "it is not shown any more", !main.dump().contains("The backup made with your earlier key"))
+        write(src.appendingPathComponent("a.bin"), 250_000)
+        try await run()
+    }
+
+    /// Finder edits that are held back until somebody decides, and an upload that did not finish.
+    static func heldStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let files = FileManager.default
+        let drive = folder(t, "drive"), src = folder(t, "src"), store = drive.appendingPathComponent("LockTight")
+        for n in ["one", "two", "three"] { write(src.appendingPathComponent("\(n).bin"), 300_000) }
+        func put(_ n: String) async -> Bool { await tool(passphrase, ["put", src.appendingPathComponent(n).path, "-y"]) }
+        func stage(_ n: String, _ more: [String] = []) async -> Bool {
+            await tool(passphrase, ["test-stage", n, "--size", "100KiB"] + more)
+        }
+        let made = await makeVault(t, drive, passphrase)
+        await model.start()
+        let main = mainWindow(model)
+        try step(main, "a vault", made)
+
+        print("== Two files were cut short, as after a crash")
+        var ok = await stage("draft.bin")
+        ok = await stage("notes.bin") && ok
+        let id = model.vault?.id ?? ""
+        let stageDir = t.appendingPathComponent("home/vaults/\(id)/stage"), contents = stageDir.appendingPathComponent("data")
+        for n in try files.contentsOfDirectory(atPath: contents.path) {
+            try FileHandle(forWritingTo: contents.appendingPathComponent(n)).truncate(atOffset: 60_000)
+        }
+        try step(main, "two files with a part missing", ok)
+        try await unlock(main, passphrase)
+        try await open(main, "Finder Changes")
+        try await see(main, "2 Finder edits are held back")
+        try await press(main, "Discard My Edit…")
+        try await press(main, "Cancel")
+        try await see(main, "2 Finder edits are held back")
+        try await press(main, "Discard My Edit…")
+        try await press(main, "Discard My Edit")
+        try await see(main, "One Finder edit is held back")
+        try await press(main, "Keep What Is Left")
+        try await press(main, "Upload These Changes")
+        try await jobEnds(main, model, "the kept one is uploaded")
+        try await see(main, "No changes to upload")
+        try await lock(main)
+
+        print("== The vault got another file of the same name meanwhile")
+        ok = await stage("one.bin")
+        ok = await stage("two.bin") && ok
+        ok = await put("one.bin") && ok
+        ok = await put("two.bin") && ok
+        try step(main, "two files that differ from the vault's", ok)
+        try await unlock(main, passphrase)
+        try await open(main, "Finder Changes")
+        try await see(main, "2 Finder edits are held back")
+        try await press(main, "Replace with Mine")
+        try await see(main, "One Finder edit is held back")
+        try await press(main, "Discard My Edit…")
+        try await press(main, "Discard My Edit")
+        _ = await wait("no edit to be held back") { !main.dump().contains("held back") }
+        try await press(main, "Upload These Changes")
+        try await see(main, "Replace or delete files on Drive?")
+        try await press(main, "Upload")
+        try await jobEnds(main, model, "the replacement is uploaded")
+        try await lock(main)
+        let got = folder(t, "got")
+        ok = await tool(passphrase, ["get", "/two.bin", got.appendingPathComponent("two.bin").path])
+        try step(main, "the discarded one left the vault's file alone",
+                 ok && (try? Data(contentsOf: got.appendingPathComponent("two.bin"))) == (try? Data(contentsOf: src.appendingPathComponent("two.bin"))))
+        ok = await tool(passphrase, ["get", "/one.bin", got.appendingPathComponent("one.bin").path])
+        try step(main, "the other one is replaced",
+                 ok && (try? Data(contentsOf: got.appendingPathComponent("one.bin")))?.count == 100 << 10)
+
+        print("== The list of Finder changes is damaged")
+        ok = await stage("lost name.bin")
+        for n in try files.contentsOfDirectory(atPath: stageDir.path) where n.hasPrefix("stage.") && n != "stage.damaged" {
+            try Data("not a database".utf8).write(to: stageDir.appendingPathComponent(n))
+        }
+        try step(main, "one more file, and a damaged list", ok)
+        for keep in [false, true] {
+            try await unlock(main, passphrase)
+            try await open(main, "Finder Changes")
+            try await see(main, "Recovered Files")
+            if !keep {
+                try await see(main, "What happened")
+                try await press(main, "OK")
+                try await press(main, "Delete the Files…")
+                try await press(main, "Cancel")
+                try await lock(main)
+            }
+        }
+        try await press(main, "Keep the Folder")
+        try await press(main, "Upload These Changes")
+        try await jobEnds(main, model, "the recovered file is uploaded")
+        try await lock(main)
+
+        print("== An upload that did not finish")
+        let state = t.appendingPathComponent("home/vaults/\(id)/state.json")
+        let before = try Data(contentsOf: state), old = Set(try files.contentsOfDirectory(atPath: store.path))
+        try step(main, "a file was uploaded", await put("three.bin"))
+        // As if this Mac had stopped before the new file list was on Drive.
+        try before.write(to: state)
+        for n in try files.contentsOfDirectory(atPath: store.path) where !old.contains(n) {
+            let u = store.appendingPathComponent(n)
+            if try u.resourceValues(forKeys: [.fileSizeKey]).fileSize == 1 << 20 { try files.removeItem(at: u) }
+        }
+        try await unlock(main, passphrase)
+        try await see(main, "An earlier upload did not finish")
+        try await press(main, "Review and Resume…")
+        try await see(main, "Resume the unfinished upload?")
+        try await see(main, "three.bin", within: 30)
+        try await press(main, "Cancel")
+        try await press(main, "Review and Resume…")
+        try await press(main, "Resume Upload", within: 30)
+        try await jobEnds(main, model, "the upload is finished")
+        _ = await wait("the notice to go") { !main.dump().contains("An earlier upload did not finish") }
+        try step(main, "nothing is left to finish", !main.dump().contains("An earlier upload did not finish"))
+        try await open(main, "Check & Repair")
+        try await press(main, "Full Check…")
+        try await press(main, "Start Check")
+        try await see(main, "Everything checked is intact: 5 files verified", within: 60)
+    }
+
+    /// Checks and Clean Up with their options, parity, and the settings window.
+    static func upkeepStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let drive = folder(t, "drive"), src = folder(t, "src")
+        for i in 0..<6 { write(src.appendingPathComponent("f\(i).bin"), 3_500_000) }
+        let made = await makeVault(t, drive, passphrase)
+        let filled = await tool(passphrase, ["put", src.path, "--to", "/", "-y"])
+        await model.start()
+        let main = mainWindow(model)
+        try step(main, "a vault with six files", made && filled)
+        try await unlock(main, passphrase)
+
+        print("== A quick check")
+        try await open(main, "Check & Repair")
+        try await press(main, "Quick check: a random 5% of blobs")
+        try await press(main, "Full Check…")
+        try await see(main, "This downloads")
+        try await press(main, "Cancel")
+        try await press(main, "Full Check…")
+        try await press(main, "Start Check")
+        try await see(main, "(sample)", within: 60)
+
+        print("== A slow Full Check that is paused, and continued")
+        try await press(main, "Quick check: a random 5% of blobs") // off again
+        try await press(main, "Full Check…")
+        try await pick(main, "1 MB/s")
+        try await press(main, "Start Check")
+        _ = await wait("the check to have done something", timeout: 30) { (model.job?.bytesDownloaded ?? 0) > 2_000_000 }
+        try await press(main, "Pause")
+        try await see(main, "Paused after", within: 60)
+        try await press(main, "Quick check: a random 5% of blobs")
+        try await press(main, "Full Check…")
+        try await see(main, "paused") // starting this one would lose the other
+        try await press(main, "Cancel")
+        try await press(main, "Quick check: a random 5% of blobs")
+        try await press(main, "Full Check…")
+        try await see(main, "Continue Check")
+        try await see(main, "Start Over")
+        try await pick(main, "No limit")
+        try await press(main, "Continue Check")
+        try await see(main, "Everything checked is intact: 6 files verified", within: 60)
+
+        print("== Clean Up with its options")
+        try await lock(main)
+        for n in ["f0.bin", "f1.bin"] {
+            try step(main, "deleted \(n) outside the app", await tool(passphrase, ["rm", "/src/\(n)", "-y"]))
+        }
+        try await unlock(main, passphrase)
+        try await open(main, "Clean Up")
+        try await pick(main, "Files deleted more than 7 days ago")
+        try await press(main, "Also repack blobs that are mostly empty or have no parity")
+        try await press(main, "Preview Clean Up…")
+        try await see(main, "Nothing to clean up right now", within: 30)
+        try await press(main, "Done")
+        try await pick(main, "All deleted files")
+        try await press(main, "Preview Clean Up…")
+        try await see(main, "2 deleted items will be removed for good", within: 30)
+        try step(main, "without repacking", !main.dump().contains("Repacks"))
+        try await press(main, "Cancel")
+        try await press(main, "Also repack blobs that are mostly empty or have no parity")
+        try await press(main, "Preview Clean Up…")
+        try await see(main, "2 deleted items will be removed for good", within: 30)
+        try await press(main, "Clean Up")
+        try await press(main, "Clean Up")
+        try await jobEnds(main, model, "the clean-up ends")
+        try await open(main, "Recently Deleted")
+        try await see(main, "Nothing to restore")
+
+        print("== Parity")
+        try await open(main, "Account & Security")
+        try await pick(main, "20+2: 2 damaged blobs per 20 (10% extra)")
+        try await see(main, "Applies to blobs uploaded from now on")
+        try await press(main, "Revert")
+        try step(main, "nothing is to apply any more", !(await main.press("Apply", within: 1)))
+        try await pick(main, "20+2: 2 damaged blobs per 20 (10% extra)")
+        try await press(main, "Apply")
+        _ = await wait("the new parity") { !main.dump().contains("Applies to blobs") }
+        try await open(main, "Overview")
+        try await open(main, "Account & Security")
+        try await see(main, "20+2")
+
+        print("== The settings window")
+        let general = Hands("General", GeneralSettings().environment(model), size: NSSize(width: 560, height: 560))
+        try await pick(general, "4 hours")
+        try step(general, "it locks after 4 hours", model.settings.autoLockMinutes == 240)
+        for (label, value) in [("Stay unlocked", SleepLock.never), ("Lock, but let a running job finish first", .afterJob)] {
+            try await pick(general, label)
+            try step(general, "asleep: \(label)", model.settings.onSleep == value)
+        }
+        general.window.orderOut(nil)
+        let speed = Hands("Performance", PerformanceSettings().environment(model), size: NSSize(width: 560, height: 560))
+        try await pick(speed, InternetMode.slow.title)
+        _ = await wait("the slow mode") { model.settings.internetMode == .slow }
+        await model.poll()
+        try step(speed, "the vault uses the slow mode", model.status?.mode == InternetMode.slow.rawValue)
+        try await pick(speed, "25 GB")
+        try step(speed, "the cache may be larger", model.settings.ssdCache == 25 << 30)
+        try await press(speed, "Show .zip files as folders")
+        try await press(speed, "Run Full Checks on phone hotspots")
+        try await press(speed, "Clear Cache")
+        speed.window.orderOut(nil)
+        let uploads = Hands("Uploads", Form { AutoUploadSettings() }.formStyle(.grouped).environment(model),
+                            size: NSSize(width: 560, height: 760))
+        try step(uploads, "automatic uploads are off", !main.dump().contains("Every") && !model.settings.autoUploadEnabled)
+        try await press(uploads, "Upload Finder changes automatically")
+        try await see(uploads, "Next upload")
+        for c in AutoUploadSchedule.choices.suffix(2) {
+            try await pick(uploads, c.label)
+            try step(uploads, "it uploads every \(c.label)", model.settings.autoUploadChoice == c)
+        }
+        try await press(uploads, "Also on phone hotspots and in Low Data Mode")
+        uploads.window.orderOut(nil)
+
+        print("== Everything is still fine")
+        try await open(main, "Check & Repair")
+        try await press(main, "Full Check…")
+        try await press(main, "Start Check")
+        try await see(main, "Everything checked is intact: 4 files verified", within: 60)
     }
 
     /// From the first start to deleting the vault.
@@ -537,12 +1299,13 @@ extension SelfTest {
         try await open(main, "Account & Security")
         try await press(main, "Delete Vault…")
         try await see(main, "Delete this vault?")
+        try await see(main, "LockTight/Trash. It takes up space until you delete it.")
         try step(main, "it waits for the vault's ID", !(await main.press("Delete Vault", within: 1)))
         try await type(main, model.vault?.shortId ?? "", 0, as: "the vault's ID")
         try await type(main, newPass, 1, as: "the passphrase")
         try await press(main, "Delete Vault")
         try await see(main, "Connect Google Drive", within: 60)
-        let left = try files.contentsOfDirectory(atPath: store.path).filter { !$0.hasPrefix(".") }
+        let left = try files.contentsOfDirectory(atPath: store.path).filter { !$0.hasPrefix(".") && $0 != "Trash" }
         try step(main, "nothing of the vault is left in the folder", left.isEmpty)
     }
 }

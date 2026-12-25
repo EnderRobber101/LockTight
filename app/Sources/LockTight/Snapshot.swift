@@ -43,7 +43,8 @@ enum Snapshot {
         // Cut-off Finder edits, a file list that went back, and a vault whose kit was never confirmed.
         let edits: [LeftOut] = decode("""
             [{"path":"/Taxes/2026/statement.numbers","reason":"the Mac lost power while it was written: 1.2 MiB of 4.8 MiB are left"},
-             {"path":"/Notes/a rather long file name that does not fit on one line, final version 3.docx","reason":"it was edited with an older version of LockTight, which did not record exactly which item in the vault it belongs to"}]
+             {"path":"/Notes/a rather long file name that does not fit on one line, final version 3.docx","reason":"it was edited with an older version of LockTight, which did not record exactly which item in the vault it belongs to"},
+             {"path":"/Recovered Files 2026-12-24 at 09.41","reason":"LockTight found these files on this Mac without their names. Open them, name them, and move them to where they belong. What stays in here is uploaded only if you keep it"}]
             """)
         render(IncompleteEditsCard(edits: edits, keep: { _ in }, discard: { _ in }).padding(16).frame(width: 640), "incomplete-edits", dir)
         // A vault that asks for its recovery words once, notes about Finder changes, and a lock that is
@@ -63,6 +64,18 @@ enum Snapshot {
             {"vault_id":"\(vault.id)","words":"\(sampleWords)","kit_text":"x","version":1}
             """), passphrase: nil)
         render(MainWindow().environment(asks).frame(width: 900, height: 620), "window-new-words", dir)
+        // Offline files that could not all be downloaded, and a check that did not get to every file.
+        let some = AppModel(preview: .unlocked)
+        some.vaults = [vault]
+        some.mountpoint = "/Users/you/LockTight"
+        some.status = sampleStatus(job: "null", lastJob: sampleCheckResult
+            .replacingOccurrences(of: "\"clean\":false", with: "\"clean\":true")
+            .replacingOccurrences(of: "\"files_unverified\":0", with: "\"files_unverified\":3"), staged: 0)
+        some.status?.offlineProblem = "the Internet connection was lost"
+        some.section = .offline
+        render(MainWindow().environment(some).frame(width: 900, height: 620), "window-offline-incomplete", dir)
+        some.section = .check
+        render(MainWindow().environment(some).frame(width: 900, height: 620), "window-check-incomplete", dir)
         let unsure = AppModel(preview: .locking)
         unsure.vaults = [vault]
         unsure.lockProblem = "LockTight asked the vault to lock, but its process is still running, so the vault's keys may still be in this Mac's memory. LockTight keeps trying. To be sure, restart this Mac."
@@ -193,6 +206,7 @@ enum Snapshot {
             .environment(setup).frame(width: 760, height: 900), "setup-kit", dir)
         render(SetupView(previewStep: .recover, words: kitWords, importedKit: URL(fileURLWithPath: "/Volumes/USB/LockTight Recovery Kit.txt"))
             .environment(setup).frame(width: 760, height: 560), "setup-recover", dir)
+        render(SetupView(forgotten: vault).environment(locked).frame(width: 760, height: 560), "forgot-passphrase", dir)
         render(DiffView(changes: sampleChanges(), summary: "1 renamed or moved, 2 added (4.77 MiB), 1 overwritten, 1 deleted (1.23 MiB)")
             .padding(20).frame(width: 700, height: 460), "diff", dir)
         let words = "apple river candle orbit maple stone violet ember lunar quiet tiger cloud piano frost amber delta harbor ivory jungle kettle lemon meadow noble olive"
@@ -216,10 +230,18 @@ enum Snapshot {
         let waiting = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: false), sets: ["main"]))
         waiting.backups.newKeyFile = "/Users/you/Downloads/LockTight Backup Key.txt"
         render(BackupsWindow().environment(waiting).frame(width: 760, height: 1000), "backups-key-check", dir)
+        render(NewKeySheet().environment(waiting), "backups-new-key", dir)
+        render(KeyPassphraseSheet(key: .init(file: URL(fileURLWithPath: "/Volumes/USB/LockTight Backup Key.txt"),
+                                             problem: "wrong passphrase, or the key file is damaged")).environment(waiting),
+               "backups-key-passphrase", dir)
         for problem in ["relative", "missing", "empty", "delete", "unread"] {
             let lost = AppModel(preview: .locked, backups: BackupModel(preview: sampleBackup(verified: true, problem: problem), sets: ["main"]))
             render(BackupsWindow().environment(lost).frame(width: 760, height: 700), "backups-\(problem)", dir)
         }
+        let broken = AppModel(preview: .locked, backups: BackupModel(preview: nil, sets: ["main"], unreadable:
+            "this Mac's settings for the backup 'main' cannot be used (backup.json is damaged), so it cannot go on. What it has made stays where it is and can be restored with your backup key file. To back up again, use Forget (`locktight backup forget`, or Stop Backing Up This Mac in the app), then set up a new backup"))
+        render(BackupsWindow().environment(broken).frame(width: 760, height: 420), "backups-unreadable", dir)
+        render(MenuContent().environment(broken), "menu-backup-unreadable", dir)
         let going = AppModel(preview: .unlocked, backups: BackupModel(preview: sampleBackup(verified: true), sets: ["main"]))
         going.backups.running = true
         going.backups.progress = decode(#"{"event":"progress","phase":"uploading","bytes_read":1288490188,"total_bytes":4294967296,"bytes_uploaded":805306368,"bytes_downloaded":0,"files_done":812,"total_files":3104,"can_pause":true,"pausing":false,"paused":false,"stopping":false}"#)
@@ -290,7 +312,7 @@ enum Snapshot {
          "key_saved_path":"/Users/you/Downloads/LockTight Backup Key.txt","key_verified_at":\(verified ? String(now - 30 * 86_400) : "null"),
          "needs_key_check":\(!verified),"key_check_due":false,
          "target_problem":\(problem.map { ["delete", "unread"].contains($0) ? "null" : "\"\($0)\"" } ?? "null"),"delete_pending":\(problem == "delete"),
-         \(problem != "unread" ? "" : #""unread":[{"path":"Scans","place":"/Volumes/Photos/Scans","why":"it is not there","copy_from":\#(now - 8 * 86_400)}],"old_backups":[{"backup_id":"8QWE-ZXCV","versions":[[11,\#(now - 8 * 86_400)]],"only_there":212,"examples":["/Volumes/Photos/Scans/1998/a.tiff"],"why":"the new one could not read /Volumes/Photos/Scans, and 212 files are only in the old one"}],"#)
+         \(problem != "unread" ? "" : #""unknown_versions":[14,15],"unknown_until":\#(now + 29 * 86_400),"unread":[{"path":"Scans","place":"/Volumes/Photos/Scans","why":"it is not there","copy_from":\#(now - 8 * 86_400)}],"old_backups":[{"backup_id":"8QWE-ZXCV","versions":[[11,\#(now - 8 * 86_400)]],"only_there":212,"examples":["/Volumes/Photos/Scans/1998/a.tiff"],"why":"the new one could not read /Volumes/Photos/Scans, and 212 files are only in the old one"}],"#)
          "key_copy_in_downloads":\(verified ? #""/Users/you/Downloads/LockTight Backup Key.txt""# : "null")}
         """)
     }

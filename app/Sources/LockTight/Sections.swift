@@ -42,7 +42,7 @@ struct ChangesView: View {
     @State private var loading = false
     @State private var confirmUpload = false
     @State private var confirmDiscard = false
-    @State private var discardEdit: String?
+    @State private var discardEdit: LeftOut?
 
     init() {}
 
@@ -106,12 +106,16 @@ struct ChangesView: View {
         } message: {
             Text("This upload replaces or deletes \(plan?.changes.destructiveCount ?? 0) file(s) in the vault. Deleted files can be restored until the next cleanup.")
         }
-        .confirmationDialog("Discard this edit?", isPresented: Binding(get: { discardEdit != nil },
-                                                                       set: { if !$0 { discardEdit = nil } }),
-                            presenting: discardEdit) { p in
-            Button("Discard My Edit", role: .destructive) { Task { await settle(.discard(p)) } }
-        } message: { p in
-            Text("Your edit to \(p) is thrown away. If the vault has an earlier version, that one stays.")
+        .confirmationDialog(discardEdit?.isRecovered == true ? "Delete these files?" : "Discard this edit?",
+                            isPresented: Binding(get: { discardEdit != nil }, set: { if !$0 { discardEdit = nil } }),
+                            presenting: discardEdit) { e in
+            Button(e.isRecovered ? "Delete the Files" : "Discard My Edit", role: .destructive) {
+                Task { await settle(.discard(e.path)) }
+            }
+        } message: { e in
+            Text(e.isRecovered
+                 ? "What is in \(e.path) is only on this Mac, and LockTight deletes it. This can't be undone."
+                 : "Your edit to \(e.path) is thrown away. If the vault has an earlier version, that one stays.")
         }
         .confirmationDialog("Discard all Finder changes?", isPresented: $confirmDiscard) {
             Button("Discard", role: .destructive) { Task { await discard() } }
@@ -167,7 +171,7 @@ struct NotesCard: View {
     let seen: () -> Void
 
     var body: some View {
-        Card("What happened to your Finder changes", symbol: "info.circle.fill", tint: .sky) {
+        Card("What happened", symbol: "info.circle.fill", tint: .sky) {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(notes.prefix(20).enumerated()), id: \.offset) { _, n in
                     Text(n).fixedSize(horizontal: false, vertical: true)
@@ -188,7 +192,7 @@ struct NotesCard: View {
 struct IncompleteEditsCard: View {
     let edits: [LeftOut]
     let keep: (String) -> Void
-    let discard: (String) -> Void
+    let discard: (LeftOut) -> Void
 
     var body: some View {
         Card(tint: .peach) {
@@ -206,8 +210,13 @@ struct IncompleteEditsCard: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 12)
-                        Button(e.replacesAnother ? "Replace with Mine" : e.isWhole ? "Keep My Edit" : "Keep What Is Left") { keep(e.path) }
-                        Button("Discard My Edit…") { discard(e.path) }
+                        if e.isRecovered {
+                            Button("Keep the Folder") { keep(e.path) }
+                            Button("Delete the Files…") { discard(e) }
+                        } else {
+                            Button(e.replacesAnother ? "Replace with Mine" : e.isWhole ? "Keep My Edit" : "Keep What Is Left") { keep(e.path) }
+                            Button("Discard My Edit…") { discard(e) }
+                        }
                     }
                 }
                 if edits.count > 20 {
@@ -368,6 +377,11 @@ struct OfflineView: View {
             if let st = model.status {
                 Text("\(Fmt.bytes(st.ssd.pinnedBytes)) kept offline" + (st.ssd.diskFree.map { " · \(Fmt.bytes($0)) free on this Mac (keeping files offline always leaves 5 GB free)" } ?? "") + " · cache \(Fmt.bytes(st.ssd.bytes)) of \(Fmt.bytes(st.ssd.cap))")
                     .foregroundStyle(.secondary)
+                if let p = st.offlineProblem {
+                    Label("Not all of this is on this Mac yet: \(p). LockTight tries again every 10 minutes.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Tint.peach.base)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             List {
                 ForEach(pins, id: \.self) { p in
@@ -516,7 +530,9 @@ struct CheckView: View {
                           systemImage: "antenna.radiowaves.left.and.right")
                         .fixedSize(horizontal: false, vertical: true)
                     if !n.notice.isEmpty {
-                        Text(n.notice).font(.caption).foregroundStyle(.secondary)
+                        // It says so when a paused check cannot be continued after this one.
+                        Text(n.notice).font(.caption)
+                            .foregroundStyle(n.discards == nil ? .secondary : .primary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     HStack {
@@ -574,6 +590,10 @@ struct CheckView: View {
                     }
                     ForEach(r.filesBad, id: \.self) { Text("• Checksum mismatch: " + $0) }
                 }
+                if d.finished, r.sample == nil, r.filesUnverified > 0 {
+                    Label("\(r.filesUnverified) \(r.filesUnverified == 1 ? "file was" : "files were") not checked completely, because the vault changed meanwhile or the check was cut off. The next full check includes \(r.filesUnverified == 1 ? "it" : "them").",
+                          systemImage: "questionmark.circle").foregroundStyle(Tint.peach.base)
+                }
                 ForEach(r.notes, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -590,7 +610,7 @@ struct CheckView: View {
                         .foregroundStyle(Tint.mint.base)
                     } else {
                         Text(rp.summary).font(.headline)
-                        Text("Downloads \(Fmt.bytes(rp.downloadBytes)), uploads \(Fmt.bytes(rp.uploadBytes)). Damaged blobs go to the Drive trash, never deleted outright.")
+                        Text("Downloads \(Fmt.bytes(rp.downloadBytes)), uploads \(Fmt.bytes(rp.uploadBytes)). Damaged blobs go to \(model.trash.name), never deleted outright.")
                             .foregroundStyle(.secondary)
                         Text(rp.diff).font(.caption.monospaced()).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)

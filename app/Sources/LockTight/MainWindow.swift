@@ -14,6 +14,8 @@ struct MainWindow: View {
                 unlocked
             case .setup:
                 SetupView()
+            case .locked where model.forgotten != nil:
+                SetupView(forgotten: model.forgotten!)
             case .locked where model.addingVault:
                 SetupView()
             case .locked where model.resumedSetup != nil:
@@ -64,9 +66,15 @@ struct MainWindow: View {
                 SignInCard().frame(width: 420)
                 if model.fileListLost != nil { FileListLostCard().frame(width: 420) }
                 UnlockForm().frame(width: 320)
-                Button("Create or Recover Another Vault…") {
-                    model.banner = nil
-                    model.addingVault = true
+                VStack(spacing: 8) {
+                    Button("Forgot Your Passphrase?") {
+                        model.banner = nil
+                        model.forgotten = model.vault
+                    }
+                    Button("Create or Recover Another Vault…") {
+                        model.banner = nil
+                        model.addingVault = true
+                    }
                 }
                 .buttonStyle(.link)
                 .disabled(model.phase != .locked)
@@ -363,7 +371,7 @@ struct StorageBox: View {
             return "No storage limit (\(Fmt.bytes(s.used)) used)"
         }
         var t = "\(Fmt.bytes(free)) free of \(Fmt.bytes(total))"
-        if let trash = s.trash, trash > 0 { t += " (\(Fmt.bytes(trash)) in the Drive trash still counts)" }
+        if let trash = s.trash, trash > 0 { t += " (\(Fmt.bytes(trash)) in \(model.trash.name) still counts)" }
         return t
     }
 

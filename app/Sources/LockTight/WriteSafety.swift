@@ -82,7 +82,7 @@ struct ResumeSheet: View {
                         .frame(maxHeight: 260)
                     }
                     if p.removals > 0 {
-                        Label("\(p.removals) object\(p.removals == 1 ? "" : "s") no longer used (\(Fmt.bytes(p.removalBytes))) move to the Drive trash.",
+                        Label("\(p.removals) object\(p.removals == 1 ? "" : "s") no longer used (\(Fmt.bytes(p.removalBytes))) move to \(model.trash.name).",
                               systemImage: "trash")
                             .fixedSize(horizontal: false, vertical: true)
                     }

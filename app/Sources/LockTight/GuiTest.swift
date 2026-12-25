@@ -121,6 +121,30 @@ final class Hands {
         return false
     }
 
+    /// Choose an entry of a menu or of a list of choices by how it begins. The menu is not opened:
+    /// it would show up on the screen and take the keyboard from whoever is working there.
+    func pick(_ item: String, within secs: Double = 10) async -> Bool {
+        func lists(_ v: NSView) -> [NSPopUpButton] { (v as? NSPopUpButton).map { [$0] } ?? v.subviews.flatMap(lists) }
+        let end = Date().addingTimeInterval(secs)
+        repeat {
+            var front = window
+            while let s = front.attachedSheet { front = s }
+            for list in (front.contentView.map(lists) ?? []).filter(\.isEnabled) {
+                guard let menu = list.menu else { continue }
+                // SwiftUI fills it when it is about to open.
+                let fill = NSSelectorFromString("popUpButtonCell:willShowMenu:")
+                if let d = menu.delegate as? NSObject, d.responds(to: fill) { d.perform(fill, with: list.cell, with: menu) }
+                if let i = menu.items.firstIndex(where: { $0.title.hasPrefix(item) && $0.isEnabled }) {
+                    menu.performActionForItem(at: i)
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    return true
+                }
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        } while Date() < end
+        return false
+    }
+
     /// Choose the row of the list at the side that says `label`.
     func choose(_ label: String) async -> Bool {
         var row: AXUIElement?

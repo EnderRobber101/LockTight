@@ -296,6 +296,15 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(r.vaults.first?.backendLabel, "Google Drive")
     }
 
+    /// On a disk nobody but the person empties the trash, so the app has to say where it is.
+    func testWhereTheTrashIs() {
+        XCTAssertEqual(TrashPlace(of: "drive").name, "the Drive trash")
+        XCTAssertEqual(TrashPlace(of: "drive").about, "Google Drive empties its trash after 30 days.")
+        let disk = TrashPlace(of: "local:/Volumes/USB Disk")
+        XCTAssertEqual(disk.name, "the folder LockTight/Trash")
+        XCTAssertTrue(disk.about.contains("/Volumes/USB Disk/LockTight/Trash. It takes up space"))
+    }
+
     func testVaultTitles() throws {
         let json = #"{"vaults":[{"id":"0b9e92e583e069b9","name":"Family photos","backend":"drive","created_at":1,"default":true,"dir":"/x","quick_unlock":false,"mounted":null},{"id":"5e0a71c4aaaaaaaa","name":null,"backend":"drive","created_at":1,"default":false,"dir":"/y","quick_unlock":false,"mounted":null}]}"#
         let v = try LT.decoder.decode(VaultsReply.self, from: Data(json.utf8)).vaults
@@ -310,6 +319,9 @@ final class ModelTests: XCTestCase {
         XCTAssertThrowsError(try out.lastJSON(JSONValue.self)) { XCTAssertEqual($0 as? LTError, out.failure) }
         let other = CLIResult(status: 1, stdout: Data(), stderr: "error: wrong passphrase\n")
         XCTAssertEqual(other.failure, .cli("wrong passphrase"))
+        // Exit status 8: the app asks for the key file's own passphrase.
+        let key = CLIResult(status: 8, stdout: Data(), stderr: "error: this key file is protected\n")
+        XCTAssertEqual(key.failure, .keyPassphraseNeeded("this key file is protected"))
     }
 
     func testWhatARunningUploadWaitsFor() throws {
@@ -380,13 +392,16 @@ final class PolicyTests: XCTestCase {
     }
 
     func testAutoLockRunsFromUnlockAndWaitsForJobs() {
-        let t0 = Date(timeIntervalSince1970: 1000)
         let p = AutoLockPolicy(minutes: 15)
-        XCTAssertFalse(p.shouldLock(now: t0.addingTimeInterval(14 * 60), unlockedAt: t0, jobRunning: false))
-        XCTAssertTrue(p.shouldLock(now: t0.addingTimeInterval(15 * 60), unlockedAt: t0, jobRunning: false))
-        XCTAssertFalse(p.shouldLock(now: t0.addingTimeInterval(16 * 60), unlockedAt: t0, jobRunning: true),
-                       "a running upload postpones the lock")
-        XCTAssertFalse(AutoLockPolicy(minutes: nil).shouldLock(now: .distantFuture, unlockedAt: t0, jobRunning: false))
+        XCTAssertFalse(p.shouldLock(openFor: 14 * 60, jobRunning: false))
+        XCTAssertTrue(p.shouldLock(openFor: 15 * 60, jobRunning: false))
+        XCTAssertFalse(p.shouldLock(openFor: 16 * 60, jobRunning: true), "a running upload postpones the lock")
+        XCTAssertFalse(AutoLockPolicy(minutes: nil).shouldLock(openFor: 1e9, jobRunning: false))
+        // It does not go by the date, which somebody can change while the vault is open.
+        let w = Stopwatch()
+        usleep(20_000)
+        XCTAssertGreaterThanOrEqual(w.elapsed, 0.02)
+        XCTAssertLessThan(w.elapsed, 60)
         XCTAssertEqual(AutoLockPolicy.label(240), "4 hours")
     }
 
@@ -572,6 +587,23 @@ final class BackupScheduleTests: XCTestCase {
         // A failed attempt 10 minutes ago waits an hour before trying again.
         XCTAssertFalse(BackupSchedule.isDue("daily", lastSuccess: date("2026-12-18 03:00"), lastAttempt: date("2026-12-19 09:50"), now: now, calendar: cal))
         XCTAssertTrue(BackupSchedule.isDue("daily", lastSuccess: date("2026-12-18 03:00"), lastAttempt: date("2026-12-19 08:50"), now: now, calendar: cal))
+        // This Mac's clock was years ahead when it last backed up, or tried to.
+        let wrong = date("2031-01-01 03:00")
+        XCTAssertTrue(BackupSchedule.isDue("weekly", lastSuccess: wrong, lastAttempt: wrong, now: now, calendar: cal))
+        XCTAssertFalse(BackupSchedule.isDue("weekly", lastSuccess: wrong, lastAttempt: date("2026-12-19 09:50"), now: now, calendar: cal))
+    }
+
+    func testLongOverdue() {
+        let now = date("2026-12-19 10:00")
+        func days(_ schedule: String, _ last: String?) -> Int? {
+            BackupSchedule.overdueDays(schedule, lastSuccess: last.map(date), now: now)
+        }
+        XCTAssertNil(days("daily", "2026-12-16 11:00"))
+        XCTAssertEqual(days("daily", "2026-12-16 09:00"), 3)
+        XCTAssertNil(days("weekly", "2026-12-06 03:00"))
+        XCTAssertEqual(days("weekly", "2026-12-05 09:00"), 14)
+        XCTAssertNil(days("daily", nil), "the page says that nothing was backed up yet")
+        XCTAssertNil(days("daily", "2031-01-01 03:00"), "a wrong clock says nothing")
     }
 
     func testPolicy() {
@@ -832,6 +864,12 @@ final class AutoUploadScheduleTests: XCTestCase {
                                lastAttempt: date("2026-12-21 12:00"), now: date("2026-12-21 12:10"), calendar: cal))
         XCTAssertTrue(s.isDue(handledThrough: date("2026-12-20 12:00"), configuredAt: changed,
                               lastAttempt: date("2026-12-21 12:00"), now: date("2026-12-21 12:16"), calendar: cal))
+        // This Mac's clock was years ahead for a moment, and something was uploaded or set then.
+        let wrong = date("2031-01-01 12:00")
+        XCTAssertTrue(s.isDue(handledThrough: wrong, configuredAt: changed, lastAttempt: wrong,
+                              now: date("2026-12-21 12:00"), calendar: cal))
+        XCTAssertTrue(s.isDue(handledThrough: nil, configuredAt: wrong, lastAttempt: nil,
+                              now: date("2026-12-21 12:00"), calendar: cal))
         // Off: never due.
         var off = s
         off.enabled = false
@@ -903,6 +941,13 @@ final class AutoUploadScheduleTests: XCTestCase {
         // "Until I resume" survives being kept as a number in the preferences.
         let kept = Date(timeIntervalSince1970: AutoUploadPause.untilResumed.end(from: now).timeIntervalSince1970)
         XCTAssertEqual(AutoUploadPause.untilText(kept, now: now), "until you resume them")
+        for p in AutoUploadPause.allCases {
+            XCTAssertFalse(AutoUploadPause.isOver(p.end(from: now, calendar: cal), now: now))
+        }
+        XCTAssertFalse(AutoUploadPause.isOver(kept, now: now))
+        XCTAssertTrue(AutoUploadPause.isOver(now, now: now))
+        // It began while this Mac's clock was years ahead.
+        XCTAssertTrue(AutoUploadPause.isOver(now.addingTimeInterval(1e8), now: now))
         XCTAssertGreaterThan(kept, now)
     }
 

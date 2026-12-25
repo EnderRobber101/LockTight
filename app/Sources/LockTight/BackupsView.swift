@@ -29,6 +29,9 @@ struct BackupsWindow: View {
         .sheet(isPresented: $b.showRestore) {
             RestoreSheet().environment(model)
         }
+        .sheet(item: $b.lockedKey) { k in
+            KeyPassphraseSheet(key: k).environment(model)
+        }
         .frame(minWidth: embedded ? 0 : 680, minHeight: embedded ? 0 : 560)
         .task { await backups.refresh() }
     }
@@ -74,11 +77,7 @@ struct BackupSetupView: View {
     ]
     @State private var toDisk = false
     @State private var disk: URL?
-    @State private var keyFolder = Pick.downloads
-    @State private var usePassphrase = false
-    @State private var passphrase = ""
-    @State private var confirm = ""
-    @State private var allowSynced = false
+    @State private var key = NewKeyFile()
 
     var backups: BackupModel { model.backups }
 
@@ -134,31 +133,7 @@ struct BackupSetupView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Card("The key file", tint: .lavender) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Save it to")
-                            Text(keyFolder.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                            Button("Change…") {
-                                if let u = Pick.folders(prompt: "Save Here", message: "Where to save the key file (a USB drive is best)",
-                                                        multiple: false, start: URL(fileURLWithPath: "/Volumes")).first {
-                                    keyFolder = u
-                                }
-                            }
-                        }
-                        Text("You'll move it to a USB drive and check it from there before the first backup. Without it nobody, including you, can open the backups.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Toggle("Also protect the key file with a passphrase", isOn: $usePassphrase)
-                        if usePassphrase {
-                            SecureField("Passphrase", text: $passphrase).frame(width: 280)
-                            SecureField("Repeat passphrase", text: $confirm).frame(width: 280)
-                            PassphraseChecklist(passphrase: passphrase, confirm: confirm)
-                        }
-                        if let bn = backups.banner, bn.isError, bn.text.contains("synced") {
-                            Toggle("Save it in that synced folder anyway", isOn: $allowSynced)
-                        }
-                    }
-                    .padding(4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    NewKeyFileFields(key: $key)
                 }
                 HStack {
                     Button("Restore from a Backup…") { backups.showRestore = true }
@@ -173,16 +148,137 @@ struct BackupSetupView: View {
     }
 
     var ready: Bool {
-        !folders.isEmpty && (!toDisk || disk != nil)
-            && (!usePassphrase || passphraseProblem(passphrase, confirm: confirm) == nil)
+        !folders.isEmpty && (!toDisk || disk != nil) && key.isReady
     }
 
     func setUp() {
         let target = toDisk ? "local:\(disk!.path)" : "drive"
         Task {
-            _ = await backups.setUp(folders: folders, target: target, keyFolder: keyFolder,
-                                    passphrase: usePassphrase ? passphrase : nil, allowSynced: allowSynced)
+            _ = await backups.setUp(folders: folders, target: target, keyFolder: key.folder,
+                                    passphrase: key.secret, allowSynced: key.allowSynced)
         }
+    }
+}
+
+// MARK: The key file
+
+/// Where a new key file goes, and whether it gets a passphrase of its own.
+struct NewKeyFile {
+    var folder = Pick.downloads
+    var usePassphrase = false
+    var passphrase = ""
+    var confirm = ""
+    var allowSynced = false
+
+    var isReady: Bool { !usePassphrase || passphraseProblem(passphrase, confirm: confirm) == nil }
+    var secret: String? { usePassphrase ? passphrase : nil }
+}
+
+struct NewKeyFileFields: View {
+    @Environment(AppModel.self) private var model
+    @Binding var key: NewKeyFile
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Save it to")
+                Text(key.folder.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                Button("Change…") {
+                    if let u = Pick.folders(prompt: "Save Here", message: "Where to save the key file (a USB drive is best)",
+                                            multiple: false, start: URL(fileURLWithPath: "/Volumes")).first {
+                        key.folder = u
+                    }
+                }
+            }
+            Text("You'll move it to a USB drive and check it from there before the first backup. Without it nobody, including you, can open the backups.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle("Also protect the key file with a passphrase", isOn: $key.usePassphrase)
+            if key.usePassphrase {
+                SecureField("Passphrase", text: $key.passphrase).frame(width: 280)
+                SecureField("Repeat passphrase", text: $key.confirm).frame(width: 280)
+                PassphraseChecklist(passphrase: key.passphrase, confirm: key.confirm)
+            }
+            if let bn = model.backups.banner, bn.isError, bn.text.contains("synced") {
+                Toggle("Save it in that synced folder anyway", isOn: $key.allowSynced)
+            }
+        }
+        .padding(4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// For a lost key file, while this Mac still works.
+struct NewKeySheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var key = NewKeyFile()
+
+    var backups: BackupModel { model.backups }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Make a new backup key").font(.title2.weight(.semibold))
+            Text("Use this if the key file is lost and this Mac still works. The next backup uploads everything again under the new key. The backup made with the old key goes to the trash once the new one has every file of it that is still on this Mac, so connect all disks that are backed up.")
+                .fixedSize(horizontal: false, vertical: true)
+            Card("The new key file", tint: .lavender) { NewKeyFileFields(key: $key) }
+            if let bn = backups.banner, bn.isError {
+                Label(bn.text, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                if backups.busy { ProgressView().controlSize(.small) }
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Make a New Key") {
+                    Task {
+                        if await backups.newKey(keyFolder: key.folder, passphrase: key.secret,
+                                                allowSynced: key.allowSynced) { dismiss() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!key.isReady || backups.busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .onAppear { backups.banner = nil } // an earlier message does not belong here
+    }
+}
+
+/// Asks for the passphrase that a key file is protected with.
+struct KeyPassphraseSheet: View {
+    @Environment(AppModel.self) private var model
+    let key: BackupModel.LockedKey
+    @State private var passphrase = ""
+
+    var backups: BackupModel { model.backups }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("This key file has a passphrase").font(.title3.weight(.semibold))
+            Text("Type the passphrase that was chosen for \(key.file.lastPathComponent). It is not the vault's passphrase.")
+                .fixedSize(horizontal: false, vertical: true)
+            SecureField("The key file's passphrase", text: $passphrase).onSubmit(check)
+            if let p = key.problem {
+                Label(p, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                if backups.busy { ProgressView().controlSize(.small) }
+                Button("Cancel") { backups.lockedKey = nil }.keyboardShortcut(.cancelAction)
+                Button("Check Key File", action: check)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(passphrase.isEmpty || backups.busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    func check() {
+        guard !passphrase.isEmpty, !backups.busy else { return }
+        Task { await backups.verifyKey(key.file, passphrase: passphrase) }
     }
 }
 
@@ -192,8 +288,9 @@ struct BackupStatusView: View {
     @Environment(AppModel.self) private var model
     @State private var newExclude = ""
     @State private var confirmForget = false
+    @State private var confirmReplace = false
     @State private var confirmDelete = false
-    @State private var confirmNewKey = false
+    @State private var makeNewKey = false
     @State private var confirmDeleteOld = false
     @State private var compareContents = false
     /// The place chosen for a new backup, until that is confirmed.
@@ -212,6 +309,7 @@ struct BackupStatusView: View {
                     }
                     placeCard(s)
                     unreadCard(s)
+                    unknownCard(s)
                     oldBackupCard(s)
                     runBox(s)
                     versionsBox(s)
@@ -221,15 +319,22 @@ struct BackupStatusView: View {
                         Spacer()
                         Menu("More") {
                             Button("Verify Key File…") { verify() }
-                            Button("Make a New Backup Key…") { confirmNewKey = true }
+                            Button("Make a New Backup Key…") { makeNewKey = true }
                             Divider()
                             Button("Stop Backing Up This Mac…") { confirmForget = true }
                             Button("Delete This Backup…", role: .destructive) { confirmDelete = true }
                         }
                         .fixedSize()
                     }
+                } else if let why = backups.unreadable {
+                    unreadableCard(why)
                 }
             }
+        }
+        .confirmationDialog("Set up a new backup?", isPresented: $confirmReplace) {
+            Button("Forget the Damaged One") { Task { await backups.forget() } }
+        } message: {
+            Text("The backups already made stay where they are, and their key file can still restore them. You then set up a new backup with a key file of its own.")
         }
         .confirmationDialog("Stop backing up this Mac?", isPresented: $confirmForget) {
             Button("Stop Backing Up", role: .destructive) { Task { await backups.forget() } }
@@ -239,7 +344,7 @@ struct BackupStatusView: View {
         .confirmationDialog("Delete this backup?", isPresented: $confirmDelete) {
             Button("Move Backup to Trash", role: .destructive) { Task { await backups.deleteBackup() } }
         } message: {
-            Text("Every version of this backup moves to the trash and this Mac stops backing up. Your vault, other backups and your own files are not touched. Google Drive empties its trash after 30 days; after that the key file can't restore this backup.")
+            Text("Every version of this backup moves to the trash and this Mac stops backing up. Your vault, other backups and your own files are not touched. \(backups.trash.about) After that the key file can't restore this backup.")
         }
         .confirmationDialog("Begin a new backup?", isPresented: Binding(
             get: { newPlace != nil }, set: { if !$0 { newPlace = nil } }
@@ -248,18 +353,32 @@ struct BackupStatusView: View {
         } message: { place in
             Text("The next backup uploads everything again to \(place == "drive" ? "this Google Drive" : String(place.dropFirst("local:".count))), with the same key file. What is in the old place stays there, but this Mac does not use it any more.")
         }
-        .confirmationDialog("Make a new backup key?", isPresented: $confirmNewKey) {
-            Button("Make a New Key") {
-                Task { await backups.newKey(keyFolder: Pick.downloads, passphrase: nil, allowSynced: false) }
-            }
-        } message: {
-            Text("Use this if the key file is lost and this Mac still works. The next backup uploads everything again under the new key. The backup made with the old key goes to the trash once the new one has every file of it that is still on this Mac, so connect all disks that are backed up.")
-        }
+        .sheet(isPresented: $makeNewKey) { NewKeySheet().environment(model) }
         .confirmationDialog("Give up the old backup?", isPresented: $confirmDeleteOld) {
             Button("Move Old Backup to Trash", role: .destructive) { Task { await backups.deleteOldBackup() } }
         } message: {
             Text((backups.status?.oldBackups ?? []).map(\.loss).joined(separator: "\n")
-                + "\nGoogle Drive empties its trash after 30 days. After that nobody can get these files back from it.")
+                + "\n\(backups.trash.about) After that nobody can get these files back from it.")
+        }
+    }
+
+    /// Without its settings a backup cannot go on, but nothing it has made is lost.
+    func unreadableCard(_ why: String) -> some View {
+        Card(tint: .rose) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("LockTight cannot read this backup's settings", systemImage: "exclamationmark.triangle").font(.headline)
+                Text("This Mac cannot go on with the backup. The backups already made stay where they are, and your backup key file restores them. If Try Again does not help, set up a new backup.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                Text("Details: \(why)")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                HStack {
+                    Button("Restore Files…") { backups.showRestore = true }
+                    Spacer()
+                    Button("Try Again") { Task { await backups.refresh() } }
+                    Button("Set Up a New Backup…") { confirmReplace = true }.buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(4).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -276,6 +395,29 @@ struct BackupStatusView: View {
                     if l.count > 6 { Text("… and \(l.count - 6) more").font(.callout) }
                     Text("Connect the disk that they are on. If a folder is gone for good, remove it from the list below.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(4).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    /// Versions that another state of this Mac has made.
+    @ViewBuilder
+    func unknownCard(_ s: BackupStatus) -> some View {
+        if let l = s.unknownVersions, !l.isEmpty, let until = s.unknownUntil {
+            let which = l.count == 1 ? "version \(l[0])" : "versions \(l.map(String.init).joined(separator: ", "))"
+            Card(tint: .peach) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Your backup may have newer files than this Mac", systemImage: "clock.arrow.circlepath").font(.headline)
+                    Text("This Mac did not make \(which). That happens after a Mac was restored from an earlier state, with Time Machine for example, or when two Macs use the same backup.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text("LockTight keeps \(l.count == 1 ? "it" : "them") until \(Date(timeIntervalSince1970: TimeInterval(until)).formatted(date: .long, time: .omitted)). To get newer files back, restore them into a new folder first.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("Restore Files…") { backups.showRestore = true }
+                            .disabled(backups.busy || backups.running)
+                    }
                 }
                 .padding(4).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -369,7 +511,7 @@ struct BackupStatusView: View {
         case .uncertain:
             "Its place is on record as “\(s.targetLabel)”, which can mean another folder each time. No backup runs until you choose the folder."
         case .missing:
-            "\(s.targetLabel) is missing. If it is on a disk or a server, connect that. If the folder was moved, choose where it is now."
+            "There is no LockTight folder in \(s.targetLabel). If it is on a disk or a server, connect that. If the folder was moved, choose where it is now."
         case .empty:
             s.isDriveTarget
                 ? "The last backup found none of its files there and stopped. Check that you are signed in to the Google account that has them."
@@ -921,14 +1063,11 @@ struct RestoreSheet: View {
                                                    passphrase: passphrase.isEmpty ? nil : passphrase)
                 versions = v
                 chosen = v.preselected
+            } catch LTError.keyPassphraseNeeded {
+                needsPassphrase = true
+                self.error = "This key file is protected with a passphrase: type it above."
             } catch {
-                let m = error.localizedDescription
-                if m.contains("passphrase") && passphrase.isEmpty {
-                    needsPassphrase = true
-                    self.error = "This key file is protected with a passphrase: type it above."
-                } else {
-                    self.error = m
-                }
+                self.error = error.localizedDescription
             }
         }
     }
