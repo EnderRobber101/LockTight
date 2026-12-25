@@ -68,6 +68,7 @@ if [ "$TARGET" = drive ]; then
     echo "Using a separate Google test account (not this Mac's main sign-in), in its folder \"$LOCKTIGHT_DRIVE_FOLDER\"."
 else
     export LOCKTIGHT_TOKEN_FILE=$W/no-sign-in # a dry run never asks for this Mac's Google sign-in
+    mkdir -p "${TARGET#local:}/LockTight"     # LockTight refuses to list a folder that is not there
 fi
 RC=0
 PASS=0

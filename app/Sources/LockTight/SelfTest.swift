@@ -312,6 +312,7 @@ enum SelfTest {
             check(false, "the words set a new passphrase for a vault that is here: \(error)")
         }
         await model.unlock(passphrase: passphrase + "2")
+        _ = await wait("an answer to the forgotten passphrase") { model.phase != .unlocking }
         check(model.phase == .locked && model.vaults.count == 2 && model.vault?.id == second,
               "the forgotten passphrase no longer works, and there is still one vault of each")
         await model.unlock(passphrase: passphrase + "3")

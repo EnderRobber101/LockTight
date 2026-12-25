@@ -2064,7 +2064,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 | Files of more than 4 GiB (`large.rs` of the mount) | passed |
 
 The live tests on real Drive were not run again with the build of 2026-12-25. Their dry runs against a local folder passed with
-it: pause 24 of 24, outage 16 of 16, big file 9 of 9.
+it: pause 24 of 24, outage 16 of 16, big file 9 of 9, repair 58 of 58, backup 26 of 26.
 
 ### What each suite covers
 
