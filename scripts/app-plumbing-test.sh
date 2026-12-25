@@ -435,6 +435,61 @@ check "and leaves it empty" bash -c "! mount | grep -q ' on $MNT '"
 exec 3>&-
 MPID=""
 
+section "The app is gone without a word"
+mkfifo "$W/in6"
+(
+    "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in6" 2>"$W/err6"
+    echo $? >"$W/exit6"
+) | head -1 >"$W/events6" & # head reads one line, and then nobody listens any more
+exec 3>"$W/in6"
+printf 'QUICK_KEY=%s\n\n' "$QK" >&3
+for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events6" 2>/dev/null && break; sleep 0.25; done
+check "the vault is open" bash -c "mount | grep -q ' on $MNT '"
+exec 3>&-
+for _ in $(seq 1 60); do [ -s "$W/exit6" ] && break; sleep 0.25; done
+check "its process closes the vault in the usual way" [ "$(cat "$W/exit6")" = 0 ]
+check "without an error" [ ! -s "$W/err6" ]
+check "and the volume is gone" bash -c "! mount | grep -q ' on $MNT '"
+
+section "An error inside LockTight ends the vault's process"
+if "$LT" help test-damage >/dev/null 2>&1; then
+    mkdir -p "$W/src/inside"
+    head -c 3000000 /dev/urandom >"$W/src/inside/new.bin"
+    # open_failing: opens the vault with a process that fails when it uploads and $W/fail is there.
+    open_failing() {
+        rm -f "$W/in7"; mkfifo "$W/in7"
+        LOCKTIGHT_TEST_FAIL_INSIDE="$W/fail" "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse \
+            <"$W/in7" >"$W/events7" 2>"$W/err7" &
+        MPID=$!
+        exec 3>"$W/in7"
+        printf 'QUICK_KEY=%s\n\n' "$QK" >&3
+        for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events7" 2>/dev/null && break; sleep 0.25; done
+        SOCK=$(head -1 "$W/events7" | jget socket)
+        TOK=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/inside\"],\"dest\":\"/\"}" | jget data.token)
+    }
+    touch "$W/fail"
+    open_failing
+    ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
+    for _ in $(seq 1 60); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
+    check "it ends by itself, so nothing waits for it" bash -c "! kill -0 $MPID 2>/dev/null"
+    kill "$MPID" 2>/dev/null
+    wait "$MPID" 2>/dev/null
+    check "with an error, so the app says that it was not asked to" [ $? -eq 1 ]
+    check "it says what happened" grep -q "internal error" "$W/err7"
+    check "the volume is gone, so no program hangs" bash -c "! mount | grep -q ' on $MNT '"
+    exec 3>&-
+    rm "$W/fail"
+    open_failing
+    ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
+    check "opened again, the same upload works" [ "$(wait_job | jget data.last_job.ok)" = True ]
+    exec 3>&-
+    for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
+    MPID=""
+    check "and the vault verifies" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
+else
+    printf '  (skipped: this needs a build with test tools)\n'
+fi
+
 section "Memory of an open vault (full-size blobs and the real 1 GiB passphrase step)"
 # Whole MiB, as Activity Monitor counts it.
 mem() { footprint -p "$MPID" 2>/dev/null | python3 -I -c 'import re,sys

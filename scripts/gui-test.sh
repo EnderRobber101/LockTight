@@ -7,7 +7,11 @@
 #
 # Stories: vault (from the first start to deleting the vault), macs (a second Mac: recovery,
 # taking over, a lost file list), unsent (Finder changes that were not uploaded), backup, cut (an
-# upload that is paused, stopped, or cut off because the vault's process dies).
+# upload that is paused, stopped, or cut off because the vault's process dies), care (key files with
+# a passphrase, a new key, ending a backup), upkeep (checks and Clean Up with their options, parity,
+# settings), words (a setup that was cut off, new recovery words, a second vault), places (a backup
+# whose folder moved or is empty, the backup of an earlier key), held (Finder edits that wait for a
+# decision, an unfinished upload).
 set -uo pipefail
 exec </dev/null
 cd "$(dirname "$0")/.."
@@ -16,7 +20,7 @@ LT="${LT:-$PWD/target/release/locktight}"
     echo "build the test tools first: cargo build --release -p locktight-cli --features test-tools"
     exit 2
 }
-[ $# -gt 0 ] || set -- vault macs unsent backup cut
+[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held
 
 T=$(mktemp -d "${TMPDIR%/}/lt-gui.XXXXXX")
 cleanup() {

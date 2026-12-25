@@ -27,6 +27,7 @@ LT = os.environ.get("LT", str(ROOT / "target/release/locktight"))
 W = Path(os.path.realpath(tempfile.mkdtemp(prefix="locktight-power-")))
 STORIES = ["google", "disk", "repair", "backup", "saves", "saves-disk"]
 PASS = ["Throwaway-Power-1!", "Throwaway-Power-2!"]
+SEED = os.environ.get("SEED") or str(random.randrange(10**6))
 
 
 class Failed(Exception):
@@ -57,7 +58,9 @@ class Story:
         self.inside = name in ("disk", "backup", "saves-disk")
         self.drive = (self.vol if self.inside else self.dir) / "storage"
         self.src = self.dir / "src"
-        self.rnd = random.Random(f"{name} {os.environ.get('SEED', time.time())}")
+        self.rnd = random.Random(f"{name} {SEED}")
+        # The cuts have numbers of their own, so that SEED gives the same files and damage again.
+        self.when = random.Random(f"{name} {SEED} cuts")
         self.child, self.lock, self.stop = None, threading.Lock(), False
         self.cuts, self.states, self.doing, self.took = [], [{}], "", {}
         # LockTight always leaves 1 GiB free.
@@ -116,13 +119,13 @@ class Story:
             # One cut in each command, anywhere in the time that such a command takes.
             p = self.child
             if self.name.startswith("saves"):
-                time.sleep(self.rnd.uniform(0.05, 0.6))
+                time.sleep(self.when.uniform(0.05, 0.6))
             elif p is None or p is last or not self.ready():
                 time.sleep(0.005)
                 continue
             else:
                 last = p
-                time.sleep(self.rnd.uniform(0, 1.05 * self.took.get(self.doing, 0.4)))
+                time.sleep(self.when.uniform(0, 1.05 * self.took.get(self.doing, 0.4)))
             with self.lock:
                 if self.child is not p or p is None or p.poll() is not None or not self.ready():
                     continue
@@ -223,9 +226,21 @@ class Story:
                 f.seek(self.rnd.randrange(1 << 19, 1 << 20) - 64)
                 f.write(self.rnd.randbytes(64))
         self.doing, self.next = "check", now
-        self.lt("check", "--restart", check=False)
+        if self.list_is_lost(self.look_for_damage()):
+            self.step("list back", now, "repair", "--catalog-from-mac", "-y")
         self.step("repair", now, "repair", "-y")
         self.step("put", {**now, **self.files(2)}, "put", self.src / "docs", "-y")
+
+    def look_for_damage(self):
+        """A Full Check. It ends with an error when it finds something, so what it says has to show that it ran."""
+        said = self.lt("check", "--restart", "-y", check=False)
+        if "Objects checked:" not in said and not self.list_is_lost(said):
+            raise Failed(f"the check did not run: {said[-600:]}")
+        return said
+
+    def list_is_lost(self, said):
+        """The newest file list was hit. LockTight does not put this Mac's copy in its place unasked."""
+        return "rollback detected" in said and "Restore File List" in said
 
     def prepare_backup(self):
         self.live = self.vol / "Documents"
@@ -319,16 +334,19 @@ class Story:
         if "Vault" not in self.lt("status", check=False) and about["doing"] == "passwd":
             self.password = 1 - self.password
         out = self.dir / "out"
+        repair = self.name == "repair"
         read = self.lt("get", "/docs", out / "docs", check=False)
+        if repair and self.list_is_lost(read):
+            self.lt("repair", "--catalog-from-mac", "-y")
+            read = self.lt("get", "/docs", out / "docs", check=False)
         if about["done"] and not out.exists():
             raise Failed(f"cannot read: {read[-600:]}")
-        repair = self.name == "repair"
         if not repair:
             self.compare(out, about, "at once")
         shutil.rmtree(out, ignore_errors=True)
         self.lt("resume", "-y", check=False)
         if repair:
-            self.lt("check", "--restart", check=False)
+            self.look_for_damage()
             self.lt("repair", "-y", check=False)
         self.lt("get", "/docs", out / "docs")
         now = self.compare(out, about, "after resume")
@@ -426,7 +444,7 @@ def main():
         print(f"kept: {W}")
     else:
         shutil.rmtree(W, ignore_errors=True)
-    print("PASS" if not failed else f"FAIL: {failed} of {len(stories)} stories")
+    print("PASS" if not failed else f"FAIL: {failed} of {len(stories)} stories (SEED={SEED})")
     return 1 if failed else 0
 
 

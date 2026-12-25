@@ -101,7 +101,7 @@ randfill() { # randfill FILE: same size, random contents
     head -c "$n" /dev/urandom >"$1.new" && mv "$1.new" "$1"
 }
 count_drive() { find "$D" -maxdepth 1 -type f | wc -l | tr -d ' '; }
-trash_count() { find "$D/.trash" -type f 2>/dev/null | wc -l | tr -d ' '; }
+trash_count() { find "$D/Trash" -type f 2>/dev/null | wc -l | tr -d ' '; }
 save_clean() {
     rm -rf "$W/clean"
     mkdir "$W/clean"
@@ -355,7 +355,7 @@ scenario "the Drive folder"
 NON_UUID=$(find "$D" -maxdepth 1 -type f ! -name '.*' | xargs -n1 basename |
     grep -cvE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 expect "every name is random (UUID-shaped): $(count_drive) files" [ "$NON_UUID" = 0 ]
-SUBDIRS=$(find "$D" -mindepth 1 -type d ! -name .trash | wc -l | tr -d ' ')
+SUBDIRS=$(find "$D" -mindepth 1 -type d ! -name Trash | wc -l | tr -d ' ')
 expect "no subfolders" [ "$SUBDIRS" = 0 ]
 ODD=$(python3 -I -c 'import os, sys
 d = sys.argv[1]
@@ -698,12 +698,16 @@ restore_clean
 VD=$(find "$W/home/vaults" -mindepth 1 -maxdepth 1 -type d | head -1)
 head -c 4096 /dev/urandom | dd of="$VD/catalog.db" bs=4096 seek=2 conv=notrunc 2>/dev/null
 lt ls /
-info "ls: $(tail -1 "$OUT")"
-expect "it is noticed (no wrong listing)" rc_fail
-expect "and the message says Drive is fine and how to rebuild this Mac's copy" has "Your files on Drive are not affected"
-rm -rf "$W/home"
-LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
-expect "recovering this Mac from the 24 words fixes it" all_match
+expect "it is noticed, and the vault opens with the last signed copy" has "copy of the file list was damaged"
+expect "every file is right" all_match
+lt ls /
+expect "and there is nothing to notice after that" lacks "damaged"
+echo "added after the damage" >"$W/after.txt"
+lt put "$W/after.txt" --to /docs -y
+expect "a put after the damage works" rc_ok
+lt rm /docs/after.txt -y
+recover2
+expect "a new Mac reads every file" second_mac_reads_all
 
 scenario "this Mac's key file damaged"
 restore_clean
@@ -716,9 +720,24 @@ for key, v in k.items():
 json.dump(k, open(p, "w"))' "$VD/keyfile.json"
 lt ls /
 expect "unlock fails with a clear message" has "wrong passphrase, or the key file is corrupted"
-rm -rf "$W/home"
+echo "waits for its upload" >"$VD/waits.txt"
 LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
-expect "recovering from the 24 words fixes it" all_match
+expect "the 24 words make a new one" has "was on this Mac already"
+expect "every file is right" all_match
+expect "and everything else on this Mac stayed" [ -f "$VD/waits.txt" ]
+rm "$VD/waits.txt"
+
+scenario "the passphrase was forgotten"
+restore_clean
+LOCKTIGHT_NEW_PASSPHRASE="Another-Passphrase-2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
+expect "the 24 words set a new one" has "It has the new passphrase now"
+lt ls /
+expect "the old one no longer works" has "wrong passphrase"
+LOCKTIGHT_PASSPHRASE="Another-Passphrase-2" lt ls /docs
+expect "the new one does" has "readme.txt"
+rm "$VD/keyfile.json"
+lt ls /
+expect "without its key file, the vault says what to do" has "set a new passphrase with your recovery kit"
 
 # ---------------------------------------------------------------------------------------------
 printf '\n\033[1m━━ Result: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"

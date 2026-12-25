@@ -105,6 +105,7 @@ python3 -I - "$T/home" <<'PYEOF'
 import json, sys
 h = sys.argv[1]
 c = json.load(open(h + "/config.json"))
+c.pop("sum", None)  # its checksum
 c["vaults"]["0" * 32] = {"backend": {"type": "drive"}, "created_at": 1}
 json.dump(c, open(h + "/config.json", "w"))
 json.dump({"client_id": "test.apps.googleusercontent.com", "client_secret": "test"}, open(h + "/drive/oauth_client.json", "w"))
@@ -130,6 +131,13 @@ says "a refused sign-in ends with status 3 and says what to do" 3 "Sign in with 
 says "the app's own check reports it" 0 '"signed_in":false' --json drive status --verify
 rm "$T/token"
 says "no sign-in at all ends with status 3 too" 3 "" drive space
+
+echo "== macOS does not hand over the saved sign-in (somebody clicked Deny)"
+echo "expired" >"$T/token"
+chmod 000 "$T/token"
+says "the command says so, and does not call it signed out" 1 "macOS did not let LockTight use its saved Google sign-in" drive space
+says "the app is told why" 0 '"kept":"macOS did not let' --json drive status --verify
+chmod 600 "$T/token"
 
 echo "== A Google Cloud project without the Drive API"
 echo "token-apioff" >"$T/token"
