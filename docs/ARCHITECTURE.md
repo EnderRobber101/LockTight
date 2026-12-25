@@ -36,6 +36,12 @@ encrypted catalog and two small control files.
 | `kit` | The recovery kit's text file, and its confirmation before a vault takes files |
 | `writer` | The designated writer, takeover, and putting back a file list that storage lost |
 | `lease` | Single-writer lease, encrypted on Drive |
+| `home` | LockTight's folder on this Mac: small JSON files with a checksum, written whole or not at all, and settings that can be made again from the vaults' own folders |
+| `checked_db` | SQLite files that say what nothing else can (the record of a backup, the list of waiting Finder changes): a checksum of all rows, a second copy, and which of the two is older |
+| `write_gate` | One writer at a time on this Mac: an exclusive lock per vault |
+| `spelling` | One name in several Unicode spellings (`é` as one letter or as two): finds an item by each of them |
+| `passphrase` | The passphrase rule, and a passphrase that is typed in another Unicode spelling |
+| `own_places` | LockTight's own files, open vaults and storage folders, which uploads and backups pass over |
 | `preflight` | The Pre-Flight Diff shown before every mutation, including files left out because they cannot be read |
 | `progress` | Progress counters, and `JobControl`: the pause, continue and stop switch of a running upload |
 | `attrs` | Finder tags and other extended attributes, and the `._name` companion files macOS uses for them on the mount |
@@ -45,6 +51,8 @@ encrypted catalog and two small control files.
 | `memory` | The program's allocator: blocks of 1 MiB and more go back to macOS as soon as they are freed |
 | `local_blob` | Reads the Active Tail's plaintext from `tail.bin`, with a checksum for each MiB |
 | `backend/{local,drive,faulty}` | Storage backends: a local folder (stands in for Drive), Google Drive v3, and a fault injector for tests |
+| `backend/pace` | Google's request budget, and one pause for all requests when Google says to slow down |
+| `backup/{key,db,mod,restore,place,target,coverage,mend}` | Encrypted backups: the key file, this Mac's record, runs, restores, where a backup is, what a run could not read and what only an older copy has, and writing the small files again when they are damaged |
 
 The Finder mount (`locktight-mount`):
 
@@ -177,6 +185,52 @@ The file size is a power of two of at least 1 MiB (the same class as the config 
 it reveals only a coarse bucket and not the file type. The body length is a function of the file
 size, so no length field is stored in the clear. Two snapshots are kept on Drive.
 
+## Files on this Mac, and what protects them
+
+The disk of a Mac does not notice a wrong bit in a file. A power cut can leave zeros, and Time Machine can bring back an
+old state. So LockTight checks its own files before it uses them (`tests/local_damage*.rs` damages each of them in six
+ways).
+
+| File | Protection | If it is damaged or lost |
+|---|---|---|
+| `config.json`, `install_id` | checksum | made again from the `place.json` in each vault's folder |
+| `keyfile.json`, `vault.json` | checksum | the vault does not open and says so. The 24 words write both again (**Forgot Your Passphrase?**, `recover`) |
+| `state.json` | checksum | begins again, as on a new Mac. The vault then asks for the 24 words once before it takes files |
+| `catalog.db` | compared table by table with `snapshot.last` or `snapshot.next`, the signed lists | the signed list takes its place. If both are damaged too, the newest list from storage does. A damaged list is never signed (`mend_list`, `need_good_list`) |
+| `tail.bin` | a checksum for each MiB | the used part is downloaded again |
+| `stage/stage.db`, `backups/*/index.db` | `checked_db`: a checksum of all rows and of the tables' descriptions, and a second copy (`stage.copy`, `index.copy`) | the second copy takes its place. Without one, waiting files come back in **Recovered Files**, and a backup stores everything again |
+| `backups/*/backup.json` | checksum and a second copy | the second copy |
+| `cache/index.db`, `cache/offline.json` | the list of offline files has a checksum of its own | the cache starts again. What is kept offline is downloaded again |
+| `check/`, `parity/`, `repair-journal.json` | checksums | that part of the work is done again. Without the open parity, the next blobs begin a new group |
+
+* **Checksums of small files** (`home.rs`). The last line of the JSON is `"sum"`, 16 bytes of the SHA-512 of the text before
+  it. A file without that line is from an older version and is accepted if it can be read. Whoever edits such a file by
+  hand has to remove the line.
+* **Which copy is newer** (`checked_db.rs`). The copies are counted, in the file and in each copy. A file that knows of
+  fewer copies than there are was set back to an earlier state.
+* **What is not damage.** A full disk, too many open files, or a file that another program has open is never a reason to
+  replace something (`is_damage`).
+* **Several programs.** The app, its vault process and commands in Terminal can write the same small file. Each write
+  goes to a file of its own first. `state.json`, `config.json` and a backup's settings are changed field by field under a
+  lock, so nobody undoes what another one wrote.
+
+## Several programs with one vault open
+
+SQLite shows each statement one state of the database, but not two statements in a row. So a plan could be made from two
+states when another program changed the vault in between.
+
+* **One moment** (`Catalog::one_moment`). Everything that is shown or planned from the list is read inside one
+  transaction. A plan is carried out only on the version that it was made from. A preview starts again if the vault
+  changed while it was made.
+* **What storage has, and what the list needs** (`Vault::list_against`). Whoever compares the two notes what the list
+  needs before and after the listing. Only what was needed all the time and is not there counts as missing. Only what
+  was never needed counts as left over. A Mac that only reads looks for a newer list first.
+* **The check follows changes.** After each step it looks whether the vault has another version or commit, and goes on
+  with that one. What was moved or deleted meanwhile is not damage (`Vault::moved`).
+* **The Finder folder follows** (`vault::Follower`). It gets every new version before the data that it no longer needs is
+  deleted, also in the middle of a Clean Up. It also gets a newer list that a check or a repair has fetched.
+* **Reading takes no lease.** A Mac that may only read never asks for the write lock on storage.
+
 ## Commit protocol (crash safety)
 
 Every mutating command runs:
@@ -187,7 +241,9 @@ Every mutating command runs:
    read-only until `writer take-over` (see "Single writer" below).
 1. **Lease:** write the encrypted lease (holder = random install id, nonce, expiry), wait the settle
    time, re-read and confirm it's still ours. A background task refreshes it every lease/3. A lease that
-   ran out, for example while the Mac slept, counts again only after it was renewed and read back.
+   ran out, for example while the Mac slept, counts again only after it was renewed and read back. The same Mac may
+   take over its own lease of a job that was cut off. Another Mac waits until it runs out, 15 minutes at the most. A
+   lease that ends later than two lease times from now was written with a wrong clock and does not count.
 2. **Sync down:** reconcile with the newest snapshot on Drive (see below).
 3. **Upload data:** pack and upload new blobs. Each one is compared with the size and the SHA-256 that
    Google reports for the stored file; a copy that arrived wrong is removed and sent again. If there is no
@@ -304,9 +360,18 @@ The hash of Restore File List includes every missing object and every file it af
   (`plan_defrag_after`, in a transaction that is always rolled back). The token covers every piece that is
   moved, the bytes and the parity transfers. After the removal it is planned again, and left out if it is
   not the approved work (`repack_left_out`).
+* **After a loss that parity cannot make good,** the person can delete the files that are gone. Clean Up then makes the
+  parity of that group again from what is left. Repacking that meets damaged data changes nothing and leaves nothing
+  behind.
+* **When a file was deleted** is counted from this Mac's clock, and a stamp is never earlier than the one before. Clean Up
+  of everything ignores the clock, so a wrong date can never keep a file from being removed.
 * GC and defrag **delete** garbage blobs and old snapshots outright; they do not go to the Drive
-  trash. Two commands use the trash instead (`Backend::trash`; the local backend uses
-  `LockTight/.trash`), so the user can restore what they removed for 30 days:
+  trash. What a person may want back goes to the trash instead (`Backend::trash`): a deleted vault or
+  backup, the copies that a repair replaced, and strays. Google empties its trash after 30 days. **On a disk
+  or in a synced folder the trash is the folder `LockTight/Trash`,** which people see in Finder. Nobody
+  empties it for them, so every text about it says where it is and that it takes up space
+  (`Backend::about_trash`), and the storage overview counts it. Older versions used a hidden folder
+  `.trash`. Its files move to the new one with the next upload or removal. Two commands in detail:
   * `destroy` first lists what is only on this Mac (`pending::inventory`, which reads the staging database
     and changes nothing). With `--save-unsent-to` it copies that and compares every copy; with
     `--discard-unsent` it goes on; without either it ends with status 7. Then it takes the lease, and trashes every file whose name decodes with this vault's
@@ -354,6 +419,14 @@ new objects and drops removed ones. `--sample 5%`, `--max-rate`, `--restart`. No
 changed. The report (`<vault>/check/report.json`) lists damaged blobs and frames, damaged
 parity, and the affected files by path.
 
+* **What cannot be read** (a bad spot on a disk, an error that does not go away) counts as damage, and the check goes on
+  with the next object.
+* **Changes while it runs or pauses.** The check compares the vault's version and commit after each object and goes on with
+  the new list. Every file counts once. What was repaired in a pause is looked at again.
+* **One check at a time** per vault (`check.lock`). A preview changes nothing: only the start of a new check drops a
+  paused one, and the preview says so (`CheckPlan::notice`). Who asks for a Full Check while a quick check is paused is
+  told which of the two goes on.
+
 **Repair (`repair`).** Damage comes from the listing (missing or wrong-size objects) and the
 last check. Per stripe, `plan_rebuild` picks which members and parity to read; when only frames
 are damaged, only those byte ranges are read from the other members (a few MiB, not 10 GiB).
@@ -364,6 +437,15 @@ encryption from its id), so it is uploaded under its original name after the dam
 moved to the trash; parity and extents stay valid. Rebuilt parity gets a fresh name and the old
 object goes to the trash. A lost Active Tail is re-uploaded from this Mac's copy. More damage
 than a stripe's parity covers leaves that stripe untouched and lists the affected files.
+
+* **A lost tail without a copy.** If the newest blob is damaged and this Mac has no copy of it, it is closed as it is: it
+  becomes an ordinary blob with damage, and new files go into a new one. The vault opens on a new Mac in any case.
+* **Next to other damage.** A group that can be rebuilt is rebuilt, also if one of its files has more bytes in a blob that
+  is lost for good.
+* **The journal** has the object ids of both copies of every blob, because on a disk folder the second copy has a name of
+  its own. The next repair can go on without it: it compares what is on storage with the list, and Clean Up finds
+  the rest.
+* **Memory:** the members of a group are read and folded one after the other, and a rebuilt blob waits on the disk.
 
 ## Finder mount (Phase 3)
 
@@ -456,8 +538,29 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
   "stale file handle". An id that macOS has seen never becomes another item's. The catalog gives a number out
   again after a purge, or when an unfinished version is dropped for another Mac's; such an item gets a new
   file id (`State::renumber`). Ids are translated only while the state is locked, and an operation starts over if
-  the catalog changed under it. While Clean Up or a repair moves data, a read that finds nothing is answered
-  with "try again later" (`NFS3ERR_JUKEBOX`).
+  the catalog changed under it.
+
+**What macOS expects of a disk.**
+* **Long folders:** a listing goes on after the last entry of the answer before, by file id. So it is complete also when
+  something in the folder changes meanwhile.
+* **Names** are found in each Unicode spelling, because Foundation asks for the decomposed form (`é` as two letters)
+  whichever one the folder shows. An exact match goes first. Names can have 255 UTF-16 units, as on APFS.
+* **Dates** are whole seconds (`fsinfo.time_delta`), before and after an upload.
+* **New folders** get the permissions that were asked for.
+* **Folder depth** ends at 1,000 levels.
+* **Every request gets an answer,** also one that fails inside LockTight.
+
+**After an internal error.** If the thread with the vault stops, or something fails while the mount's state is locked, the
+mount ends as a whole (`Mount::broken`, `abandon`): it writes what waits to the disk, unmounts, and exits with
+status 1 and a message. The app shows it. The staged changes are there at the next start.
+
+**A full disk** (`tests/full_disk.rs`). Every change of the overlay is one step that is done or not done
+(`begin_step`, `end_step`). What was refused for lack of room is not there after a restart either.
+* A file is not emptied while there is no room to write it again.
+* A file reaches the disk (`fsync`) before it gets longer. APFS otherwise refuses for good to write a file that once could
+  not get longer on a full disk (`ERANGE`, measured).
+* An upload that ended when there was no room to note it is noted later, before anything else.
+* One file that cannot be written does not keep the others from the disk.
 
 **Reads.**
 * **Lookup order:** RAM cache, then the Active Tail copy on this Mac, then the SSD page cache,
@@ -469,6 +572,11 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
   * A cached page that fails authentication is dropped and downloaded again.
   * Blob ids are never reused for different bytes, so a page cached by (blob, page) can never go
     stale.
+* **Data that is gone from storage.** What this Mac moves is shown at its new place before the old one is deleted. If
+  another Mac moved it, the read is answered with "try again later" (`NFS3ERR_JUKEBOX`), and the mount looks for a newer
+  file list at once (`look_for_newer_list`). If there is none, that answer holds for 60 seconds, and the read is an I/O
+  error. macOS asks again after at most 30 seconds, and on a soft mount the program then gets a timeout.
+* **Damaged data** fails only the reads that need it. The rest of the same download is used.
 * **Speed modes** (`speed.rs`): Slow Internet, Normal and Fast set downloads at once (2, 4, 16),
   uploads at once (1, 2, 8) and how far read-ahead may grow. Downloads go through an adjustable
   `Limiter`, so a change applies to Finder reads at once. The vault actor copies the mode's
@@ -482,10 +590,11 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
 * **Slow Internet:** only the requested pages are downloaded. There is no read-ahead, prefetch or
   time-based eviction; LRU applies only when the cache is full.
 * **Pins:** `pin` downloads a file or folder's pages now, as many at a time as the mode allows,
-  and keeps them out of eviction. Pinned pages do not count toward the SSD cache limit. Before
+  and keeps them out of eviction. A pin belongs to the item and not to its path, so it stays after a rename, a move, or a
+  save that replaces the file (`cache/offline.json`). Pages of earlier versions become ordinary cache again. Pinned pages do not count toward the SSD cache limit. Before
   pinning, the pages still missing are compared with the disk's free space, and 5 GiB is always
-  left free. After each sync, new files under pinned folders are downloaded too, with the same
-  check.
+  left free. A page that several small files share counts once. After each sync, new files under pinned folders are
+  downloaded too, with the same check. What could not be downloaded is said (`offline_problem`) and tried again.
 
 **Connections.** `upload_client()` sends blobs over HTTP/1.1, one connection each, and
 `Progress::watch` gives up after 3 minutes without movement. `http_client()` does everything else
@@ -521,6 +630,11 @@ blobs stream one at a time. Parity files upload with the same limit.
   MiB pages cached.
 * **What's hidden:** unsafe names (`..`, absolute paths) are skipped. Encrypted or unsupported
   entries return "permission denied".
+* **Names:** names that are not UTF-8 are read as code page 437, as the ZIP format says. A `\` is part of the name there,
+  because it is the second byte of letters in Japanese and Chinese archives. A folder that one archive spells in two ways
+  is one folder.
+* **Nothing is downloaded for a listing.** The archive's directory is read when its folder is opened. If that fails for
+  the connection, the folder gives an error and is not remembered as empty.
 * **Turning it off:** `--no-zip-folders` hides the folders.
 
 **Other Macs and crashes.**
@@ -539,7 +653,8 @@ blobs stream one at a time. Parity files upload with the same limit.
   s and mounts again.
 * **Unmounting:** tries `unmount(2)`, then `umount`, then `diskutil unmount`. The last works
   through Disk Arbitration, so it succeeds even when macOS's Network Volumes privacy setting
-  keeps the calling app from touching the mount. The tools run as child processes with a time limit (5
+  keeps the calling app from touching the mount. Disk Arbitration asks other programs first. That normally takes about
+  0.1 seconds, and now and then 10 to 13. The tools run as child processes with a time limit (5
   seconds, or 45 for a volume without a process) and are ended after it. The volume's `fsid` is compared
   before each try, and the kernel's mount table alone says whether it is gone.
 
@@ -556,7 +671,7 @@ the moment it passes a secret on.
 
 | Part | Responsibility |
 |---|---|
-| `LockTightKit/CLI` | Runs the bundled CLI. Secrets go through a stdin pipe (`--stdin-secrets`: `NAME=value` lines and an empty line), never through arguments, the environment or files. Replies come from `--json`. |
+| `LockTightKit/CLI` | Runs the bundled CLI. Secrets go through a stdin pipe (`--stdin-secrets`: `NAME=value` lines and an empty line), never through arguments, the environment or files. Replies come from `--json`. Started this way the tool never asks a question, because nobody would see it. If a backup's key file needs its own passphrase, it exits with status 8 and the app asks. |
 | `LockTightKit/MountDaemon` | The unlocked vault: `locktight --stdin-secrets mount --app` as a child process. The daemon reports `mounted` / `unmounted` events as JSON lines on stdout. Its stdin stays open after the secret, and EOF locks: lock, quit or an app crash all close the pipe, and the daemon unmounts (forcing it after 2 s if Finder holds files) and exits. |
 | `LockTightKit/ControlClient` | JSON lines over the mount's Unix control socket (same user only). Uploads, commits, checks and repairs run as background jobs in the daemon; the app polls `status` (every 2 s, 1 s while a job runs) for progress and the last job's result. |
 | `LockTightKit/QuickUnlock` | Touch ID (below). |
@@ -648,7 +763,16 @@ Backups of chosen Mac folders, separate from the vault (plan §12). Code:
   ```
 * **Freeing space:** after a version is dropped, blobs less than half used are emptied by writing
   their live pieces again from the Mac's own files (checked against their SHA-512 first). The Mac
-  never downloads a backup to repack it.
+  never downloads a backup to repack it. What is new is stored first. Then as many of the emptiest blobs are
+  emptied as leave fewer blobs than before (`worth_emptying`). If storage has no room for this, the version is made
+  without it.
+* **Settings and lists** (`mend.rs`): nothing opens without them, and they are small. Each run looks at them first and
+  writes again what is damaged or gone. If there are two copies and one is damaged, a restore takes the other one.
+* **A version whose list is gone** cannot be restored, so it does not count as one of the two that are kept.
+* **Versions that this Mac did not make** stay for 30 days, and the person is told. They appear after a Mac was set back
+  to an earlier state, or when two Macs use one backup, and may have the only copy of newer files.
+* **Order of removal:** an old version goes off this Mac's record first, then its list and its blobs are deleted. A run
+  that is cut off in between leaves files that the next run removes, and no false alarm.
 * **Spot check:** each run downloads a random 5% of the blobs and compares them with the SHA-512
   recorded at upload. A damaged blob's files are written again from the Mac in the same run. Files that
   only an older version had, and that are gone from the Mac, are named in the run's notes.
@@ -656,7 +780,9 @@ Backups of chosen Mac folders, separate from the vault (plan §12). Code:
   new version must finish before the oldest is removed.
 * **Missing folders:** a folder that is not there, that is empty all at once or that cannot be read keeps its last copy
   in every new version. The objects of an earlier key go to the trash only when the new backup has every file of
-  them and was checked in storage. `backup delete-old` does it earlier and first lists what only they have.
+  them that is still on this Mac, was checked in storage, and none of their versions is pinned. `backup delete-old`
+  does it earlier. It first says what only they have, also the files that were deleted on this Mac since
+  (`OldBackup` in `coverage.rs`).
 * **Where it is** (`place.rs`): the target is stored as a full path. Before a run or a removal, the place
   has to hold what the Mac's index says is there. A folder that is missing, empty or holds something else
   stops the run. A folder on this Mac is created only when a backup is set up. `set-target` accepts a new
@@ -670,14 +796,17 @@ Backups of chosen Mac folders, separate from the vault (plan §12). Code:
   "delete pending".
 * **Restore:** needs only the target and the key file (or the typed words). It checks the
   version index's signature and rejects a version whose name and contents disagree (swapped or
-  rolled back), then checks every restored file's SHA-512. `latest` and `previous` are worked out from the
+  rolled back), then checks every restored file's SHA-512. One damaged file does not stop the others, and a damaged
+  piece that many small files share is downloaded once. If the storage goes away, the restore stops, and the next one
+  goes on with the files that are missing. `latest` and `previous` are worked out from the
   names of all versions, also of those that cannot be opened, and never fall back to another one. Paths
   that are not in the version stop the restore before the first file, unless `--partial` is given.
 * **Safety rules:** a run refuses until the key file has been checked once. The key file is
   saved readable only by the user and left out of Time Machine, never overwrites an older key
   file, and is refused in a cloud-synced folder unless `--allow-synced` is given.
 * **App:** weekly (Sunday 03:00) or daily runs, on mains power and, for Google Drive, an ordinary
-  network. A missed run happens at the next chance; a failed one waits an hour. Progress streams
+  network. A missed run happens at the next chance; a failed one waits an hour. After 3 days without a daily backup, or 14
+  without a weekly one, the app says once a week what it waits for (`BackupSchedule.overdueDays`). Progress streams
   from the CLI as JSON lines.
 
 ## What Google (or anyone with the Drive data) can see
@@ -713,12 +842,20 @@ on disk is wrapped with Argon2id. In memory, key material is `mlock`ed and zeroi
 * Downloads are HTTP `Range` requests. If a server ignores `Range`, the client slices locally.
 * Every request takes its quota units from a shared budget first (`backend/pace.rs`, at most
   325,000 units in any minute). A rate limit answer pauses all requests of the process together.
-* 429, 5xx and `rateLimitExceeded` errors are retried with exponential backoff and jitter. A 401
-  triggers one token refresh.
+* 408, 429, 5xx and `rateLimitExceeded` errors are retried with exponential backoff and jitter. A 401
+  gets a new access token, up to four times in a row. A daily limit, a full account and a folder with as many files as
+  Google allows are told in plain words with what to do.
+* **Checksums:** after an upload the SHA-256 that Google names is compared with what was sent. A copy that is wrong is
+  deleted at once and sent again. If the answer does not have the checksum, it is asked for once.
+* **Late lists:** Google does not promise that a list shows a new file at once. Before a file counts as gone, the list is
+  asked for again, up to four times in about five seconds (`look_again`, `list_whole`).
+* **Two files with one name** are possible on Drive, after an upload whose answer was lost for example. All copies are
+  looked at, and a good one is used (`get_copies`).
 * Folder creation is safe against lost responses: look again before re-creating, and lookups
   use `orderBy=createdTime` so every Mac picks the same folder if a duplicate ever exists.
-* The LockTight folder is found among the folders LockTight itself created (wherever the user
-  has moved it), and its id is cached. A flat folder is fine at this scale: Drive allows 500,000
+* The LockTight folder is found among the folders LockTight itself created. A vault's folder is the one with the vault's
+  settings file (`look_for`), so it can be renamed and moved. The id is cached together with Google's id of the account.
+  A folder in the trash is never used: a new vault or backup makes a new one. A flat folder is fine at this scale: Drive allows 500,000
   items per folder, which at 256 MiB per blob is about 120 TiB, four times the largest Google One
   plan.
 * **Coexistence with your other files** ([PLAN.md §9](PLAN.md#9-coexistence-with-the-users-other-google-drive-files)):
@@ -746,7 +883,9 @@ from the day the schedule was set). `tick()` checks every 10 s: when the last sc
 after the last one handled, the vault is unlocked, nothing else is running and the network isn't
 metered (unless allowed), it asks the mount for the Pre-Flight Diff (`changes`) and commits it
 with that plan's token. A batch that would delete or replace more than the set number of files
-is held for review with a notification instead. A failure retries after 15 minutes. The request has
+is held for review with a notification instead. A failure retries after 15 minutes. A date in the future, from a time
+when the clock was wrong, does not count: not as the last upload, not as the end of a pause, and not for the auto-lock
+(`Date.ifPast`, `Stopwatch`). The request has
 `scheduled` set, so files that are not surely complete are left out. The answer names them (`waiting`), and
 `being_saved` says how many of them are worth another try after 15 minutes.
 
@@ -774,29 +913,42 @@ counts as due.
 |---|---|
 | unit tests | Frame cipher round-trip and tamper detection, hybrid KEM, hybrid signatures, recovery-word checksum, blob geometry and encrypted header, keyed names, catalog tree ops, snapshot round-trip, sizes and tamper detection, sealed config + key file, best-fit ordering |
 | `roundtrip` | End-to-end put/get/overwrite/rm/undelete/verify/unlock/recover on the local backend. Two vaults share one flat folder with stray user files (one UUID-named and exactly blob-sized): GC in one vault touches nothing else, and each vault's words recover only that vault. **Damage attribution:** one flipped frame makes `check` and `verify --full` name exactly the one file with bytes in it, and the other file still reads. **Control files:** the sealed vault settings file (flipped or deleted) and the newest catalog snapshot (flipped) are each noticed by this Mac's quick `verify`. A new Mac refuses with a message naming `repair`, and leaves nothing half set up. `repair` re-uploads a fresh copy from this Mac, after which the new Mac recovers and reads the files. |
-| `chaos` | 4 seeds × 120 ops by default (set `CHAOS_OPS` for more). Random puts, overwrites, deletes, undeletes, moves, GC, defrag and reopens against a backend that injects 3% transient failures and random **crashes** (every call fails from a random point). After every step, contents are compared bit for bit with a model, and a crashed operation must leave exactly the before- or after-state. At the end there are no orphans or pending blobs, and a fresh Mac recovers everything from the 24 words. 20 seeds at 200–300 ops (4,400 operations, 114 simulated crashes) were run during development, all passing. |
-| `multimac` (9) | A recovered Mac is read-only until it takes over from a stopped writer; a second operation on the same Mac fails before writing; the lease never overwrites another holder; an unpublished commit waits for a reviewed `resume`, or loses to the new writer's catalog; a missing current catalog is recovered from this Mac's copy; an uploaded-but-unrecorded snapshot is recognised as our own. |
+| `chaos` | 4 seeds × 120 ops by default (set `CHAOS_OPS` for more). Random puts, overwrites, deletes, undeletes, moves, GC, defrag and reopens against a backend that injects 3% transient failures and random **crashes** (every call fails from a random point). After every step, contents are compared bit for bit with a model, and a crashed operation must leave exactly the before- or after-state. At the end there are no orphans or pending blobs, and a fresh Mac recovers everything from the 24 words. Other kinds of history run over the fake Google Drive, which loses answers and is late with its lists (`drive_seed_1`), and with a disk that another program fills (`full_mac_1`, `full_storage_1`). |
+| `multimac` (15) | A recovered Mac is read-only until it takes over from a stopped writer; a second operation on the same Mac fails before writing; the lease never overwrites another holder; an unpublished commit waits for a reviewed `resume`, or loses to the new writer's catalog; a missing current catalog is recovered from this Mac's copy; an uploaded-but-unrecorded snapshot is recognised as our own. |
 | `approval` (mount, 3) | A stale Finder preview writes nothing and the fresh preview names the replacement; a scheduled upload over its limit is refused before writing; opening leaves an unfinished upload pending until resumed. |
 | `safe_restore` (3) + `safe_write` unit tests (5) | Export and backup restore never follow links, never replace a file they were not asked to (even one that appears mid-restore), stay inside the chosen folder, keep existing folders' metadata, and leave no partial plaintext after a failure. |
 | `fake_drive` | The real `DriveBackend` against an in-process fake of Drive v3 that injects 5xx/429/403 errors, **responses lost after the server applied the request**, partially persisted chunks, ignored `Range` headers, answers cut off part way and revoked tokens. Emulates `drive.file` visibility. Covers a full vault lifecycle, a second Mac finding and recovering the vault from the words alone with no cached folder id, each failure mode in isolation, the PKCE loopback sign-in including a forged redirect, and **coexistence**: a Drive full of ordinary files and decoys (a user folder named "LockTight", UUID-named and blob-sized files) plus two vaults sharing the folder survives put/rm/GC/defrag untouched. **Credentials:** with production endpoint rules, a fake server on this Mac receives no request at all, and an upload address on another origin is refused before the first chunk. `destroy` trashes exactly one vault's files (nothing deleted, the other vault and the user's files untouched) and restoring the trash brings it back; `drive old-folders` finds and trashes only pre-release leftover folders. Both lifecycle tests then check **what Google can see**: exactly one folder and no subfolders; UUID-like names only; blob or power-of-two sizes only; no readable markers, no JSON, no vault ids; byte entropy above 7.99 bits/byte for every file. |
 | `parity` | Phase 2.5 against real damage to a local mock Drive: every sealed blob covered and a clean full check compares every group; one and two missing blobs per group rebuilt byte-exactly with the predicted downloads; three losses reported with affected files and nothing changed; one repair interrupted at about 24 points, each leaving the old references or a checked replacement that the next repair finishes; two flipped bytes found by `check` as frames 0 and 3, rebuilt from just those ranges, the damaged copy in the trash; damaged and missing parity detected and recomputed; the Active Tail restored from this Mac; a check paused at 40% and resumed without re-downloading (and resumed again after a put in between); a 25% sample; single parity. `chaos` additionally runs the full parity audit (recompute every group from its members) after every step, with parity settings 3+2, 4+1, 40+2 and 3+1 across seeds. |
-| `edge_cases` (9) | Extended attributes kept through upload, move and restore; a file rewritten while it is read is stored as it was at one moment, and one that never holds still is left out and named; unreadable files and folders left out and named; names that differ only in case or accents restored side by side; a newer format number refused with a clear message; an upload and a backup paused, continued and stopped, with nothing left behind after a stop; a stop while the connection is down. |
+| `edge_cases` (10) | Extended attributes kept through upload, move and restore; a file rewritten while it is read is stored as it was at one moment, and one that never holds still is left out and named; unreadable files and folders left out and named; names that differ only in case or accents restored side by side; a newer format number refused with a clear message; an upload and a backup paused, continued and stopped, with nothing left behind after a stop; a stop while the connection is down. |
 | `vault_name` | A vault is named, renamed and unnamed; the name reaches a recovered Mac and is not readable on Drive; a read-only Mac cannot change it. |
 | `awake` | macOS's own list of power assertions (`pmset`) names LockTight only while data moves. |
-| `tags` (mount, 4) | Companion files become attributes on commit; they follow the vault when another Mac changes it, unless they were changed here; removing the last tag is a change; a stopped upload keeps every change staged. |
+| `tags` (mount, 5) | Companion files become attributes on commit; they follow the vault when another Mac changes it, unless they were changed here; removing the last tag is a change; a stopped upload keeps every change staged. |
 | `large` (ignored) | Production 256 MiB blobs with a 650 MB file: exactly 3 blobs of exactly 256 MiB, bit-exact restore. |
-| `reaudit` (core 13, mount 11) | The findings of the second developer review, one or more tests each (DESIGN.md §19 has the list): lost contents never empty a file, a lost file list put back by a new process, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage, control files replaced safely, a mixed batch as one version, and requests in the moment an upload ends. |
+| `reaudit` (core 13, mount 10) | The findings of the second developer review, one or more tests each (DESIGN.md §19 has the list): lost contents never empty a file, a lost file list put back by a new process, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage, control files replaced safely, a mixed batch as one version, and requests in the moment an upload ends. |
 | `third_review` (core 8, mount 9) | The findings of the third developer review (DESIGN.md §19 has the list), with a vault that version `dc6ac3c` made, kept in `tests/fixtures` |
 | `fourth_review_backup` (34), `fourth_review_vault` (29), `fourth_review_commands` (4), `fourth_review_delete` (5), and in the mount `fourth_review` (14), `fourth_review_pending` (5), `fourth_review_requests` (7) | The findings of the fourth developer review (DESIGN.md §19 has the list) |
-| `release_review` (core 18, CLI 3) and new cases in the mount's `fourth_review` | The findings of the release review: missing folders and earlier keys never cost the only copy of a file, "latest" never replaces newer files unasked, a flush is not the end of a save, a deleted folder never takes along what came later |
+| `release_review` (core 19, CLI 3) and new cases in the mount's `fourth_review` | The findings of the release review: missing folders and earlier keys never cost the only copy of a file, "latest" never replaces newer files unasked, a flush is not the end of a save, a deleted folder never takes along what came later |
 | `sleep` (3) | A Mac sleeps at each point of an upload while another one takes over: it never replaces what the other one published, goes on if nobody did, and renews a lease that ran out before it counts |
-| `chaos_backup` | Random changes of files, damage and loss of stored blobs, and runs that are cut off. After every run the backup is restored with only the key file and compared. 4 histories by default, 160 in development |
-| `chaos_mount` | Random Finder changes with uploads by hand and by schedule, uploads that stop half-way, a second Mac that takes over, and restarts. The folder and the vault are compared with a model. 2 histories by default, 2,500 on the final code in development |
-| `chaos_found` (9) | One small test for each problem that `chaos_mount` found (DESIGN.md §19) |
+| `chaos_backup` | Random changes of files, damage and loss of stored blobs, and runs that are cut off. After every run the backup is restored with only the key file and compared. Also what this Mac notes about the backup is damaged or set back. Runs on a folder, over the fake Google Drive, and with a disk that another program fills. In a history without damage nothing may be reported or moved to the trash |
+| `chaos_mount` | Random Finder changes with uploads by hand and by schedule, uploads that stop half-way, a second Mac that takes over, and restarts. The folder and the vault are compared with a model. Also with a full disk, and after the Mac was set back to an earlier state |
+| `chaos_found` (13) | One small test for each problem that `chaos_mount` found (DESIGN.md §19) |
 | `decoders` (5) | Damaged, cut, mixed and mistyped file lists, settings, blobs, key files and recovery kits are refused or give the right contents, and nothing crashes |
 | `one_key` (used by the chaos, parity and backup tests) | The storage records a hash of everything it is given. No key ever encrypts two contents |
 | `scripts/power-loss-test.py` with the mount's `power_loss` | Copies of a disk image taken at random moments, with only what reached the disk, open and are complete |
-| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 5 stories |
+| `local_damage` (9), `local_damage_backup` (11), `local_damage_work` (9), and in the mount `local_damage_stage` (2) | Each file that LockTight keeps on this Mac is deleted, emptied, cut, set back to an earlier state, or gets a wrong bit or zeros. The vault opens or says what to do, nothing damaged is published, and no unsent change is lost without a word |
+| `at_once` (3) | One program changes the vault while others look at it and plan. A change is put at every place in the middle of each look. Every answer is from before or after it |
+| `moving_data` (mount, 8) | Files are read in Finder while Clean Up, a repair or another Mac moves their data, with the caches empty and a read at every step of the job |
+| `bad_spots` (core 7, mount 2) | Stored files that cannot be read or are beyond repair. Everything else stays usable, and what is lost can be deleted |
+| `unplugged` (core 5, mount 2) | A disk image with the vault or the backup is pulled out at any moment, also in the middle of a request |
+| `full_disk` (core 6, mount 9) | Another program fills the disk at any moment, down to a few bytes. What was refused did not happen, and the next try does the rest |
+| `offline_files` (mount, 10) | What is kept offline stays offline after renames, edits, deletes and restores, here and on another Mac. With random histories |
+| `wire` (mount, 16) | The mount over a real NFS connection: folders with thousands of files, listings while things change, names in every spelling, permissions, handles of things that are gone, 1,000 nested folders |
+| `names` (4) | The same names in both Unicode forms, and folders that have LockTight's own files in them |
+| `memory_jobs` (1) | An upload, a backup and a repair hold each blob in memory once |
+| `no_questions` (CLI, 2) | The app's way of starting the tool never waits for an answer from a terminal |
+| `scripts/at-once-test.py` | Many commands at once on one vault and on one backup |
+| `scripts/scale-test.py` | A vault with 100,000 files: how long each command takes and how much memory it needs |
+| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 10 stories |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
 | `locked_memory` | Everything still works when macOS refuses to lock keys in memory, and nothing claims that they are locked. |
 | mount unit tests | File id layout, RAM LRU and SSD pins, read runs, zip directory parsing and DOS dates, overlay persistence, which mounts count as ours, the kernel mount-table lookup |
@@ -804,10 +956,10 @@ counts as due.
 | `throughput` | A simulated connection with a fixed speed and delay per request. One large file downloads at least 4 times faster over 16 connections than over one, and 8 blobs upload at least 2.5 times faster 8 at a time (measured: 10.7 and 3.2 times). With a limit of one, at most one request ever runs. |
 | `hostile` (mount, 7) | Clients that vanish, a message that claims 2 GB, a list that claims more than it has, 64 silent connections, copies refused while the Mac still has room (small files and rewriting in place still work), positions past the end, crafted ZIP64 files. |
 | `overlay` (mount) | The mount's filesystem driven as the NFS server drives it, on a local mock Drive. Reads match the vault, and the SSD cache holds no plaintext. **Zip browsing:** stored and deflated entries, ranged reads, read-only. **Finder-style edits:** create, write, `.DS_Store`, nested mkdir, a move into a new folder, deleting a non-empty then an empty folder, a copy-on-write partial write, truncate and rewrite, a three-way name swap, symlink, `touch`, and refusing to move a folder into itself. The exact Pre-Flight Diff. A stale preview refused. After commit: every expected file reads back from the vault and deleted items are gone, `.DS_Store` stayed local, file ids held before the commit still read the new data, and a fresh mount shows the same tree. Staged changes survive a restart, and discarding one item or everything works. Slow mode downloads only the requested page where Normal mode reads ahead. Pinned data survives a full eviction, is read with zero downloads and does not count toward the cache limit. The cache unit tests also check that kept-offline pages stay outside the limit, and `speed` that the download limit holds and can change while downloads run. **Tampering:** every SSD cache page flipped → the next read downloads fresh copies and returns the right bytes, and the bad pages are replaced. A blob damaged on Drive while mounted → reads of the damaged range return an I/O error, never wrong bytes; other ranges read correctly; nothing damaged is cached. |
-| `scripts/feature-tests.sh` | The real CLI on a throwaway local vault (1 MiB blobs, 4+2 parity), 173 checks in about 3 minutes. Every everyday command, `check` pause and continue, passphrase change, and a second Mac recovering. **What Google could see:** names, sizes, no markers, entropy. **About 20 kinds of damage on Drive:** flipped bits, deleted, truncated, swapped and replaced blobs, damaged parity, more loss than parity covers, the Active Tail, catalog rollback, tampering and swaps, the settings file, the lease, stray files, an emptied folder. **On this Mac:** the tail copy, the catalog database, the key file. Each case checks that the damage is noticed, that no wrong bytes are ever returned, and that repair restores everything bit for bit. Steps in [TESTING.md](TESTING.md). |
-| app unit tests | `cd app && swift test` (72 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
+| `scripts/feature-tests.sh` | The real CLI on a throwaway local vault (1 MiB blobs, 4+2 parity), 181 checks in about 3 minutes. Every everyday command, `check` pause and continue, passphrase change, and a second Mac recovering. **What Google could see:** names, sizes, no markers, entropy. **About 20 kinds of damage on Drive:** flipped bits, deleted, truncated, swapped and replaced blobs, damaged parity, more loss than parity covers, the Active Tail, catalog rollback, tampering and swaps, the settings file, the lease, stray files, an emptied folder. **On this Mac:** the tail copy, the catalog database, the key file. Each case checks that the damage is noticed, that no wrong bytes are ever returned, and that repair restores everything bit for bit. Steps in [TESTING.md](TESTING.md). |
+| app unit tests | `cd app && swift test` (74 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
 | app `IntegrationTests` | The real CLI and a real hidden mount, driven exactly as the app drives them: `init --json`, a wrong passphrase failing before mounting with the CLI's message, quick unlock enabled and the key sealed and unsealed, unlock with it, live status, an upload previewed and run (a stale token refused), pin and unpin, mode and cache changes, a Full Check, an empty repair plan, lock by closing stdin (unmounted event, clean exit, mount gone), `verify`, and after `quick-unlock disable` the old key refused. About 8 s. |
-| `scripts/app-plumbing-test.sh` | 110 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
+| `scripts/app-plumbing-test.sh` | 120 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
 | `scripts/app-selftest.sh` | The built app binary (`LockTight --selftest`) runs its own model against a throwaway vault: starts locked, a wrong passphrase refused with a clear message, unlock, live status, the auto-lock timer, Slow mode applied live, lock, mount gone. |
 | `scripts/app-signin-test.sh` | The app's model with stand-ins for Google and the browser: it notices the sign-out at launch, a due upload waits, another account is refused, signing in starts the upload, and a failed one stays due. Needs development builds. |
 | `LockTight --snapshot DIR` | Renders every screen with sample data to PNG, for checking layouts without clicking through the app. |
@@ -884,5 +1036,16 @@ Measured on the development Mac (M5 Pro, release build, local backend):
 * Backups (Phase 5) passed on the live Google Drive before the two developer reviews
   (`scripts/live-repair-test.sh backup`, 26 checks). Since then they have only run against a local
   stand-in and a disk folder.
-* Backups: the files of a key that was replaced are deleted after the first complete run under
-  the new key, so until then both keys open their own versions.
+* Backups: the files of a key that was replaced go to the trash after the first complete run under
+  the new key, so until then both keys open their own versions. A file that was deleted on this Mac just before that run
+  is then only in the trash.
+* Backups: what a cut-off run left in Google Drive can stay until the run after the next, if Google's list was late.
+* A backup of the home folder leaves out LockTight's own files, open vaults and storage folders. Finder changes that were
+  not uploaded are among them.
+* Two Macs: after a crash another Mac waits up to 15 minutes before it can take over.
+* Mount: dates are whole seconds between 1970 and 2106, which is what NFS version 3 has. A folder's date is never earlier
+  than the moment of mounting. A file marked as read-only can still be changed.
+* Mount: names in old zip files that are not Unicode show in DOS letters.
+* Mount: if the process ends on a full disk before it could note a finished upload, files that were changed after it show
+  as conflicts, and deleted ones come back. Nothing is lost.
+* A vault whose disk or folder is gone for good cannot be taken off this Mac's list in the app.

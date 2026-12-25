@@ -15,21 +15,24 @@ The cryptography is in a small part of the code. Line counts leave out the tests
 | File in `crates/locktight-core/src/` | Lines | What it does |
 |---|---|---|
 | `consts.rs` | 87 | Sizes and all key-derivation labels |
-| `crypto.rs` | 713 | Every primitive, the hybrid KEM, the hybrid signature, Argon2id, random numbers, key memory |
-| `format.rs` | 368 | Blob layout and framing |
+| `crypto.rs` | 718 | Every primitive, the hybrid KEM, the hybrid signature, Argon2id, random numbers, key memory |
+| `format.rs` | 468 | Blob layout and framing, and `BlobBytes`, which encrypts a blob piece by piece |
 | `snapshot.rs` | 195 | The encrypted, signed file list |
-| `vaultfile.rs` | 253 | Sealed settings, key file on the Mac |
+| `vaultfile.rs` | 255 | Sealed settings, key file on the Mac |
 | `names.rs` | 139 | Encrypted file names |
 | `parity.rs`, `parity_key` and `mask_xor` | 50 | The mask over parity files |
 | `lease.rs`, `LockCodec` | 40 | The encrypted lease |
-| `backup/key.rs` | 394 | Backup key file |
+| `backup/key.rs` | 398 | Backup key file |
+| `passphrase.rs` | 70 | The rule for a new passphrase, and the spellings of one that is typed |
 | `backup/mod.rs`, `backup/restore.rs`, parts | 300 | Run keys, version lists |
 
 The rest of the code decides when to call these. Section 5 lists the rules it has to keep.
 
 Out of scope: the Mac itself. LockTight trusts the Mac and FileVault. The local file list, the newest
 small files and Finder changes that wait for an upload are plaintext on the Mac's disk, in folders that
-only the owner can read. The full threat model is in [DESIGN.md](DESIGN.md), section 3.
+only the owner can read. The checksums in LockTight's own files on the Mac (`home.rs`, `checked_db.rs`) are plain
+SHA-512 values. They find accidents and do not protect against a person. The full threat model is in
+[DESIGN.md](DESIGN.md), section 3.
 
 ## 2. What we would like answered
 
@@ -82,6 +85,10 @@ MK is stored in two ways:
   3 passes and 4 lanes. The associated data is `"locktight/local-wrap/v1" || vault_id`. With Touch ID there
   is a second slot, `AES-256-GCM(random key, MK)` with `"locktight/quick-unlock/v1" || vault_id`. That
   random key is sealed by the Secure Enclave and is not in the file.
+
+A passphrase is used as the UTF-8 bytes that were typed. If they do not open the key file and the same letters have
+another Unicode form (NFC or NFD), that form is tried too. So one typed passphrase means up to three runs of Argon2id.
+A new passphrase is stored under the bytes as typed.
 
 ## 4. Constructions
 
@@ -174,14 +181,19 @@ matters most. How it is kept:
 | Sealed settings, run keys | A new ML-KEM ciphertext and X25519 key each time. |
 | Key file | A new salt for every passphrase, a new random key for Touch ID. |
 
-Two places encrypt again under an ID that exists. Both produce the same bytes:
+Three places encrypt again under an ID that exists. All produce the same bytes:
 
-- `repair.rs`, `upload_plain_blob`: writes the newest small files again from this Mac's copy. The copy has to
+- `format.rs`, `BlobBytes`: a blob is in memory as plaintext and is encrypted piece by piece while it is sent. A piece
+  is made only when every frame in it is full or the blob takes nothing more (`next_full`, `seal`), so no frame is
+  encrypted before its contents are final. If an upload starts over, or the SHA-512 of the stored bytes is needed, the
+  pieces are made again from the same plaintext. This is new since 2026-12-25 and deserves a close look.
+- `repair.rs`, `upload_rebuilt`: writes the newest small files again from this Mac's copy. The copy has to
   match the length and SHA-512 on record.
 - `parity.rs`, `unfold_new_blob`: encrypts the last blob again to take it back out of the parity. It uploads
   nothing.
 
-A retried or resumed upload sends the same bytes again.
+A resumed upload sends the same bytes again. When a backup's settings or a version's list is damaged on storage, it is
+written again with new keys (`backup/mend.rs`).
 
 The tests watch this rule. The storage in `tests/one_key/mod.rs` records a hash of everything it is given, also
 in uploads that fail later, and stops the test if one ID or one salt appears with two contents. It is used in
@@ -221,6 +233,7 @@ secret.
 | Unit tests in `crypto.rs`, `format.rs`, `snapshot.rs`, `vaultfile.rs`, `names.rs`, `parity.rs` | Round trips, and that changed, swapped or cut data is refused | |
 | `tests/one_key/mod.rs` in the randomized tests | No key met two contents in the tested histories | That it cannot happen |
 | `chaos.rs`, `chaos_backup.rs` | Wrong data never came back after random failures and damage | Attacks by a person who chooses the damage |
+| `local_damage.rs`, `local_damage_backup.rs` | Damaged files on this Mac never led to a wrong list or version on storage | A person who changes them on purpose |
 | `decoders.rs` | Changed, cut, mixed and mistyped input for every decoder was refused or gave the right contents, over a million rounds in all | What a fuzzer that is guided by code coverage would find |
 
 There is no formal proof, no side-channel test, no coverage-guided fuzzing and no test against the official

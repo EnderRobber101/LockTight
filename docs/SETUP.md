@@ -102,8 +102,8 @@ Mac.
 ## Updating
 
 Quit LockTight, open the new installer and drag the app onto Applications. macOS asks again whether to
-open it, and whether `locktight` may use its Keychain item. Click **Always Allow**. Your vault and
-settings stay.
+open it, and whether `locktight` may use its Keychain item. Click **Always Allow**. If you clicked **Deny**
+by mistake, unlock the vault again: macOS then asks once more. Your vault and settings stay.
 
 **Updating from a version before 2026-12-24:** LockTight asks once for the 24 recovery words of each
 vault. Your files open as usual, but the vault takes no new ones before that. Click **Enter My Words…** on
@@ -116,7 +116,8 @@ simpler to upload all changes before you update.
 
 1. Upload or copy out anything you still need.
 2. To delete the vault too, use **Account & Security → Delete Vault…**. Its files go to the trash of
-   your Google Drive.
+   your Google Drive. If the vault is on a disk, they go to the folder `LockTight/Trash` there. Delete that
+   folder to get the space back.
 3. Quit LockTight and move the app to the Trash.
 4. To remove what it kept on this Mac, delete `~/Library/Application Support/LockTight`. **Finder
    changes that were not uploaded are in there too.**
@@ -134,4 +135,7 @@ simpler to upload all changes before you update.
   Changes** and keep what is left, or discard the edit to go back to the version in the vault.
 - **An app other than Finder cannot open files in the LockTight folder.** Allow it in **System Settings
   → Privacy & Security → Files & Folders → Network Volumes**.
-- **I forgot my passphrase.** Recover the vault with your 24 words and choose a new one.
+- **I forgot my passphrase.** Open LockTight's window, click **Forgot Your Passphrase?**, enter your 24 words
+  and choose a new one. Changes that were not uploaded yet stay on this Mac.
+- **A folder "Recovered Files" appeared in the LockTight folder.** The list of changes that wait for their upload was
+  damaged, and these are contents that it had. Move back what you need, and delete the rest.

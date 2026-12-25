@@ -153,11 +153,11 @@ being able to reach Drive until you sign in again (**Sign In with Google** in th
 | *Google signed LockTight out* after a week | The project is in **Testing** (7 days per sign-in). Click **Sign In with Google** in the app. Section 2 says how to end it. |
 | *One step is left*, or *Google Drive is not turned on for your Google Cloud project yet* | Enable the Google Drive API in the project your file is from, wait a minute, and click **Check Again**. |
 | Google says `client_user_mismatch` | A personal mode project only accepts the Google account that made it. Sign in with that one. |
-| *this Google account does not hold the LockTight folder this Mac uses* | You chose another Google account in the browser. Sign in again with the one you used before. |
+| *this is not the Google account that this Mac uses for LockTight* | You chose another Google account in the browser. Nothing was changed. Sign in again with the one you used before. |
 | *Google hasn't verified this app* on the sign-in page | Expected for your personal client. Choose **Continue** (or *Advanced → Go to LockTight*). |
 | `this is a web client` error on login | You downloaded a *Web application* client. Create a **Desktop app** client in the same project. |
 | `recover` says *no LockTight vaults found* | You're signed in with a client from a different Cloud project, or a different Google account. |
-| `lease held by install … for ~N more min` | Another Mac is writing (or crashed while writing). Wait, or pass `--force-unlock` if you are sure that Mac is gone. |
+| *another Mac is changing this vault right now* | Another Mac uploads, or was stopped in the middle of an upload. Wait until it is done, 15 minutes at the most. In Terminal, `--force-unlock` skips the wait. Use it only if you are sure that nothing runs on that Mac. |
 | Sign-in page says *Access blocked: app has not completed verification* | Your account isn't in **Test users** and the app isn't published. Do step 4 of section 2. |
 
 ## Testing without Google

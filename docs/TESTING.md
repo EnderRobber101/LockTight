@@ -55,7 +55,7 @@ scripts/feature-tests.sh
 ```
 
 Each check prints ✓ or ✗, and the last line is the total, for example
-`Result: 173 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
+`Result: 181 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
 you can look at what the "Drive" folder holds.
 
 What it covers:
@@ -94,6 +94,50 @@ CHAOS_SEED=7 CHAOS_OPS=300 cargo test --release -p locktight-mount --test chaos_
 They cover the vault, the backups and the Finder folder. `CHAOS_FULL=1` makes the first one check parity after every
 step. `CHAOS_LOG=1` makes the last one print the whole state.
 
+Put the name of a kind behind `--` to run only that one:
+
+| Name | What is different | In |
+|---|---|---|
+| `chaos_seed_1`, `backup_seed_1`, `mount_seed_1` | The normal one: a folder stands in for Google Drive | `chaos`, `chaos_backup`, `chaos_mount` |
+| `drive_seed_1` | LockTight's real Google Drive client with a stand-in for Google that loses answers, drops uploads and is late with its lists | `chaos`, `chaos_backup` |
+| `full_mac_1` | Another program fills this Mac's disk now and then (a small disk image) | all three |
+| `full_storage_1` | The same for the disk that holds the vault or the backup | `chaos`, `chaos_backup` |
+
+For many histories at once, build the test one time and start its program with different numbers. About five at the same
+time are a good load for one Mac.
+
+### Longer runs of the other suites
+
+These are off by default, because they take minutes. Each is a variable in front of `cargo test --release`.
+
+| Variable | Suite | What it does |
+|---|---|---|
+| `DAMAGE_ROUNDS=20` | `local_damage*` | Damages each file of LockTight on this Mac more often, each time in another place |
+| `KILL_ROUNDS=200` | `local_damage_work` | Ends a check and a repair at more moments, without a warning |
+| `EVERY_CUT=1` | `local_damage_work` | Cuts off each kind of work at every single request |
+| `PULLS=48` | `unplugged` | Pulls out the disk more often |
+| `AT_ONCE_SECS=30` | `at_once` | Lets programs change and read one vault for longer |
+| `OFFLINE_SEEDS=1..200` | `offline_files` | More random histories of what is kept offline, with `OFFLINE_STEPS` steps each |
+| `RUST_MIN_STACK=524288` | any | Gives each thread a quarter of its normal stack. Something large on the stack ends the program then |
+
+`cargo test --release -p locktight-mount --test large -- --ignored --nocapture` uses files of more than 4 GiB. It takes about
+a minute and 20 GB of the disk for a moment.
+
+### Many commands at once, and a large vault (about 5 minutes)
+
+```bash
+cargo build --release -p locktight-cli --features test-tools
+```
+```bash
+scripts/at-once-test.py
+```
+```bash
+scripts/scale-test.py
+```
+
+The first one runs many commands at the same time on one vault and one backup. The second one makes a vault with 100,000
+small files and shows how long each command takes and how much memory it needs. Both use only throwaway data.
+
 ### Power cuts (about 2 minutes)
 
 ```bash
@@ -104,7 +148,9 @@ scripts/power-loss-test.py
 ```
 
 LockTight works on small disk images. At random moments each image is copied with only what has reached the disk by
-then. Every copy is opened as after a restart of the Mac and checked. This uses only throwaway data.
+then. Every copy is opened as after a restart of the Mac and checked. This uses only throwaway data. If a part fails,
+the last line names its number, and `SEED=<number> scripts/power-loss-test.py` uses the same files and damage again. The
+moments of the cuts differ.
 
 ## 4. The Mac app
 
@@ -127,7 +173,7 @@ then. Every copy is opened as after a restart of the Mac and checked. This uses 
 The self-test runs the app's own unlock, status and lock logic against a throwaway vault in a
 temporary folder, with no window. It never touches your Drive or `~/LockTight`.
 
-### The app's own windows (about 3 minutes)
+### The app's own windows (about 5 minutes)
 
 ```bash
 cargo build --release -p locktight-cli --features test-tools
@@ -137,8 +183,9 @@ scripts/gui-test.sh
 ```
 
 This opens the real windows of a debug build outside the visible screen, and uses them by the texts on them: a vault from
-the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, and uploads that
-are paused, stopped or cut off. Each of the five parts ends with `PASS` and its number of steps.
+the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, uploads that
+are paused, stopped or cut off, damage and repair, a forgotten passphrase, places that are missing, and changes that are
+held back. Each of the ten parts ends with `PASS` and its number of steps.
 
 ### Touch ID (about 3 minutes, needs a person)
 
@@ -222,6 +269,9 @@ a real setup.
      Version**, the schedule menu, and adding a name to skip.
    - **Restore Files…**: choose the key file, **Show Versions**, change **Restore into** to a new
      folder, and **Restore**. The restored files should match the originals.
+   - To try a key file with a passphrase: **Make a New Backup Key…**, turn on **Also protect the key file with a passphrase**, and
+     check the new file. The app asks for the passphrase.
+   - To try **Forgot Your Passphrase?**: lock the vault, click it in the window, and use the kit you saved in step 4.
 7. Quit from the menu (**Quit** locks first).
 8. Remove the trial:
    ```bash

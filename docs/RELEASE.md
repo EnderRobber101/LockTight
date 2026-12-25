@@ -3,7 +3,7 @@
 What is left before LockTight is published, as source code or as an app for other people. Each
 item says who has to do it.
 
-## Status (2026-12-24)
+## Status (2026-12-25)
 
 - **Code:** formatted with `rustfmt`, no warnings from the Rust code checker (`cargo clippy`,
   also with the test tools) or the Swift compiler. No secrets, tokens or personal paths in the
@@ -13,6 +13,9 @@ item says who has to do it.
   second developer on the same day, with 11 findings. A third review had 8 findings and a fourth 21. All
   are changed (DESIGN.md §19). The release review of 2026-12-24 checked them and led to 4 more, which
   the reviewer has not checked yet. An outside review of the encryption is still to come.
+- **Tests in unusual situations (2026-12-24 and 25):** about 120 more problems were found and changed (DESIGN.md §19). They
+  touch nearly every part of the program, and no reviewer has seen these changes yet. No format on Google Drive, of a
+  backup or of a key file has changed.
 - **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc. It
   uses exactly the library versions in `Cargo.lock`, and stops if a test command is in the app.
   `scripts/build-dmg.sh` makes the installer from it. Other people can use it as a beta, after they
@@ -29,7 +32,7 @@ item says who has to do it.
      Commons Clause bars selling.
 2. **Keep the vendored license.** `vendor/nfsserve` is BSD 3-Clause. Its `LICENSE` file and
    copyright lines must stay with the code, and its README lists LockTight's changes.
-3. **Commit the work: done (2026-12-24).** Everything is on the branch `main`, and the
+3. **Commit the work: done (2026-12-25).** Everything is on the branch `main`, and the
    installer is built from a clean commit. Settings shows which one. It still has to be merged into `main`, and there is no copy outside this Mac yet.
 4. **Publish the installer** as a file of a GitHub release, with its SHA-256 (`build/*.sha256`). It is not
    in the repository.
@@ -83,13 +86,14 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
   Google test account;
 - putting back a file list that Drive lost, and replacing damaged settings or file lists;
 - pausing and stopping a backup (uploads and Finder tags passed on 2026-12-21);
-- most of the developer-review fixes;
+- most of the developer-review fixes, and all changes of 2026-12-24 and 25: a folder that was renamed, moved or trashed,
+  lists that come late, and a second Mac that reads while the first one cleans up;
 - several Macs on one vault;
 - full parity groups of 40 production-size blobs;
 - Touch ID with a real fingerprint.
 
 The mount smoke test passed on 2026-12-23 with the fixes of the second review, and again with those of the
-third (owner's runs). It has to be run again with those of the fourth. The dropped-connection
+third (owner's runs). It has to be run again with the current build. The dropped-connection
 test on the real Google Drive passed on the same day with the build before that review. A Mac that
 really falls asleep during an upload has not been tried.
 
