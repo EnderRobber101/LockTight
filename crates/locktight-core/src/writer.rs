@@ -151,6 +151,19 @@ impl Vault {
         }
     }
 
+    /// Refuse a Mac that only reads before it asks for the lease. Having that, even for a moment,
+    /// would keep the writer from its work. A newer file list may say that this Mac writes after
+    /// all, so it looks before it refuses.
+    pub(crate) async fn refuse_reader(&mut self) -> Result<()> {
+        if matches!(self.check_writer(), Err(Error::ReadOnly(_))) {
+            if let Err(e) = self.sync_down(false).await {
+                tracing::debug!("who writes, by the list on this Mac: {e}");
+            }
+            self.check_writer()?;
+        }
+        Ok(())
+    }
+
     pub fn writer_status(&self) -> Result<WriterStatus> {
         let w = self.catalog.meta_get(WRITER_META)?;
         Ok(WriterStatus {
@@ -167,11 +180,11 @@ impl Vault {
     pub async fn plan_takeover(&mut self) -> Result<TakeoverPlan> {
         self.sync_down(false).await?;
         let st = self.writer_status()?;
-        let other_busy_until =
-            current_holder(&self.backend, &self.lock_codec(), &self.settings.retry)
-                .await?
-                .filter(|(h, _)| *h != self.holder())
-                .map(|(_, until)| until);
+        let (codec, s) = (self.lock_codec(), &self.settings);
+        let other_busy_until = current_holder(&self.backend, &codec, s.lease_secs, &s.retry)
+            .await?
+            .filter(|(h, _)| *h != self.holder())
+            .map(|(_, until)| until);
         let version = self.version();
         let token = self.takeover_token()?;
         Ok(TakeoverPlan {
@@ -211,10 +224,9 @@ impl Vault {
         if let Err(e) = r {
             let _ = self.release().await;
             return Err(match e {
-                Error::Locked(why) => Error::Locked(format!(
-                    "{why}. The other Mac is still working on the vault: stop LockTight there and \
-                     try again once its lease has expired"
-                )),
+                Error::Locked(why) => {
+                    Error::Locked(format!("{why}. Stop LockTight on that Mac first"))
+                }
                 e => e,
             });
         }
@@ -251,7 +263,9 @@ impl Vault {
     pub fn pending_work(&self) -> Result<PendingWork> {
         let publish_version =
             (self.version() > self.state.uploaded_version).then(|| self.version());
-        let cleanup_objects = if publish_version.is_some() {
+        // Another Mac's list is that Mac's to finish.
+        let mine = self.writer_status()?.this_mac_writes;
+        let cleanup_objects = if publish_version.is_some() || !mine {
             0
         } else {
             self.catalog.pending_deletes()?.len()
@@ -365,11 +379,12 @@ impl Vault {
     /// Only what was read and does not verify counts as damaged. If storage cannot be read, this
     /// fails and says so.
     pub async fn plan_catalog_recovery(&mut self) -> Result<CatalogRecoveryPlan> {
-        let own = self.catalog_integrity();
+        self.mend_list()?;
+        let damage = self.catalog.damage()?;
         // The last version storage is known to have had from this Mac's point of view.
-        let l = match own {
-            Ok(()) => self.version(),
-            Err(_) => self.state.uploaded_version,
+        let l = match damage {
+            None => self.version(),
+            Some(_) => self.state.uploaded_version,
         };
         let remote = self.remote_versions().await?;
         let newest = remote.last().copied().unwrap_or(0);
@@ -386,13 +401,13 @@ impl Vault {
             Some(c) => Some(Catalog::from_serialized(&c.sqlite)?),
             None => None,
         };
-        let same_commit = match (&own, &signed_catalog) {
-            (Ok(()), Some(c)) => c.meta_get("commit_id")? == self.catalog.meta_get("commit_id")?,
+        let same_commit = match (&damage, &signed_catalog) {
+            (None, Some(c)) => c.meta_get("commit_id")? == self.catalog.meta_get("commit_id")?,
             _ => true,
         };
         let c = signed_catalog.as_ref().unwrap_or(&self.catalog);
-        let refused = match &own {
-            Err(why) if signed.is_none() => Some(format!(
+        let refused = match &damage {
+            Some(why) if signed.is_none() => Some(format!(
                 "this Mac's catalog does not pass its own check ({why}), and there is no signed \
                  copy of it"
             )),
@@ -419,24 +434,29 @@ impl Vault {
         let (mut missing_blobs, mut missing_parity) = (Vec::new(), Vec::new());
         let mut affected = std::collections::BTreeSet::new();
         // A catalog that does not pass its check is not worth asking.
-        if own.is_ok() || signed.is_some() {
+        if damage.is_none() || signed.is_some() {
             let mut stored = std::collections::HashSet::new();
             let mut parity = std::collections::HashSet::new();
-            for (n, _) in self.remote_objects().await? {
-                match n {
-                    ObjectName::Blob(id) => stored.insert(id),
-                    ObjectName::Parity(id) => parity.insert(id),
+            let names = self.keys.names();
+            let there = self.list_against(c).await?;
+            for o in &there.objects {
+                match names.decode(&o.name) {
+                    Some(ObjectName::Blob(id)) => stored.insert(id),
+                    Some(ObjectName::Parity(id)) => parity.insert(id),
                     _ => false,
                 };
             }
             for b in c.blobs()? {
-                if b.state != crate::catalog::BlobState::PendingGc && !stored.contains(&b.blob_id) {
+                if b.state != crate::catalog::BlobState::PendingGc
+                    && !stored.contains(&b.blob_id)
+                    && !there.is_newer(&b.drive_file_id)
+                {
                     missing_blobs.push(b.blob_id);
                     affected.extend(crate::repair::files_in_blob(c, &b.blob_id)?);
                 }
             }
             for p in c.all_parity()? {
-                if !parity.contains(&p.object_id) {
+                if !parity.contains(&p.object_id) && !there.is_newer(&p.drive_file_id) {
                     missing_parity.push(p.object_id);
                 }
             }
@@ -491,19 +511,6 @@ impl Vault {
         })
     }
 
-    /// Whether this Mac's working catalog passes its own check, and if not, what it says.
-    fn catalog_integrity(&self) -> std::result::Result<(), String> {
-        let r: std::result::Result<String, _> =
-            self.catalog
-                .conn()
-                .query_row("PRAGMA integrity_check", [], |r| r.get(0));
-        match r {
-            Ok(s) if s == "ok" => Ok(()),
-            Ok(s) => Err(s),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     /// Put this Mac's catalog back as [`Vault::plan_catalog_recovery`] showed. Storage, the plan
     /// and the writer are checked again under the lock. The copy is created next to a damaged
     /// one and read back before that one goes to the trash. Nothing else is cleaned up. Ordinary
@@ -530,12 +537,6 @@ impl Vault {
                     "this Mac's copy changed since the preview; review Restore File List again"
                         .into(),
                 ));
-            }
-            if let Some(c) = &signed
-                && self.catalog_integrity().is_err()
-            {
-                // The working file is damaged as well: start again from the signed copy.
-                self.replace_catalog(&c.sqlite)?;
             }
             self.check_writer()?;
             self.claim_writer = false;

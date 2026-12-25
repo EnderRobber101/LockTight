@@ -19,6 +19,9 @@ pub struct Seen {
     small: Mutex<HashMap<[u8; 32], Hash>>,
     again: std::sync::atomic::AtomicUsize,
     twice: Mutex<Vec<String>>,
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The storage does not say how much room it has, so nothing is refused for that.
+    pub keeps_quiet: std::sync::atomic::AtomicBool,
 }
 
 impl Seen {
@@ -40,6 +43,12 @@ impl Seen {
         }
     }
 
+    /// Do this when the next blob is begun, as another program would in the middle of an upload.
+    #[allow(dead_code)]
+    pub fn at_the_next_blob(&self, f: impl FnOnce() + Send + 'static) {
+        *self.meanwhile.lock().unwrap() = Some(Box::new(f));
+    }
+
     /// Fails if a key was used for two contents. Says how much was looked at.
     pub fn assert_one_content_per_key(&self) -> String {
         let twice = self.twice.lock().unwrap();
@@ -59,13 +68,14 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[allow(dead_code)]
     pub fn over(inner: DynBackend) -> (DynBackend, Arc<Seen>) {
         let seen = Arc::new(Seen::default());
-        let w = Watch {
-            inner,
-            seen: seen.clone(),
-        };
-        (Arc::new(w), seen)
+        (Watch::with(inner, seen.clone()), seen)
+    }
+
+    pub fn with(inner: DynBackend, seen: Arc<Seen>) -> DynBackend {
+        Arc::new(Watch { inner, seen })
     }
 
     fn small(&self, kind: ObjectKind, data: &[u8]) {
@@ -105,6 +115,13 @@ impl locktight_core::backend::Backend for Watch {
     async fn prepare(&self) -> Result<()> {
         self.inner.prepare().await
     }
+    fn lists_lag(&self) -> bool {
+        self.inner.lists_lag()
+    }
+
+    fn look_for(&self, name: &str) {
+        self.inner.look_for(name)
+    }
     async fn put_named(&self, k: ObjectKind, name: &str, d: bytes::Bytes) -> Result<String> {
         self.small(k, &d);
         self.inner.put_named(k, name, d).await
@@ -123,6 +140,10 @@ impl locktight_core::backend::Backend for Watch {
         self.inner.list().await
     }
     async fn begin_blob(&self, id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
+        let meanwhile = self.seen.meanwhile.lock().unwrap().take();
+        if let Some(f) = meanwhile {
+            f();
+        }
         Ok(Box::new(WatchUpload {
             id: *id,
             inner: self.inner.begin_blob(id, total).await?,
@@ -139,6 +160,13 @@ impl locktight_core::backend::Backend for Watch {
         self.inner.trash(id).await
     }
     async fn space(&self) -> Result<Option<locktight_core::storage::Space>> {
+        if self
+            .seen
+            .keeps_quiet
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
         self.inner.space().await
     }
 }

@@ -4,6 +4,7 @@
 //! directory itself), so listing a zip never downloads its contents. Stored entries are read in
 //! place; deflated entries are inflated as a stream.
 
+use locktight_core::spelling::{folded, is_odd, same, usual_forms};
 use locktight_core::{Error, Result};
 use std::collections::HashMap;
 
@@ -96,7 +97,10 @@ pub struct ZNode {
     pub name: String,
     pub parent: u32,
     pub dir: bool,
+    /// In the order of their names.
     pub children: Vec<u32>,
+    /// One of them has a name in neither of the two usual forms (see `spelling`).
+    odd: bool,
     pub size: u64,
     pub csize: u64,
     /// 0 = stored, 8 = deflate (others are listed but not readable).
@@ -121,6 +125,7 @@ impl ZipIndex {
                 parent: 0,
                 dir: true,
                 children: Vec::new(),
+                odd: false,
                 size: 0,
                 csize: 0,
                 method: 0,
@@ -132,20 +137,29 @@ impl ZipIndex {
         }
     }
 
+    /// The entry `name` in folder `dir`, however its name is spelled. One with exactly this name
+    /// comes first.
     pub fn child(&self, dir: u32, name: &str) -> Option<u32> {
-        self.nodes
-            .get(dir as usize)?
-            .children
-            .iter()
-            .copied()
-            .find(|&c| self.nodes[c as usize].name == name)
+        let d = self.nodes.get(dir as usize)?;
+        let name_of = |c: &u32| self.nodes[*c as usize].name.as_str();
+        let find = |name: &str| {
+            let i = d.children.binary_search_by(|c| name_of(c).cmp(name)).ok()?;
+            Some(d.children[i])
+        };
+        let odd = || d.children.iter().find(|c| same(name_of(c), name)).copied();
+        find(name)
+            .or_else(|| usual_forms(name).iter().find_map(|n| find(n)))
+            .or_else(|| if d.odd { odd() } else { None })
     }
 }
 
-/// Builds a [`ZipIndex`]. The map finds a name in a folder without scanning the folder.
+/// Builds a [`ZipIndex`]. The maps find a name in a folder without scanning the folder.
 struct Builder {
     idx: ZipIndex,
     names: HashMap<(u32, String), u32>,
+    /// Folders whose names can be spelled in several ways, by what the spellings have in common.
+    /// A Mac takes them for one folder.
+    alike: HashMap<(u32, String), u32>,
 }
 
 impl Builder {
@@ -153,19 +167,25 @@ impl Builder {
         if let Some(&c) = self.names.get(&(parent, name.to_string())) {
             return Ok(self.idx.nodes[c as usize].dir.then_some(c));
         }
-        self.add(ZNode {
+        let alike = folded(name).map(|f| (parent, f));
+        if let Some(&c) = alike.as_ref().and_then(|k| self.alike.get(k)) {
+            return Ok(Some(c));
+        }
+        let id = self.add(ZNode {
             name: name.to_string(),
             parent,
             dir: true,
             children: Vec::new(),
+            odd: false,
             size: 0,
             csize: 0,
             method: 0,
             header_offset: 0,
             mtime,
             encrypted: false,
-        })
-        .map(Some)
+        })?;
+        self.alike.extend(alike.map(|k| (k, id)));
+        Ok(Some(id))
     }
 
     fn add(&mut self, n: ZNode) -> Result<u32> {
@@ -174,7 +194,9 @@ impl Builder {
         }
         let id = self.idx.nodes.len() as u32;
         self.names.insert((n.parent, n.name.clone()), id);
-        self.idx.nodes[n.parent as usize].children.push(id);
+        let folder = &mut self.idx.nodes[n.parent as usize];
+        folder.children.push(id);
+        folder.odd |= is_odd(&n.name);
         self.idx.nodes.push(n);
         Ok(id)
     }
@@ -208,6 +230,7 @@ pub fn parse_directory(
     let mut b = Builder {
         idx: ZipIndex::empty(file_mtime),
         names: HashMap::new(),
+        alike: HashMap::new(),
     };
     let mut i = 0usize;
     for _ in 0..entries {
@@ -253,7 +276,7 @@ pub fn parse_directory(
             e += 4 + len;
         }
         i = end;
-        let name = String::from_utf8_lossy(raw_name).replace('\\', "/");
+        let name = entry_name(raw_name);
         let is_dir = name.ends_with('/');
         let parts: Vec<&str> = name
             .split('/')
@@ -300,6 +323,7 @@ pub fn parse_directory(
                 parent,
                 dir: false,
                 children: Vec::new(),
+                odd: false,
                 size,
                 csize,
                 method,
@@ -309,7 +333,38 @@ pub fn parse_directory(
             })?;
         }
     }
+    let nodes = &mut b.idx.nodes;
+    for i in 0..nodes.len() {
+        let mut kids = std::mem::take(&mut nodes[i].children);
+        kids.sort_by(|a, b| nodes[*a as usize].name.cmp(&nodes[*b as usize].name));
+        nodes[i].children = kids;
+    }
     Ok(b.idx)
+}
+
+/// The second half of the character set that zip files have used from the start (IBM code page
+/// 437), for names that are not in UTF-8.
+const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+
+/// An entry's name, with `/` between folders (some programs write `\\`). Two different names must
+/// stay different: the second of two that look the same would not be shown.
+fn entry_name(raw: &[u8]) -> String {
+    if let Ok(name) = std::str::from_utf8(raw) {
+        return name.replace('\\', "/");
+    }
+    let high: Vec<char> = CP437.chars().collect();
+    // In Japanese and Chinese names a letter takes two bytes, and the second can be the one of `\\`.
+    let mut second = false;
+    raw.iter()
+        .map(|b| {
+            let first = !second && *b > 0x80;
+            match (std::mem::replace(&mut second, first), b) {
+                (false, b'\\') => '/',
+                (_, 0..0x80) => *b as char,
+                _ => high[*b as usize - 0x80],
+            }
+        })
+        .collect()
 }
 
 /// Given the first 30 bytes of a local file header, the offset of the entry's data relative to
@@ -489,9 +544,12 @@ mod tests {
     }
 
     /// A central directory of stored entries: (name, compressed size, size, header offset).
-    fn directory(entries: impl Iterator<Item = (String, u32, u32, u32)>) -> (Vec<u8>, u64) {
+    fn directory<N: AsRef<[u8]>>(
+        entries: impl Iterator<Item = (N, u32, u32, u32)>,
+    ) -> (Vec<u8>, u64) {
         let (mut cd, mut n) = (Vec::new(), 0);
         for (name, csize, size, off) in entries {
+            let name = name.as_ref();
             cd.extend(CDH_SIG.to_le_bytes());
             cd.extend([0u8; 16]);
             cd.extend(csize.to_le_bytes());
@@ -499,7 +557,7 @@ mod tests {
             cd.extend((name.len() as u16).to_le_bytes());
             cd.extend([0u8; 12]);
             cd.extend(off.to_le_bytes());
-            cd.extend(name.as_bytes());
+            cd.extend(name);
             n += 1;
         }
         (cd, n)
@@ -526,6 +584,77 @@ mod tests {
         let (cd, n) = directory([(far, 1, 1, 0), ("ok".into(), 1, 1, 0)].into_iter());
         let idx = parse_directory(&cd, n, 1000, 0).unwrap();
         assert_eq!(idx.nodes.len(), 2);
+    }
+
+    fn index<N: AsRef<[u8]>>(names: &[N]) -> ZipIndex {
+        let (cd, n) = directory((0..).zip(names).map(|(i, n)| (n, 1, 1, i)));
+        parse_directory(&cd, n, 1000, 0).unwrap()
+    }
+
+    /// Zips from Windows have names in the letters of the country, not in Unicode. All files are
+    /// there, each in its folder, and each can be opened by the name that is shown.
+    #[test]
+    fn names_in_the_letters_of_a_country() {
+        let names: [&[u8]; 7] = [
+            // Two Korean names of one letter each.
+            b"\xb0\xa1.txt",
+            b"\xb3\xaa.txt",
+            b"\xb3\xaa/\xb0\xa1.txt",
+            // Japanese ones: the second byte is that of a backslash.
+            b"\x95\x5c/\x83\x5c.txt",
+            b"\x95\x5c/\x94\x5c.txt",
+            // With backslashes between the folders, and an accent from the West.
+            b"a\\\xb0\xa1\\b.txt",
+            b"\x9abung.txt",
+        ];
+        let idx = index(&names);
+        let files = idx.nodes.iter().filter(|n| !n.dir);
+        let depth = |mut p: u32| {
+            let mut d = 0;
+            while p != 0 {
+                (d, p) = (d + 1, idx.nodes[p as usize].parent);
+            }
+            d
+        };
+        let at: Vec<_> = files.map(|n| (n.header_offset, depth(n.parent))).collect();
+        assert_eq!(at, [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1), (5, 2), (6, 0)]);
+        assert_eq!(idx.nodes[0].children.len(), 6);
+        assert!(idx.child(0, "\u{dc}bung.txt").is_some());
+        for (i, n) in idx.nodes.iter().enumerate().skip(1) {
+            let forms = usual_forms(&n.name);
+            for name in forms.iter().chain([&n.name]) {
+                assert_eq!(idx.child(n.parent, name), Some(i as u32), "{name}");
+            }
+        }
+    }
+
+    /// `é` can be one letter, or `e` and an accent. A Mac takes both for the same.
+    #[test]
+    fn names_are_found_in_every_spelling() {
+        let (one, two) = ("caf\u{e9}", "cafe\u{301}");
+        for (there, asked) in [(one, two), (two, one)] {
+            let idx = index(&[format!("{there}/{there}")]);
+            let d = idx.child(0, asked).unwrap();
+            assert_eq!(idx.nodes[d as usize].name, there);
+            assert!(idx.child(d, asked).is_some());
+        }
+        // One folder, spelled in both ways, is one folder.
+        let idx = index(&[
+            format!("{one}/a"),
+            format!("{two}/b"),
+            format!("{two}/{one}/c"),
+        ]);
+        assert_eq!(idx.nodes[0].children.len(), 1);
+        let d = idx.child(0, two).unwrap();
+        assert_eq!(idx.nodes[d as usize].children.len(), 3);
+        // Two files are two files.
+        let idx = index(&[one, two]);
+        let of = |name: &str| idx.nodes[idx.child(0, name).unwrap() as usize].header_offset;
+        assert_eq!((of(one), of(two)), (0, 1));
+        // A name that is in neither of the usual forms.
+        let idx = index(&["e\u{301}\u{e9}"]);
+        assert!(idx.child(0, "\u{e9}\u{e9}").is_some());
+        assert!(idx.child(0, "e\u{301}e\u{301}").is_some());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use crate::backend::RetryPolicy;
 use crate::error::{Error, Result};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -17,6 +17,9 @@ pub struct Progress {
     pub total_files: AtomicU64,
     phase: Mutex<String>,
     pub control: JobControl,
+    /// Someone waits for the newest file list while a long job has the vault. A check looks for it
+    /// before its next blob, and clears this when that is done.
+    pub newer_list_wanted: AtomicBool,
 }
 
 impl Progress {

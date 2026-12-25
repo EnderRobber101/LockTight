@@ -148,8 +148,9 @@ fn broken_blobs_are_refused() {
     let id = k.names().new_blob_id();
     let mut b = BlobBuilder::with_id(&k, g, 1 << 18, id);
     b.append(&vec![0x5a; 700_000]);
-    let (chunks, plain) = b.finish();
-    let good: Vec<u8> = chunks.iter().flat_map(|c| c.data.to_vec()).collect();
+    let blob = b.into_bytes();
+    let good = blob.read(0, g.blob_size as usize).to_vec();
+    let plain = blob.into_plaintext();
     for i in 0..rounds(400) {
         let bad = spoil(&mut rng, &good);
         let head = &bad[..bad.len().min(64)];

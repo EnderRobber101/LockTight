@@ -8,7 +8,7 @@
 //!
 //! under a keyed, random-looking name (see [`crate::names`]).
 
-use crate::backend::{DynBackend, ObjectKind, RetryPolicy, retry};
+use crate::backend::{DynBackend, ObjectKind, RetryPolicy, look_again, retry};
 use crate::catalog::now_unix;
 use crate::consts::{AAD_LOCK_OBJECT, SMALL_OBJECT_SIZE, TAG_LEN};
 use crate::crypto::{VaultKeys, open_once, pad_to, random_array, seal_once, unpad};
@@ -85,6 +85,16 @@ async fn read_lock(
         .and_then(|j| serde_json::from_slice(&j).ok()))
 }
 
+/// The record after one was written, so there is one.
+async fn read_written(
+    backend: &DynBackend,
+    codec: &LockCodec,
+    policy: &RetryPolicy,
+) -> Result<Option<LockRecord>> {
+    let look = || read_lock(backend, codec, policy);
+    look_again(backend, policy, look, |r: &Option<LockRecord>| r.is_some()).await
+}
+
 async fn write_lock(
     backend: &DynBackend,
     codec: &LockCodec,
@@ -99,18 +109,32 @@ async fn write_lock(
     Ok(())
 }
 
+/// Whether a lease still counts. One that would last longer than any lease does is from a Mac with
+/// a wrong clock (or this one's is wrong), so its time says nothing. If that Mac died, another one
+/// would otherwise have to wait for years. If it is at work after all, it notices before it
+/// publishes that the lease is not its own any more.
+fn counts(rec: &LockRecord, now: i64, lease_secs: u64) -> bool {
+    (now..=now + 2 * lease_secs as i64).contains(&(rec.expires_at - 1))
+}
+
 /// Who holds the lease now, if anyone: (install id, expiry as Unix seconds). An expired or
 /// unreadable record counts as nobody.
 pub async fn current_holder(
     backend: &DynBackend,
     codec: &LockCodec,
+    lease_secs: u64,
     policy: &RetryPolicy,
 ) -> Result<Option<(String, i64)>> {
     Ok(read_lock(backend, codec, policy)
         .await?
-        .filter(|r| r.expires_at > now_unix())
+        .filter(|r| counts(r, now_unix(), lease_secs))
         .map(|r| (r.holder, r.expires_at)))
 }
+
+const TAKEN_OVER: &str = "another Mac began to change this vault while this one was at it, asleep \
+                          or offline, so nothing was published here";
+const LEASE_GONE: &str = "the file in the storage that says which Mac is changing this vault is \
+                          gone, so nothing was published. Try again";
 
 impl Lease {
     pub async fn acquire(
@@ -127,13 +151,13 @@ impl Lease {
         // per-vault write gate (taken before the lease) rules out a second live process here.
         if let Some(rec) = read_lock(&backend, &codec, &policy).await?
             && rec.holder != holder
-            && rec.expires_at > now
+            && counts(&rec, now, lease_secs)
             && !force
         {
             let mins = (rec.expires_at - now + 59) / 60;
             return Err(Error::Locked(format!(
-                "lease held by install {} for ~{mins} more min",
-                rec.holder
+                "another Mac is changing this vault right now. If it was stopped in the middle, \
+                 this Mac can go on in {mins} min at the latest"
             )));
         }
         let nonce = hex::encode(crate::crypto::random_array::<8>());
@@ -146,15 +170,16 @@ impl Lease {
         write_lock(&backend, &codec, &policy, &rec).await?;
         if !settle.is_zero() {
             tokio::time::sleep(settle).await;
-            match read_lock(&backend, &codec, &policy).await? {
+            match read_written(&backend, &codec, &policy).await? {
                 Some(r) if r.holder == holder && r.nonce == nonce => {}
-                Some(r) => {
-                    return Err(Error::Locked(format!(
-                        "lost the lease race to install {}",
-                        r.holder
-                    )));
+                Some(_) => {
+                    return Err(Error::Locked(
+                        "another Mac began to change this vault at the same moment. Try again \
+                         when it is done"
+                            .into(),
+                    ));
                 }
-                None => return Err(Error::Locked("lease disappeared while acquiring".into())),
+                None => return Err(Error::Locked(LEASE_GONE.into())),
             }
         }
         let b2 = backend.clone();
@@ -205,11 +230,9 @@ impl Lease {
     /// it at this very moment.
     pub async fn confirm(&self) -> Result<()> {
         if self.lost.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(Error::Locked(
-                "the lease was taken over by another install".into(),
-            ));
+            return Err(Error::Locked(TAKEN_OVER.into()));
         }
-        match read_lock(&self.backend, &self.codec, &self.retry).await? {
+        match read_written(&self.backend, &self.codec, &self.retry).await? {
             Some(mut r) if r.holder == self.holder && r.nonce == self.nonce => {
                 if r.expires_at > now_unix() {
                     return Ok(());
@@ -221,20 +244,15 @@ impl Lease {
                     Some(r) if r.holder == self.holder && r.nonce == self.nonce => Ok(()),
                     _ => {
                         self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Err(Error::Locked(
-                            "the lease ran out, and another install took it".into(),
-                        ))
+                        Err(Error::Locked(TAKEN_OVER.into()))
                     }
                 }
             }
-            Some(r) => {
+            Some(_) => {
                 self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
-                Err(Error::Locked(format!(
-                    "the lease was taken over by install {}",
-                    r.holder
-                )))
+                Err(Error::Locked(TAKEN_OVER.into()))
             }
-            None => Err(Error::Locked("the lease disappeared".into())),
+            None => Err(Error::Locked(LEASE_GONE.into())),
         }
     }
 
@@ -253,7 +271,7 @@ impl Lease {
             let _ = r.await;
         }
         // Clear only our own record: if another install holds the lease now, leave it alone.
-        match read_lock(&self.backend, &self.codec, &self.retry).await? {
+        match read_written(&self.backend, &self.codec, &self.retry).await? {
             Some(cur) if cur.holder == self.holder && cur.nonce == self.nonce => {}
             _ => return Ok(()),
         }

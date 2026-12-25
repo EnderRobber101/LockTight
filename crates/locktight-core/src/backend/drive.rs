@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 
 pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 /// What Google tells about a stored file: enough to compare it with what was sent.
-const STORED: &str = "id,size,sha256Checksum";
+const STORED: &str = "id,size,sha256Checksum,trashed";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
 #[derive(Clone, Debug)]
@@ -170,18 +170,13 @@ impl TokenStore {
         format!("{BUNDLE_ID}.google-drive")
     }
 
+    /// The saved sign-in. `Error::SignInKept` if there is one that cannot be read.
     pub fn load(&self, client_id: &str) -> Result<Option<String>> {
         match self {
             #[cfg(target_os = "macos")]
-            TokenStore::Keychain => {
-                match security_framework::passwords::get_generic_password(
-                    &Self::service(),
-                    client_id,
-                ) {
-                    Ok(b) => Ok(Some(String::from_utf8_lossy(&b).to_string())),
-                    Err(_) => Ok(None),
-                }
-            }
+            TokenStore::Keychain => from_keychain(
+                security_framework::passwords::get_generic_password(&Self::service(), client_id),
+            ),
             #[cfg(not(target_os = "macos"))]
             TokenStore::Keychain => {
                 Err(Error::Invalid("Keychain is only available on macOS".into()))
@@ -189,7 +184,7 @@ impl TokenStore {
             TokenStore::File(p) => match std::fs::read_to_string(p) {
                 Ok(s) => Ok(Some(s.trim().to_string())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(Error::SignInKept(e.to_string())),
             },
         }
     }
@@ -222,6 +217,19 @@ impl TokenStore {
                 Ok(())
             }
         }
+    }
+}
+
+/// Only "no such item" means that nobody has signed in.
+#[cfg(target_os = "macos")]
+fn from_keychain(
+    r: std::result::Result<Vec<u8>, security_framework::base::Error>,
+) -> Result<Option<String>> {
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    match r {
+        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).to_string())),
+        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+        Err(e) => Err(Error::SignInKept(e.to_string())),
     }
 }
 
@@ -268,8 +276,15 @@ impl TokenProvider {
             store: None,
             cached: StdMutex::new(None),
             refreshing: tokio::sync::Mutex::new(()),
-            pace: Pace::new(),
+            pace: Pace::new(1),
         }
+    }
+
+    /// For tests with a server of their own: spend the request budget `times` faster than Google
+    /// allows, and pause that much shorter when the server asks for fewer requests.
+    pub fn with_faster_pace(mut self, times: u32) -> Self {
+        self.pace = Pace::new(times);
+        self
     }
 
     /// When Google refuses the sign-in, look in `store` for a newer one. Without this, signing
@@ -294,10 +309,11 @@ impl TokenProvider {
         if refused.as_ref() != Some(&now) {
             return Ok(now);
         }
-        let stored = match &self.store {
-            Some(s) => s.load(&self.client.client_id)?,
-            None => None,
-        };
+        // Google refused the one that is in use. Without a newer one a new sign-in is needed,
+        // also if macOS does not hand it over.
+        let stored = (self.store.as_ref())
+            .and_then(|s| s.load(&self.client.client_id).ok())
+            .flatten();
         match stored {
             Some(t) if t != now => {
                 *self.refresh_token.lock().unwrap() = t.clone();
@@ -375,8 +391,12 @@ impl TokenProvider {
         Ok(tr.access_token)
     }
 
-    pub fn invalidate(&self) {
-        *self.cached.lock().unwrap() = None;
+    /// Forget an access token that Google rejected, unless another request got a new one already.
+    fn invalidate(&self, token: &str) {
+        let mut cached = self.cached.lock().unwrap();
+        if cached.as_ref().is_some_and(|(t, _)| t == token) {
+            *cached = None;
+        }
     }
 }
 
@@ -651,10 +671,16 @@ async fn classify(
     );
     if pace::is_rate_limit(status, &body) {
         pace.limited(sent, retry_after);
-        return Err(Error::Transient(msg));
+        // The same answer comes for 24 hours once an account has uploaded 750 GB in a day.
+        return Err(Error::Transient(format!(
+            "Google asks for fewer requests and still did after several pauses. Try again later. \
+             If this Google account uploaded about 750 GB today, that is all Google takes in one \
+             day, and it takes more after 24 hours ({status})"
+        )));
     }
     Err(match status.as_u16() {
-        500 | 502 | 503 | 504 => Error::Transient(msg),
+        // A request that took too long, or any trouble on Google's side.
+        408 | 500 | 502..=599 => Error::Transient(msg),
         401 => Error::Auth(msg),
         403 if body.contains("storageQuotaExceeded") => Error::NoRoom(
             "Google Drive is full. Free up space there (Drive, Gmail and Photos share it), or \
@@ -663,6 +689,16 @@ async fn classify(
         ),
         403 if body.contains("accessNotConfigured") || body.contains("SERVICE_DISABLED") => {
             Error::ApiOff
+        }
+        403 if body.contains("dailyLimitExceeded") => Error::DailyLimit,
+        403 if body.contains("numChildrenInNonRootLimitExceeded")
+            || body.contains("activeItemCreationLimitExceeded") =>
+        {
+            Error::NoRoom(
+                "Google Drive takes no more files: the LockTight folder or the account has as many \
+                 as Google allows. Use Clean Up, delete what is not needed, and upload again"
+                    .into(),
+            )
         }
         404 | 410 => Error::NotFound(msg),
         _ => Error::Backend(msg),
@@ -673,10 +709,39 @@ async fn classify(
 // Backend
 // ------------------------------------------------------------------------------------------------
 
+/// What this Mac remembers of its Google Drive.
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct Layout {
-    /// Id of the one LockTight folder.
+    /// Id of the LockTight folder that it used last.
     app_root: Option<String>,
+    /// Google's id of the account (see `account_id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+}
+
+impl Layout {
+    /// Nothing, if there is none or it cannot be read: it only saves looking.
+    fn read(p: &Path) -> Layout {
+        (std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, p: &Path) {
+        if let Ok(b) = serde_json::to_vec(self) {
+            let _ = crate::home::write_atomic(p, &b);
+        }
+    }
+}
+
+/// The folders in use, once they were looked up. Normally there is one.
+#[derive(Default)]
+struct Folders {
+    /// New files go into the first.
+    ids: Vec<String>,
+    /// They have the file that `look_for` named, or it named none.
+    sure: bool,
 }
 
 #[derive(Deserialize)]
@@ -687,7 +752,18 @@ struct FileEntry {
     size: Option<String>,
     #[serde(default, rename = "mimeType")]
     mime_type: Option<String>,
+    /// These two only where they are asked for. The time is text that sorts as the times do.
+    #[serde(default, rename = "createdTime")]
+    created: Option<String>,
+    #[serde(default)]
+    parents: Vec<String>,
+    #[serde(default, rename = "sha256Checksum")]
+    sha256: Option<String>,
 }
+
+/// The fields of a list, for the ones that need only what a file is.
+const PLAIN: &str = "id,name,size,mimeType,sha256Checksum";
+const OLDEST: Option<&str> = Some("createdTime");
 
 #[derive(Deserialize)]
 struct FileList {
@@ -703,10 +779,12 @@ pub struct DriveBackend {
     upload_http: reqwest::Client,
     tokens: Arc<TokenProvider>,
     endpoints: DriveEndpoints,
-    layout: Mutex<Layout>,
+    folders: Mutex<Folders>,
     layout_cache: Option<PathBuf>,
+    /// A file in the folder to use (see `look_for`).
+    wanted: StdMutex<Option<String>>,
     retry: RetryPolicy,
-    /// The one folder everything is in.
+    /// The name of the one folder everything is in.
     folder: String,
 }
 
@@ -722,19 +800,15 @@ impl DriveBackend {
         layout_cache: Option<PathBuf>,
         retry: RetryPolicy,
     ) -> Self {
-        let layout = layout_cache
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
         DriveBackend {
             // Building fails only if TLS cannot start, and `http` was built the same way.
             upload_http: upload_client().build().unwrap_or_else(|_| http.clone()),
             http,
             tokens,
             endpoints,
-            layout: Mutex::new(layout),
+            folders: Mutex::default(),
             layout_cache,
+            wanted: StdMutex::default(),
             retry,
             folder: APP_NAME.to_string(),
         }
@@ -744,7 +818,6 @@ impl DriveBackend {
     /// ordinary vault). Its id is not remembered on this Mac.
     pub fn with_folder(mut self, name: &str) -> Self {
         self.folder = name.to_string();
-        self.layout = Mutex::new(Layout::default());
         self.layout_cache = None;
         self
     }
@@ -765,11 +838,14 @@ impl DriveBackend {
         send_authed(&self.http, &self.tokens, mk).await
     }
 
-    async fn list_query(&self, q: &str) -> Result<Vec<FileEntry>> {
-        self.list_query_ordered(q, None).await
-    }
-
-    async fn list_query_ordered(&self, q: &str, order_by: Option<&str>) -> Result<Vec<FileEntry>> {
+    /// Everything that `q` finds, with the given fields.
+    async fn list_query(
+        &self,
+        q: &str,
+        fields: &str,
+        order_by: Option<&str>,
+    ) -> Result<Vec<FileEntry>> {
+        let fields = format!("nextPageToken,files({fields})");
         let mut out = Vec::new();
         let mut page: Option<String> = None;
         loop {
@@ -778,11 +854,12 @@ impl DriveBackend {
             let fl = retry(&self.retry, "list", || {
                 let url = url.clone();
                 let page_c = page_c.clone();
+                let fields = fields.as_str();
                 async move {
                     self.send(|c| {
                         let mut r = c.get(&url).query(&[
                             ("q", q),
-                            ("fields", "nextPageToken,files(id,name,size,mimeType)"),
+                            ("fields", fields),
                             ("pageSize", "1000"),
                             ("spaces", "drive"),
                         ]);
@@ -809,28 +886,23 @@ impl DriveBackend {
         }
     }
 
-    /// If a lost response ever left duplicates behind, every Mac picks the oldest one.
-    async fn find_child(&self, parent: &str, name: &str, folder: bool) -> Result<Option<String>> {
-        let all = self.find_children(parent, name, folder).await?;
-        Ok(all.into_iter().next())
-    }
-
-    /// The ids of everything called `name`, oldest first.
-    async fn find_children(&self, parent: &str, name: &str, folder: bool) -> Result<Vec<String>> {
-        let mut q = format!(
-            "name = '{}' and '{}' in parents and trashed = false",
-            q_escape(name),
-            q_escape(parent)
-        );
-        if folder {
-            q.push_str(&format!(" and mimeType = '{FOLDER_MIME}'"));
+    /// The ids of every file called `name`, oldest first. If a lost response ever left duplicates
+    /// behind, every Mac picks the oldest one.
+    async fn find_files(&self, name: &str) -> Result<Vec<String>> {
+        let folders = self.folders().await?;
+        let mut all = Vec::new();
+        for f in &folders {
+            let q = format!(
+                "name = '{}' and '{}' in parents and trashed = false",
+                q_escape(name),
+                q_escape(f)
+            );
+            all.extend(self.list_query(&q, "id,name,createdTime", OLDEST).await?);
         }
-        Ok(self
-            .list_query_ordered(&q, Some("createdTime"))
-            .await?
-            .into_iter()
-            .map(|f| f.id)
-            .collect())
+        if folders.len() > 1 {
+            all.sort_by(|a, b| a.created.cmp(&b.created));
+        }
+        Ok(all.into_iter().map(|f| f.id).collect())
     }
 
     /// Download a small object whole; `None` if it is far larger than one can be.
@@ -860,15 +932,12 @@ impl DriveBackend {
         Ok(resp.json::<Id>().await.map_err(map_reqwest)?.id)
     }
 
-    /// Find or create a folder. A create whose response was lost may still have succeeded, so
-    /// after a transient failure look again before creating another one.
-    async fn ensure_folder(&self, parent: &str, name: &str) -> Result<String> {
+    /// Make the LockTight folder at the top of My Drive. One whose response was lost may still
+    /// have been made, so after a transient failure look before making another one.
+    async fn make_folder(&self) -> Result<String> {
         let mut backoff = super::Backoff::default();
         loop {
-            if let Some(id) = self.find_child(parent, name, true).await? {
-                return Ok(id);
-            }
-            match self.create_folder(parent, name).await {
+            match self.create_folder("root", &self.folder).await {
                 Ok(id) => {
                     super::mark_online();
                     return Ok(id);
@@ -878,41 +947,95 @@ impl DriveBackend {
                     None => return Err(e),
                 },
             }
+            if let Some(f) = self.made_folders().await?.first() {
+                return Ok(f.id.clone());
+            }
         }
     }
 
-    fn save_layout(&self, l: &Layout) {
+    /// The folders with the name of the LockTight folder, oldest first, that are not in the trash.
+    /// `drive.file` shows only those that LockTight made, wherever the owner has moved them.
+    async fn made_folders(&self) -> Result<Vec<FileEntry>> {
+        let mut all = self.all_folders().await?;
+        all.retain(|f| f.name == self.folder);
+        Ok(all)
+    }
+
+    async fn all_folders(&self) -> Result<Vec<FileEntry>> {
+        let q = format!("mimeType = '{FOLDER_MIME}' and trashed = false");
+        self.list_query(&q, "id,name", OLDEST).await
+    }
+
+    fn remembered(&self) -> Option<String> {
+        Layout::read(self.layout_cache.as_ref()?).app_root
+    }
+
+    fn remember(&self, id: &str) {
         if let Some(p) = &self.layout_cache
-            && let Ok(b) = serde_json::to_vec(l)
+            && self.remembered().as_deref() != Some(id)
         {
-            let _ = std::fs::write(p, b);
+            Layout {
+                app_root: Some(id.to_string()),
+                ..Layout::read(p)
+            }
+            .save(p);
         }
     }
 
-    /// The id of the LockTight folder. It is found by name among the folders LockTight itself
-    /// created (`drive.file` hides everything else), wherever the user has moved it in their Drive;
-    /// if there is none, it is created at the top of My Drive.
+    /// The folders in use. A vault's folder is the one that its settings file is in, whatever name
+    /// and place the owner gave it. It may not be the one that this Mac used last: there are two
+    /// if one came back from the trash after another was made. What this Mac remembers is not
+    /// trusted either: the folder may be deleted, or in the trash, where nothing may be stored.
+    async fn look_up(&self) -> Result<Folders> {
+        let all = self.all_folders().await?;
+        let wanted = self.wanted.lock().unwrap().clone();
+        let mut ids: Vec<String> = Vec::new();
+        let only = all.len() == 1 && all[0].name == self.folder;
+        if let Some(name) = wanted.as_ref().filter(|_| !only && !all.is_empty()) {
+            let q = format!("name = '{}' and trashed = false", q_escape(name));
+            for f in self.list_query(&q, "id,name,parents", OLDEST).await? {
+                for p in f.parents {
+                    if all.iter().any(|a| a.id == p) && !ids.contains(&p) {
+                        ids.push(p);
+                    }
+                }
+            }
+        }
+        let sure = wanted.is_none() || only || !ids.is_empty();
+        let known = self.remembered();
+        let known = (all.iter().find(|f| Some(&f.id) == known.as_ref()))
+            .or_else(|| all.iter().find(|f| f.name == self.folder));
+        if let Some(k) = known {
+            self.remember(&k.id);
+            if !ids.contains(&k.id) {
+                ids.push(k.id.clone());
+            }
+        } else if let Some(f) = ids.first() {
+            self.remember(f);
+        }
+        Ok(Folders { ids, sure })
+    }
+
+    async fn folders(&self) -> Result<Vec<String>> {
+        let mut f = self.folders.lock().await;
+        if f.ids.is_empty() {
+            *f = self.look_up().await?;
+        }
+        Ok(f.ids.clone())
+    }
+
+    /// The folder for new files. If there is none, it is made.
     async fn app_folder(&self) -> Result<String> {
-        let mut l = self.layout.lock().await;
-        if let Some(id) = &l.app_root {
+        let mut f = self.folders.lock().await;
+        if f.ids.is_empty() {
+            *f = self.look_up().await?;
+        }
+        if let Some(id) = f.ids.first() {
             return Ok(id.clone());
         }
-        let q = format!(
-            "name = '{}' and mimeType = '{FOLDER_MIME}' and trashed = false",
-            q_escape(&self.folder)
-        );
-        let found = self
-            .list_query_ordered(&q, Some("createdTime"))
-            .await?
-            .into_iter()
-            .next()
-            .map(|f| f.id);
-        let id = match found {
-            Some(id) => id,
-            None => self.ensure_folder("root", &self.folder).await?,
-        };
-        l.app_root = Some(id.clone());
-        self.save_layout(&l);
+        let id = self.make_folder().await?;
+        self.remember(&id);
+        f.ids = vec![id.clone()];
         Ok(id)
     }
 
@@ -951,10 +1074,6 @@ impl DriveBackend {
         Ok(session)
     }
 
-    pub fn load_layout_cache(path: &Path) -> bool {
-        path.exists()
-    }
-
     /// A stable id of the signed-in Google account (its permission id, not its address), so
     /// test tools can tell two accounts apart without handling the address.
     pub async fn account_id(&self) -> Result<Option<String>> {
@@ -966,15 +1085,20 @@ impl DriveBackend {
         Ok(v["user"]["permissionId"].as_str().map(str::to_string))
     }
 
-    /// Whether the signed-in account has the LockTight folder this Mac used last (its id is in
-    /// `layout_cache`). `None` when this Mac has not used one yet. A different Google account
-    /// answers that there is no such file.
-    pub async fn has_known_folder(&self, layout_cache: &Path) -> Result<Option<bool>> {
-        let known = std::fs::read(layout_cache)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Layout>(&b).ok())
-            .and_then(|l| l.app_root);
-        let Some(id) = known else { return Ok(None) };
+    /// Whether this is the Google account that this Mac used last, which `layout_cache` tells.
+    /// `None` when this Mac has used none yet.
+    pub async fn is_known_account(&self, layout_cache: &Path) -> Result<Option<bool>> {
+        let known = Layout::read(layout_cache);
+        if let Some(then) = known.account
+            && let Some(now) = self.account_id().await?
+        {
+            return Ok(Some(then == now));
+        }
+        // From before the account was kept. Another one answers that there is no such folder, and
+        // so does the same one after the folder was deleted for good.
+        let Some(id) = known.app_root else {
+            return Ok(None);
+        };
         let url = self.api(&format!("/drive/v3/files/{id}"));
         match self.send(|c| c.get(&url).query(&[("fields", "id")])).await {
             Ok(_) => Ok(Some(true)),
@@ -983,22 +1107,39 @@ impl DriveBackend {
         }
     }
 
+    /// Keep which account this is. What this Mac remembers of another one goes.
+    pub async fn remember_account(&self, layout_cache: &Path) -> Result<()> {
+        let mut l = match self.is_known_account(layout_cache).await? {
+            Some(false) => Layout::default(),
+            _ => Layout::read(layout_cache),
+        };
+        let now = self.account_id().await?;
+        if now.is_some() && now != l.account {
+            l.account = now;
+            l.save(layout_cache);
+        }
+        Ok(())
+    }
+
     /// Folders inside the LockTight folder. The current layout never makes subfolders, so every
     /// folder found here was made by LockTight's pre-release layout (`vault-<id>/blobs/..`).
     /// `drive.file` hides folders the user made themselves, so those are never listed.
     pub async fn leftover_folders(&self) -> Result<Vec<LeftoverFolder>> {
-        let root = self.app_folder().await?;
-        let q = format!(
-            "'{}' in parents and trashed = false and mimeType = '{FOLDER_MIME}'",
-            q_escape(&root)
-        );
+        let mut inside = Vec::new();
+        for root in self.folders().await? {
+            let q = format!(
+                "'{}' in parents and trashed = false and mimeType = '{FOLDER_MIME}'",
+                q_escape(&root)
+            );
+            inside.extend(self.list_query(&q, PLAIN, None).await?);
+        }
         let mut out = Vec::new();
-        for f in self.list_query(&q).await? {
+        for f in inside {
             let (mut files, mut bytes) = (0u64, 0u64);
             let mut stack = vec![f.id.clone()];
             while let Some(dir) = stack.pop() {
                 let q = format!("'{}' in parents and trashed = false", q_escape(&dir));
-                for e in self.list_query(&q).await? {
+                for e in self.list_query(&q, PLAIN, None).await? {
                     if e.mime_type.as_deref() == Some(FOLDER_MIME) {
                         stack.push(e.id);
                     } else {
@@ -1033,25 +1174,31 @@ pub struct LeftoverFolder {
     pub bytes: u64,
 }
 
+/// How many new access tokens a request asks for while Google rejects them.
+const NEW_TOKENS: u32 = 4;
+
 async fn send_authed(
     http: &reqwest::Client,
     tokens: &TokenProvider,
     mk: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response> {
-    for attempt in 0..2 {
+    let mut rejected = 0;
+    loop {
         let token = tokens.access_token().await?;
         let req = mk(http).bearer_auth(&token).build().map_err(map_reqwest)?;
         // The token goes only to the Drive API's own origin (no redirects are followed).
         tokens.endpoints.authorize(req.url())?;
         let sent = tokens.pace.wait(pace::units(&req)).await;
         let resp = http.execute(req).await.map_err(map_reqwest)?;
-        if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
-            tokens.invalidate();
+        if resp.status() == StatusCode::UNAUTHORIZED && rejected < NEW_TOKENS {
+            tokens.invalidate(&token);
+            // Tokens expire, so the first time is normal and needs no pause.
+            tokio::time::sleep(Duration::from_millis(500) * rejected).await;
+            rejected += 1;
             continue;
         }
         return classify(resp, &tokens.pace, sent).await;
     }
-    Err(Error::Auth("Google rejected the access token twice".into()))
 }
 
 #[async_trait]
@@ -1064,12 +1211,19 @@ impl Backend for DriveBackend {
         self.app_folder().await.map(|_| ())
     }
 
+    fn lists_lag(&self) -> bool {
+        true
+    }
+
+    fn look_for(&self, name: &str) {
+        *self.wanted.lock().unwrap() = Some(name.to_string());
+    }
+
     async fn put_named(&self, kind: ObjectKind, name: &str, data: Bytes) -> Result<String> {
-        let folder = self.app_folder().await?;
-        if let Some(id) = self.find_child(&folder, name, false).await? {
+        let sha = Sha256::digest(&data).into();
+        for id in self.find_files(name).await? {
             let url = self.api(&format!("/upload/drive/v3/files/{id}"));
-            let sha = Sha256::digest(&data).into();
-            retry(&self.retry, "update file", || async {
+            let put = retry(&self.retry, "update file", || async {
                 let resp = self
                     .send(|c| {
                         c.patch(&url)
@@ -1079,13 +1233,19 @@ impl Backend for DriveBackend {
                     })
                     .await?;
                 // The file keeps its id, so one that arrived wrong is simply written again.
-                Stored::read(resp, &self.http, &self.tokens)
-                    .await?
+                let stored = Stored::read(resp, &self.http, &self.tokens).await?;
+                stored
                     .is(data.len() as u64, &sha)
-                    .map_err(Error::Transient)
+                    .map_err(Error::Transient)?;
+                Ok(!stored.trashed)
             })
-            .await?;
-            return Ok(id);
+            .await;
+            match put {
+                Ok(true) => return Ok(id),
+                // The list can still have a file that was removed a moment ago.
+                Ok(false) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.create_named(kind, name, data).await
     }
@@ -1114,48 +1274,67 @@ impl Backend for DriveBackend {
                     tracing::warn!("sending {name} again: {why}");
                     restarts += 1;
                 }
+                // It may have arrived all the same. Whoever tries again looks for that first.
+                Err(Error::UploadLost(why)) => return Err(Error::Transient(why)),
                 r => return r,
             }
         }
     }
 
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
-        let folder = self.app_folder().await?;
-        let Some(id) = self.find_child(&folder, name, false).await? else {
-            return Ok(None);
-        };
-        let Some(data) = self.download_small(kind, &id).await? else {
-            return Err(Error::Integrity(format!(
-                "a LockTight file on Drive is far larger than it can be ({name})"
-            )));
-        };
-        Ok(Some(data))
+        for id in self.find_files(name).await? {
+            match self.download_small(kind, &id).await {
+                Ok(Some(data)) => return Ok(Some(data)),
+                Ok(None) => {
+                    return Err(Error::Integrity(format!(
+                        "a LockTight file on Drive is far larger than it can be ({name})"
+                    )));
+                }
+                // As in `put_named`.
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
     }
 
     async fn get_copies(&self, kind: ObjectKind, name: &str) -> Result<Vec<(String, Bytes)>> {
-        let folder = self.app_folder().await?;
         let mut out = Vec::new();
-        for id in self.find_children(&folder, name, false).await? {
-            let data = self.download_small(kind, &id).await?.unwrap_or_default();
-            out.push((id, data));
+        for id in self.find_files(name).await? {
+            match self.download_small(kind, &id).await {
+                Ok(data) => out.push((id, data.unwrap_or_default())),
+                // As in `put_named`.
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(out)
     }
 
     async fn list(&self) -> Result<Vec<ObjectInfo>> {
-        let folder = self.app_folder().await?;
-        let q = format!(
-            "'{}' in parents and trashed = false and mimeType != '{FOLDER_MIME}'",
-            q_escape(&folder)
-        );
-        Ok(self
-            .list_query(&q)
-            .await?
+        let folders = {
+            let mut f = self.folders.lock().await;
+            // The folder that is wanted may have come back from the trash.
+            if f.ids.is_empty() || !f.sure {
+                *f = self.look_up().await?;
+            }
+            f.ids.clone()
+        };
+        let mut out = Vec::new();
+        for folder in folders {
+            let q = format!(
+                "'{}' in parents and trashed = false and mimeType != '{FOLDER_MIME}'",
+                q_escape(&folder)
+            );
+            out.extend(self.list_query(&q, PLAIN, None).await?);
+        }
+        Ok(out
             .into_iter()
             .map(|f| ObjectInfo {
                 size: f.size.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
                 id: f.id,
                 name: f.name,
+                sha256: f.sha256.map(|s| s.to_ascii_lowercase()),
             })
             .collect())
     }
@@ -1206,6 +1385,10 @@ impl Backend for DriveBackend {
     }
 
     /// Trashing a folder trashes everything in it.
+    fn about_trash(&self) -> String {
+        "Google Drive empties its trash after 30 days.".into()
+    }
+
     async fn trash(&self, id: &str) -> Result<()> {
         let url = self.api(&format!("/drive/v3/files/{id}"));
         let body = serde_json::json!({"trashed": true});
@@ -1275,6 +1458,8 @@ struct Stored {
     size: Option<String>,
     /// Of the bytes that Google has. Its documentation says "if available".
     sha256_checksum: Option<String>,
+    #[serde(default)]
+    trashed: bool,
 }
 
 impl Stored {
@@ -1333,6 +1518,7 @@ struct DriveUpload {
     /// The checksum of the first `hashed` bytes, as they were handed in.
     sha: Sha256,
     hashed: u64,
+    retry: RetryPolicy,
 }
 
 impl DriveUpload {
@@ -1349,6 +1535,12 @@ impl DriveUpload {
             file_id: None,
             sha: Sha256::new(),
             hashed: 0,
+            // The connection was there a moment ago.
+            retry: RetryPolicy {
+                offline_patience: Duration::ZERO,
+                wait_for_sign_in: false,
+                ..b.retry
+            },
         }
     }
 
@@ -1393,9 +1585,12 @@ impl DriveUpload {
             "{}/drive/v3/files/{}",
             self.tokens.endpoints.api_base, stored.id
         );
-        let gone = send_authed(&self.http, &self.tokens, |c| c.delete(&url)).await;
-        if let Err(e) = gone {
-            tracing::warn!("a damaged upload stays until the next Clean Up: {e}");
+        let gone = retry(&self.retry, "remove a damaged upload", || {
+            send_authed(&self.http, &self.tokens, |c| c.delete(&url))
+        });
+        match gone.await {
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => tracing::warn!("a damaged upload stays until the next Clean Up: {e}"),
         }
         Err(Error::UploadDamaged(why))
     }
@@ -1496,6 +1691,27 @@ impl BlobUpload for DriveUpload {
         }
         let session = self.session.clone();
         let _ = self.http.delete(&session).send().await;
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    /// Only a missing sign-in means "signed out". After a wrong click in the window of the
+    /// Keychain it is still there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sign_in_that_macos_keeps_back_is_not_missing() {
+        let refused = |code| from_keychain(Err(security_framework::base::Error::from_code(code)));
+        assert!(matches!(refused(-25300), Ok(None)));
+        // Deny, the window closed, nobody there to ask, no keychain.
+        for code in [-25293, -128, -25308, -25307] {
+            let r = refused(code);
+            assert!(matches!(&r, Err(Error::SignInKept(_))), "{code}: {r:?}");
+        }
+        let there = from_keychain(Ok(b"token".to_vec())).unwrap();
+        assert_eq!(there.as_deref(), Some("token"));
     }
 }
 
@@ -1613,6 +1829,7 @@ mod connection_tests {
             file_id: None,
             sha: Sha256::new(),
             hashed: 0,
+            retry: RetryPolicy::fast(),
         }
     }
 
@@ -1765,9 +1982,10 @@ mod connection_tests {
         assert!(up.needs_query);
     }
 
-    /// A setup step was skipped: the owner gets the step, and not Google's raw answer.
+    /// A setup step was skipped, or a limit of Google's is reached: the owner gets what to do, and
+    /// not Google's raw answer.
     #[tokio::test]
-    async fn a_drive_api_that_is_off_says_what_to_do() {
+    async fn refusals_with_a_way_out_say_what_to_do() {
         let answer = |reason: &str| {
             let body = format!(
                 r#"{{"error":{{"code":403,"message":"Google Drive API has not been used in project 1 before or it is disabled.","errors":[{{"reason":"{reason}"}}]}}}}"#
@@ -1776,13 +1994,33 @@ mod connection_tests {
             reqwest::Response::from(r)
         };
         let now = tokio::time::Instant::now();
-        let e = classify(answer("accessNotConfigured"), &Pace::new(), now).await;
+        let e = classify(answer("accessNotConfigured"), &Pace::new(1), now).await;
         let e = e.unwrap_err();
         assert!(matches!(e, Error::ApiOff), "{e:?}");
         assert!(!e.is_transient(), "waiting does not help");
         assert!(e.to_string().contains("library/drive.googleapis.com"));
-        let e = classify(answer("insufficientPermissions"), &Pace::new(), now).await;
+        let e = classify(answer("insufficientPermissions"), &Pace::new(1), now).await;
         assert!(matches!(e, Err(Error::Backend(_))));
+        let refused = async |reason| {
+            let e = classify(answer(reason), &Pace::new(1), now).await;
+            let e = e.unwrap_err();
+            assert!(!e.to_string().contains(reason), "{e}");
+            assert!(!e.is_about_the_object(), "{e:?}");
+            e
+        };
+        let e = refused("dailyLimitExceeded").await;
+        assert!(matches!(e, Error::DailyLimit), "{e:?}");
+        assert!(e.is_out_of_reach() && !e.is_transient());
+        let e = refused("userRateLimitExceeded").await;
+        assert!(e.is_transient() && e.to_string().contains("750 GB"), "{e}");
+        for full in [
+            "storageQuotaExceeded",
+            "numChildrenInNonRootLimitExceeded",
+            "activeItemCreationLimitExceeded",
+        ] {
+            let e = refused(full).await;
+            assert!(matches!(e, Error::NoRoom(_)), "{e:?}");
+        }
     }
 
     /// The network goes away without a word (Wi-Fi change, sleep). Requests share the HTTP/2

@@ -20,13 +20,33 @@ use crate::stage::{Attached, HELD_CONFLICT, Kind, Row};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, CatalogOp, NodeRow};
 use locktight_core::preflight::{ChangeSet, FileChange, LeftOut, MetaChange, Overwrite, Rename};
+use locktight_core::spelling::fold;
 use locktight_core::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// (key, version, final vault path or `None` if deleted).
-pub type Covered = (u64, u64, Option<String>);
+/// Something that a commit finishes, as it was when the commit was made.
+#[derive(Clone, Debug)]
+pub struct Covered {
+    pub key: u64,
+    pub version: u64,
+    /// The last write to its contents, if they go with it.
+    pub write_no: Option<u64>,
+    /// Where it is in the vault afterwards, if it is not deleted.
+    pub path: Option<String>,
+}
+
+impl Covered {
+    fn new(r: &Row, path: Option<String>) -> Covered {
+        Covered {
+            key: r.key,
+            version: r.version,
+            write_no: None,
+            path,
+        }
+    }
+}
 
 /// A file that changed this recently may still be being saved.
 pub const QUIET: Duration = Duration::from_secs(30);
@@ -68,7 +88,7 @@ pub struct Prepared {
     pub ops: Vec<CatalogOp>,
     /// Staged files and symlinks to upload: (key, final vault path).
     pub puts: Vec<(u64, String)>,
-    /// Rows that this commit finishes: (key, version, final path or None if deleted).
+    /// Rows that this commit finishes.
     pub covered: Vec<Covered>,
     /// Finder tags and other extended attributes of the files to upload.
     pub tags: HashMap<u64, Attrs>,
@@ -210,7 +230,7 @@ impl<'a> Places<'a> {
             if let Some(n) = st.vault_item_at(r)? {
                 p.there.insert(r.key, n);
             } else if let Some(d) = st.ov.get(r.parent).and_then(|d| p.one_with(d))
-                && let Some(n) = st.cat.child(d as i64, &r.name)?
+                && let Some(n) = st.cat.child_alike(d as i64, &r.name)?
                 && n.node_id as u64 != r.key
             {
                 p.inside.insert(r.key, n);
@@ -237,7 +257,7 @@ impl<'a> Places<'a> {
             true => r.parent,
             false => self.one_with(self.st.ov.get(r.parent)?)?,
         };
-        let n = self.st.cat.child(around as i64, &r.name).ok()??;
+        let n = self.st.cat.child_alike(around as i64, &r.name).ok()??;
         let key = n.node_id as u64;
         (n.is_dir() && self.st.ov.get(key).is_some_and(|x| x.deleted)).then_some(key)
     }
@@ -261,18 +281,18 @@ impl<'a> Places<'a> {
             let mut at = *k;
             while let Some(v) = self.st.view(at)
                 && let Some(p) = v.parent()
-                && places.insert((p, v.name().to_string()))
+                && places.insert((p, fold(v.name())))
             {
                 at = p;
             }
-            let path = self.st.path_of(*k).unwrap_or_default();
+            let path = fold(&self.st.path_of(*k).unwrap_or_default());
             for (i, _) in path.match_indices('/').skip(1) {
                 paths.insert(path[..i].to_string());
             }
             paths.insert(path);
             // It stays where the vault has it, and so do the folders around it there.
             if *k < OVERLAY_BASE {
-                let path = self.st.cat.path_of(*k as i64).unwrap_or_default();
+                let path = fold(&self.st.cat.path_of(*k as i64).unwrap_or_default());
                 for (i, _) in path.match_indices('/').skip(1) {
                     paths.insert(path[..i].to_string());
                 }
@@ -280,9 +300,8 @@ impl<'a> Places<'a> {
         }
         for r in self.rows.iter().filter(|r| r.deleted && r.is_base()) {
             // What it would replace stays.
-            if places.contains(&(r.parent, r.name.clone()))
-                || paths.contains(&self.st.cat.path_of(r.key as i64).unwrap_or_default())
-            {
+            let path = self.st.cat.path_of(r.key as i64).unwrap_or_default();
+            if places.contains(&(r.parent, fold(&r.name))) || paths.contains(&fold(&path)) {
                 out.kept.insert(r.key);
             }
         }
@@ -452,11 +471,12 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
                     if let Some(n) = existing.filter(|n| !n.is_dir()) {
                         give_way(st, n, &moved_or_listed, &mut deletes, &mut changes)?;
                     }
-                    covered.push((r.key, r.version, Some(fin.clone())));
+                    covered.push(Covered::new(r, Some(fin.clone())));
                     placed.push((
                         depth(&fin),
                         CatalogOp::Mkdir {
                             path: fin.clone(),
+                            mode: r.mode & 0o7777,
                             mtime: r.mtime.0,
                         },
                     ));
@@ -487,7 +507,10 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
                     }
                     bind.contents(st, r, &mut stamps)?;
                     puts.push((r.key, fin.clone()));
-                    covered.push((r.key, r.version, Some(fin)));
+                    covered.push(Covered {
+                        write_no: Some(st.ov.write_no(r.key)),
+                        ..Covered::new(r, Some(fin))
+                    });
                 }
             }
             continue;
@@ -508,7 +531,7 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
             // its row left, it would hide what is held in there.
             let one = |x: &Row| !out.rows.contains(&x.key) && places.one_with(x) == Some(r.key);
             if node.is_dir() && rows.iter().any(one) {
-                covered.push((r.key, r.version, None));
+                covered.push(Covered::new(r, None));
                 continue;
             }
             changes.notes.push(format!(
@@ -527,7 +550,7 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
         }
         let Some(fin) = fin.filter(|_| !local) else {
             give_way(st, &node, &moved_or_listed, &mut deletes, &mut changes)?;
-            covered.push((r.key, r.version, None));
+            covered.push(Covered::new(r, None));
             continue;
         };
         let moved = Some(r.parent as i64) != node.parent_id || r.name != node.name;
@@ -582,7 +605,10 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
                 });
             }
         }
-        covered.push((r.key, r.version, Some(fin)));
+        covered.push(Covered {
+            write_no: r.staged.then(|| st.ov.write_no(r.key)),
+            ..Covered::new(r, Some(fin))
+        });
     }
     if !with_them.is_empty() {
         changes.notes.push(format!(
@@ -762,17 +788,19 @@ pub fn finish(
     // Resolve each covered item's new node in the new catalog; shallow paths first so folders
     // are re-keyed before their contents.
     let mut resolved = Vec::new();
-    for (key, version, fin) in covered {
-        let node = match fin {
+    for c in covered {
+        let node = match &c.path {
             Some(f) => cat.resolve(f)?.map(|n| n.node_id),
             None => None,
         };
-        let d = fin.as_deref().map(depth).unwrap_or(0);
-        resolved.push((d, *key, *version, node));
+        let d = c.path.as_deref().map(depth).unwrap_or(0);
+        resolved.push((d, c, node));
     }
     resolved.sort_by_key(|r| r.0);
     st.set_catalog(cat, false)?;
-    for (_, key, version, node) in resolved {
+    for (_, c, node) in resolved {
+        let Covered { key, version, .. } = *c;
+        let contents_sent = published && c.write_no == Some(st.ov.write_no(key));
         // Tags removed while the commit ran stay removed on the item's new node.
         if let Some(n) = node
             && n as u64 != key
@@ -808,6 +836,17 @@ pub fn finish(
                 st.ov.remove(key, false)?;
                 st.ov.reparent(key, n as u64)?;
                 st.note_uid(n as u64)?;
+                st.alias(n as u64, ino)?;
+                dropped_fds.push(key);
+            }
+            (Some(c), Some(n)) if contents_sent && c.staged && !c.deleted => {
+                // Only its name, place or date changed meanwhile. The vault has the contents.
+                st.ov.remove(key, false)?;
+                st.put(Row {
+                    key: n as u64,
+                    staged: false,
+                    ..c
+                })?;
                 st.alias(n as u64, ino)?;
                 dropped_fds.push(key);
             }

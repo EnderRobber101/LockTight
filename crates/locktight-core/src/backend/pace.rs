@@ -23,7 +23,11 @@ const MAX_PAUSE: Duration = Duration::from_secs(64);
 /// `Retry-After` is followed up to this; an upload gives up after 180 s without progress.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
-pub(super) struct Pace(Mutex<State>);
+pub(super) struct Pace {
+    /// How many times faster than with Google. More than 1 only for a test's own server.
+    times: u32,
+    state: Mutex<State>,
+}
 
 struct State {
     units: f64,
@@ -50,24 +54,28 @@ pub(super) fn units(req: &Request) -> f64 {
 }
 
 impl Pace {
-    pub(super) fn new() -> Pace {
+    pub(super) fn new(times: u32) -> Pace {
         let now = Instant::now();
-        Pace(Mutex::new(State {
-            units: BURST,
-            at: now,
-            resume: now,
-            paused_at: None,
-            strikes: 0,
-        }))
+        Pace {
+            times,
+            state: Mutex::new(State {
+                units: BURST,
+                at: now,
+                resume: now,
+                paused_at: None,
+                strikes: 0,
+            }),
+        }
     }
 
     /// Wait until a request of `cost` units may be sent. Returns when that was.
     pub(super) async fn wait(&self, cost: f64) -> Instant {
         loop {
             let wait = {
-                let mut s = self.0.lock().unwrap();
+                let mut s = self.state.lock().unwrap();
                 let now = Instant::now();
-                s.units = (s.units + (now - s.at).as_secs_f64() * RATE).min(BURST);
+                let rate = RATE * self.times as f64;
+                s.units = (s.units + (now - s.at).as_secs_f64() * rate).min(BURST);
                 s.at = now;
                 if now < s.resume {
                     s.resume - now
@@ -76,7 +84,7 @@ impl Pace {
                     return now;
                 } else {
                     // At least a millisecond: a rounding error must not turn into a busy loop.
-                    Duration::from_secs_f64((cost - s.units) / RATE).max(Duration::from_millis(1))
+                    Duration::from_secs_f64((cost - s.units) / rate).max(Duration::from_millis(1))
                 }
             };
             tokio::time::sleep(wait).await;
@@ -85,7 +93,7 @@ impl Pace {
 
     /// Google answered "rate limit" to a request sent at `sent`.
     pub(super) fn limited(&self, sent: Instant, retry_after: Option<Duration>) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
         // Requests that were already on their way when the pause began are the same warning.
         if s.paused_at.is_some_and(|p| sent < p) {
             return;
@@ -97,6 +105,7 @@ impl Pace {
             Some(r) => r.min(MAX_RETRY_AFTER).max(pause.min(MAX_PAUSE)),
             None => pause.min(MAX_PAUSE),
         };
+        let pause = pause / self.times;
         s.strikes += 1;
         s.paused_at = Some(now);
         s.resume = now + pause;
@@ -105,7 +114,7 @@ impl Pace {
 
     /// A request sent at `sent` was answered.
     pub(super) fn accepted(&self, sent: Instant) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
         if s.strikes > 0 && s.paused_at.is_some_and(|p| sent > p) {
             s.strikes = 0;
             s.paused_at = None;
@@ -136,7 +145,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn never_more_than_the_budget_in_any_minute() {
-        let p = Pace::new();
+        let p = Pace::new(1);
         let start = Instant::now();
         let mut sent = Vec::new();
         while start.elapsed() < Duration::from_secs(200) {
@@ -155,7 +164,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_warning_pauses_everything_and_longer_each_time() {
-        let p = Pace::new();
+        let p = Pace::new(1);
         let sent: Vec<Instant> = [p.wait(5.0).await, p.wait(5.0).await].into();
         tokio::time::advance(Duration::from_millis(10)).await;
         let mut last = Duration::ZERO;

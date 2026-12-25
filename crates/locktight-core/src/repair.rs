@@ -14,17 +14,18 @@
 //! needed for manual recovery. More damage than parity covers is reported with the files it
 //! affects, and nothing about those stripes changes.
 
-use crate::backend::{finish_with_retry, retry, upload_chunk_with_retry};
+use crate::backend::{NewObject, SealedNow, read_around, read_if_good, retry, send_object};
 use crate::catalog::*;
 use crate::check::BlobDamage;
 use crate::consts::{BLOB_HEADER_LEN, FRAME_CIPHERTEXT};
 use crate::control_files::ControlProblem;
 use crate::error::{Error, Result};
-use crate::format::{BlobBuilder, BlobHeader, UploadChunk, blob_name, decrypt_frames};
+use crate::format::{BlobBytes, BlobHeader, blob_name, decrypt_frames};
 use crate::local_blob::LocalBlob;
-use crate::parity::{Need, ParityIdx, mask_xor, parity_key, plan_rebuild, rebuild};
+use crate::parity::{Need, ParityIdx, Rebuild, mask_xor, parity_key, plan_rebuild};
 use crate::preflight::{BlobChange, ChangeSet, fmt_bytes};
 use crate::reader::{BlobLoc, ReadFile, VerifySink, read_files};
+use crate::stripes::ObjectFile;
 use crate::vault::Vault;
 use bytes::Bytes;
 use sha2::{Digest, Sha512};
@@ -133,16 +134,8 @@ pub(crate) fn journal_exists(vault_dir: &std::path::Path) -> bool {
 }
 
 impl RepairJournal {
-    fn load(dir: &std::path::Path) -> Result<Option<RepairJournal>> {
-        match std::fs::read(dir.join(JOURNAL)) {
-            Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     fn save(&self, dir: &std::path::Path) -> Result<()> {
-        crate::home::write_atomic(&dir.join(JOURNAL), &serde_json::to_vec_pretty(self)?)
+        crate::home::save(&dir.join(JOURNAL), self)
     }
 
     fn remove(dir: &std::path::Path) -> Result<()> {
@@ -184,7 +177,7 @@ pub(crate) fn files_in_blob(c: &Catalog, id: &[u8; 16]) -> Result<Vec<String>> {
 }
 
 impl Vault {
-    fn repair_dir(&self) -> PathBuf {
+    pub(crate) fn repair_dir(&self) -> PathBuf {
         self.dir.join("repair")
     }
 
@@ -197,17 +190,17 @@ impl Vault {
         let _awake = crate::power::stay_awake();
         let g = self.geometry;
         let size = g.blob_size;
-        let c = &self.catalog;
         // What storage holds right now: name -> [(id, size)].
-        let mut listing: HashMap<String, Vec<(String, u64)>> = HashMap::new();
-        for o in retry(&self.settings.retry, "list folder", || self.backend.list()).await? {
-            listing.entry(o.name).or_default().push((o.id, o.size));
+        let there = self.list_stored(true).await?;
+        let c = &self.catalog;
+        let _one_moment = c.one_moment()?;
+        let mut listing: HashMap<&str, Vec<(&str, u64)>> = HashMap::new();
+        for o in &there.objects {
+            listing.entry(&o.name).or_default().push((&o.id, o.size));
         }
         let present = |name: &str, id: &str| {
-            listing
-                .get(name)
-                .map(|v| v.iter().any(|(i, s)| i == id && *s == size))
-                .unwrap_or(false)
+            let v = listing.get(name);
+            v.is_some_and(|v| v.contains(&(id, size))) || there.is_newer(id)
         };
         // Damage: from the listing, then from the last check.
         let mut blob_damage: BTreeMap<[u8; 16], BlobDamage> = BTreeMap::new();
@@ -231,7 +224,15 @@ impl Vault {
             }
         }
         if let Some(rep) = self.last_check_report() {
+            // An interrupted repair may have replaced some of them.
+            let mended = match crate::home::load(&self.dir.join(JOURNAL)) {
+                Ok(j) => self.mended_blobs(&j)?,
+                Err(_) => Vec::new(),
+            };
             for d in rep.damaged_blobs {
+                if mended.contains(&d.blob) {
+                    continue;
+                }
                 let Some(id) = hex::decode(&d.blob)
                     .ok()
                     .and_then(|b| <[u8; 16]>::try_from(b).ok())
@@ -285,7 +286,7 @@ impl Vault {
                     whole,
                     ranges: merge(ranges),
                 });
-            } else if row.state == BlobState::ActiveTail && self.tail_plaintext_for(id).is_some() {
+            } else if self.tail_plaintext_for(id).is_some() {
                 tail = Some(*id);
             } else {
                 unrepairable.push(Unrepairable {
@@ -514,6 +515,8 @@ impl Vault {
             Ok::<_, Error>(rep)
         }
         .await;
+        // Whole blobs, which would stay on the disk after a repair that failed.
+        let _ = std::fs::remove_dir_all(self.repair_dir());
         let rel = self.release().await;
         let rep = r?;
         rel?;
@@ -555,17 +558,19 @@ impl Vault {
             };
             let (blobs, parity) = match self.rebuild_stripe(sr, &dir).await {
                 Ok(x) => x,
-                Err(e) => {
+                Err(e) if e.is_about_the_object() => {
                     failed.extend(fail(format!("rebuild failed: {e}"), self)?);
                     continue;
                 }
+                // The connection or the room on this Mac's disk, for example.
+                Err(e) => return Err(e),
             };
             self.progress.set_phase("verifying");
             let mut ok = Vec::new();
             let mut err = None;
             for (id, path) in &blobs {
-                match verify_stage(&self.keys, g, id, path) {
-                    Ok(pt) => ok.push((*id, path.clone(), pt)),
+                match LocalBlob::sealed(path, self.keys.clone(), g, *id) {
+                    Ok(b) => ok.push((*id, path.clone(), b)),
                     Err(e) => {
                         err = Some(e);
                         break;
@@ -582,15 +587,15 @@ impl Vault {
                 )?);
                 continue;
             }
-            for (id, path, pt) in ok {
-                locals.insert(id, Arc::new(LocalBlob::Memory(pt)));
+            for (id, path, b) in ok {
+                locals.insert(id, Arc::new(b));
                 good_blobs.push((id, path));
             }
             rebuilt_parity.extend(parity);
         }
         let tail_pt = plan
             .tail
-            .and_then(|t| self.tail_plaintext_for(&t).map(|pt| (t, pt)));
+            .and_then(|t| self.tail_plaintext_for(&t).map(|pt| (t, Bytes::from(pt))));
         if let Some((t, pt)) = &tail_pt {
             locals.insert(*t, Arc::new(LocalBlob::Memory(pt.clone())));
         }
@@ -614,7 +619,7 @@ impl Vault {
                 });
             }
         }
-        let files_verified = files.len();
+        let mut files_verified = files.len();
         if !files.is_empty() {
             let mut ctx = self.read_ctx(None)?;
             let mut map: HashMap<[u8; 16], BlobLoc> = (*ctx.blobs).clone();
@@ -625,11 +630,15 @@ impl Vault {
             }
             ctx.blobs = Arc::new(map);
             let sink = read_files(&ctx, files, VerifySink::default()).await?;
-            if !sink.bad.is_empty() || !sink.unhashed.is_empty() {
+            // A file can have data in another damaged blob, too. That is not about these.
+            let (ours, others): (Vec<_>, Vec<_>) = (sink.unreadable.iter())
+                .partition(|(_, d)| locals.contains_key(&d.blob) || d.blob == [0; 16]);
+            files_verified -= others.len();
+            let wrong = sink.bad.len() + sink.unhashed.len() + ours.len();
+            if wrong > 0 {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(Error::Integrity(format!(
-                    "{} file(s) do not match their SHA-512 after the rebuild; nothing was changed",
-                    sink.bad.len() + sink.unhashed.len()
+                    "{wrong} file(s) do not match their SHA-512 after the rebuild; nothing was changed"
                 )));
             }
         }
@@ -678,10 +687,8 @@ impl Vault {
             let mut new_blob_ids: Vec<([u8; 16], String)> = Vec::new();
             for (i, (id, src)) in to_upload.iter().enumerate() {
                 self.progress.set_phase("uploading");
-                let (fid, sha) = match src {
-                    Upload::File(p) => self.upload_stage(id, p).await?,
-                    Upload::Plain(pt) => self.upload_plain_blob(id, pt).await?,
-                };
+                let beside = &journal.blobs[i].old_ids;
+                let (fid, sha) = self.upload_rebuilt(id, beside, src).await?;
                 journal.blobs[i].new_id = Some(fid.clone());
                 journal.save(&self.dir)?;
                 self.progress.set_phase("reading back");
@@ -691,7 +698,7 @@ impl Vault {
             let mut new_parity: Vec<ParityRow> = Vec::new();
             for (j, (sid, idx, path)) in rebuilt_parity.iter().enumerate() {
                 self.progress.set_phase("uploading");
-                let (oid, fid, sha) = self.upload_parity_stage(path).await?;
+                let (oid, fid, sha) = self.upload_parity_file(path).await?;
                 journal.parity[j].new_id = Some(fid.clone());
                 journal.save(&self.dir)?;
                 self.progress.set_phase("reading back");
@@ -803,9 +810,14 @@ impl Vault {
                 let mut off = 0;
                 while off < size {
                     let len = step.min(size - off);
-                    let b = retry(&self.settings.retry, "download damaged blob", || {
-                        self.backend.read_range(&fid, off, len)
-                    })
+                    let (b, _) = read_around(
+                        &self.backend,
+                        &self.settings.retry,
+                        "download damaged blob",
+                        &fid,
+                        (off, len),
+                        FRAME_CIPHERTEXT,
+                    )
                     .await?;
                     f.write_all_at(&b, off)?;
                     off += len;
@@ -820,11 +832,9 @@ impl Vault {
             pstages.push((sr.stripe_id, *i, path));
         }
         let erased: Vec<usize> = sr.data.iter().map(|d| d.pos).collect();
-        let want_p = sr.parity.contains(&ParityIdx::P);
-        let want_q = sr.parity.contains(&ParityIdx::Q);
         // Rebuilt parity is computed from the members, so they are checked frame by frame on the
         // way (frame-aligned slices); rebuilt data is checked afterwards as a whole blob.
-        let verify_members = want_p || want_q;
+        let verify_members = !sr.parity.is_empty();
         let per = (self.settings.slice_size / FRAME_CIPHERTEXT).max(1) as u64;
         let mut work: Vec<(u64, u64, Option<u64>)> = Vec::new();
         for &(r0, rlen) in &sr.ranges {
@@ -850,15 +860,22 @@ impl Vault {
         }
         for (off, len, frame0) in work {
             {
-                let mut present: Vec<(usize, Bytes)> = Vec::new();
+                let mut range = Rebuild::new(len as usize);
                 for &pos in &sr.need.data {
                     let fid = loc(pos)?;
-                    let b = retry(&self.settings.retry, "read group member", || {
-                        self.backend.read_range(&fid, off, len)
-                    })
-                    .await?;
+                    let bid = members.iter().find(|(p, _)| *p == pos).unwrap().1;
+                    let too = || {
+                        Error::Integrity(format!(
+                            "group member {} is damaged too; run `locktight check`",
+                            blob_name(&bid)
+                        ))
+                    };
+                    let policy = &self.settings.retry;
+                    let what = "read group member";
+                    let b = read_if_good(&self.backend, policy, what, &fid, (off, len))
+                        .await?
+                        .map_err(|_| too())?;
                     if verify_members {
-                        let bid = members.iter().find(|(p, _)| *p == pos).unwrap().1;
                         let ok = match frame0 {
                             None if off == 0 => BlobHeader::decode(&self.keys, &b)
                                 .map(|h| h.blob_id == bid)
@@ -867,23 +884,26 @@ impl Vault {
                             None => true,
                         };
                         if !ok {
-                            return Err(Error::Integrity(format!(
-                                "group member {} is damaged too; run `locktight check`",
-                                blob_name(&bid)
-                            )));
+                            return Err(too());
                         }
                     }
-                    present.push((pos, b));
+                    range.add(pos, &b)?;
                 }
                 let read_parity = |i: ParityIdx| {
                     let row = prow(i);
                     async move {
                         let row =
                             row.ok_or_else(|| Error::Integrity("parity row missing".into()))?;
-                        let b = retry(&self.settings.retry, "read parity", || {
-                            self.backend.read_range(&row.drive_file_id, off, len)
-                        })
-                        .await?;
+                        let policy = &self.settings.retry;
+                        let id = &row.drive_file_id;
+                        let b = read_if_good(&self.backend, policy, "read parity", id, (off, len))
+                            .await?
+                            .map_err(|_| {
+                                Error::Integrity(format!(
+                                    "parity {} of its group is damaged too; run `locktight check`",
+                                    i.letter()
+                                ))
+                            })?;
                         let mut v = b.to_vec();
                         mask_xor(&parity_key(&self.keys, &row.object_id), off, &mut v);
                         Ok::<Vec<u8>, Error>(v)
@@ -899,17 +919,7 @@ impl Vault {
                 } else {
                     None
                 };
-                let pres: Vec<(usize, &[u8])> =
-                    present.iter().map(|(i, b)| (*i, b.as_ref())).collect();
-                let (data, np, nq) = rebuild(
-                    len as usize,
-                    &pres,
-                    &erased,
-                    p.as_deref(),
-                    q.as_deref(),
-                    want_p,
-                    want_q,
-                )?;
+                let (data, np, nq) = range.finish(&erased, p.as_deref(), q.as_deref())?;
                 for ((_, path), bytes) in stages.iter().zip(data.iter()) {
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -917,13 +927,10 @@ impl Vault {
                         .write_all_at(bytes, off)?;
                 }
                 for (_, i, path) in &pstages {
-                    let bytes = if *i == ParityIdx::P { &np } else { &nq };
-                    if let Some(b) = bytes {
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(path)?
-                            .write_all_at(b, off)?;
-                    }
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)?
+                        .write_all_at(if *i == ParityIdx::P { &np } else { &nq }, off)?;
                 }
                 crate::progress::Progress::add(
                     &self.progress.bytes_downloaded,
@@ -934,61 +941,39 @@ impl Vault {
         Ok((stages, pstages))
     }
 
-    async fn upload_stage(
+    /// Upload a rebuilt blob next to the copies that are there (`beside`). Returns its storage id
+    /// and the SHA-512 of the stored bytes.
+    async fn upload_rebuilt(
         &self,
         id: &[u8; 16],
-        path: &std::path::Path,
+        beside: &[String],
+        from: &Upload,
     ) -> Result<(String, [u8; 64])> {
-        let size = self.geometry.blob_size;
-        let policy = self.settings.retry;
-        let mut up = retry(&policy, "begin upload", || {
-            self.backend.begin_blob(id, size)
-        })
-        .await?;
-        let f = std::fs::File::open(path)?;
-        let step = self.settings.upload_chunk as u64;
-        let mut off = 0;
-        let mut h = Sha512::new();
-        while off < size {
-            let len = step.min(size - off) as usize;
-            let mut buf = vec![0u8; len];
-            f.read_exact_at(&mut buf, off)?;
-            h.update(&buf);
-            let chunk = UploadChunk {
-                offset: off,
-                last: off + len as u64 == size,
-                data: Bytes::from(buf),
-            };
-            if let Err(e) = upload_chunk_with_retry(&policy, &mut up, &chunk).await {
-                up.abort().await;
-                return Err(e);
+        let object = NewObject {
+            id,
+            total: self.geometry.blob_size,
+            chunk: self.settings.upload_chunk,
+            beside,
+        };
+        let policy = &self.settings.retry;
+        match from {
+            Upload::File(path) => {
+                let mut f = ObjectFile {
+                    file: std::fs::File::open(path)?,
+                    mask: None,
+                    sha512: Sha512::new(),
+                };
+                let fid = send_object(&self.backend, policy, object, &self.progress, &mut f);
+                Ok((fid.await?, f.sha512.finalize().into()))
             }
-            off += len as u64;
-        }
-        let fid = finish_with_retry(&policy, &mut up).await?;
-        Ok((fid, h.finalize().into()))
-    }
-
-    async fn upload_plain_blob(&self, id: &[u8; 16], pt: &[u8]) -> Result<(String, [u8; 64])> {
-        let mut b =
-            BlobBuilder::with_id(&self.keys, self.geometry, self.settings.upload_chunk, *id);
-        b.append(pt);
-        let (chunks, _) = b.finish();
-        let policy = self.settings.retry;
-        let mut up = retry(&policy, "begin upload", || {
-            self.backend.begin_blob(id, self.geometry.blob_size)
-        })
-        .await?;
-        let mut h = Sha512::new();
-        for c in &chunks {
-            h.update(&c.data);
-            if let Err(e) = upload_chunk_with_retry(&policy, &mut up, c).await {
-                up.abort().await;
-                return Err(e);
+            Upload::Plain(pt) => {
+                let blob = Arc::new(BlobBytes::new(&self.keys, self.geometry, *id, pt.clone()));
+                let sha = blob.sha512(object.chunk);
+                let mut blob = SealedNow(blob);
+                let fid = send_object(&self.backend, policy, object, &self.progress, &mut blob);
+                Ok((fid.await?, sha))
             }
         }
-        let fid = finish_with_retry(&policy, &mut up).await?;
-        Ok((fid, h.finalize().into()))
     }
 
     /// Read an uploaded object back in full and compare it with what was sent.
@@ -1030,16 +1015,36 @@ impl Vault {
     }
 
     /// Delete uploads the journal recorded that the catalog does not use, and drop the journal.
+    /// If that is not possible now, the journal stays, and the next repair begins with this.
     async fn undo_journal_uploads(&self, j: &RepairJournal) -> Result<()> {
         for (new, used) in self.journal_uses(j)? {
-            if !used {
-                let _ = retry(&self.settings.retry, "remove an unused upload", || {
-                    self.backend.delete(&new)
-                })
-                .await;
+            if used {
+                continue;
+            }
+            let gone = retry(&self.settings.retry, "remove an unused upload", || {
+                self.backend.delete(&new)
+            });
+            match gone.await {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
         }
         RepairJournal::remove(&self.dir)
+    }
+
+    /// The blobs (hex ids) that the catalog has the journal's replacement for.
+    fn mended_blobs(&self, j: &RepairJournal) -> Result<Vec<String>> {
+        let uses: std::collections::HashSet<String> = self
+            .journal_uses(j)?
+            .into_iter()
+            .filter_map(|(new, used)| used.then_some(new))
+            .collect();
+        let mended = |b: &&JournalBlob| b.new_id.as_ref().is_some_and(|n| uses.contains(n));
+        Ok(j.blobs
+            .iter()
+            .filter(mended)
+            .map(|b| b.blob_id.clone())
+            .collect())
     }
 
     /// Every replacement the journal recorded, and whether the catalog uses it.
@@ -1069,10 +1074,17 @@ impl Vault {
         Ok(out)
     }
 
-    /// Move the copies the repair replaced to the trash, then drop the journal.
+    /// Move the copies the repair replaced to the trash, then drop the journal. What the catalog
+    /// uses is never one of them: in a folder on a disk, a replacement has the name, and so the
+    /// id, of the copy it replaces.
     async fn retire_journal(&self, j: &RepairJournal) -> Result<()> {
-        let keep: std::collections::HashSet<String> =
-            self.journal_uses(j)?.into_iter().map(|(n, _)| n).collect();
+        let blobs = self.catalog.blobs()?.into_iter().map(|b| b.drive_file_id);
+        let parity = self
+            .catalog
+            .all_parity()?
+            .into_iter()
+            .map(|r| r.drive_file_id);
+        let keep: std::collections::HashSet<String> = blobs.chain(parity).collect();
         let mut old: Vec<String> = j.blobs.iter().flat_map(|b| b.old_ids.clone()).collect();
         old.extend(j.parity.iter().filter_map(|p| p.old_id.clone()));
         for o in old.into_iter().filter(|o| !keep.contains(o)) {
@@ -1093,80 +1105,42 @@ impl Vault {
     /// After an interruption: finish a repair whose replacements the catalog uses (publish if
     /// needed, then retire the old copies), or remove replacements it does not use.
     pub(crate) async fn settle_repair_journal(&mut self) -> Result<Option<&'static str>> {
-        let Some(j) = RepairJournal::load(&self.dir)? else {
+        if !journal_exists(&self.dir) {
             return Ok(None);
+        }
+        let j: RepairJournal = match crate::home::load(&self.dir.join(JOURNAL)) {
+            Ok(j) => j,
+            Err(why) => {
+                // The catalog says what the vault uses, so only what is left over is unknown.
+                tracing::warn!("the record of the interrupted repair: {why}");
+                self.notes.push(
+                    "This Mac's record of a repair that was cut off was damaged. Your files are \
+                     not affected. Clean Up finds what that repair left on storage."
+                        .into(),
+                );
+                RepairJournal::remove(&self.dir)?;
+                return Ok(Some("dropped"));
+            }
         };
         let uses = self.journal_uses(&j)?;
-        if !uses.is_empty() && uses.iter().all(|(_, used)| *used) {
+        let mended = self.mended_blobs(&j)?;
+        let done = if uses.len() == j.blobs.len() + j.parity.len() && uses.iter().all(|u| u.1) {
             if self.version() > self.state.uploaded_version {
                 self.upload_snapshot().await?;
             }
             self.confirm_published(self.version()).await?;
             self.retire_journal(&j).await?;
-            Ok(Some("finished"))
+            "finished"
         } else {
             self.undo_journal_uploads(&j).await?;
-            Ok(Some("undone"))
-        }
-    }
-
-    async fn upload_parity_stage(
-        &self,
-        path: &std::path::Path,
-    ) -> Result<([u8; 16], String, [u8; 64])> {
-        let id = self.keys.names().new_parity_id();
-        let key = parity_key(&self.keys, &id);
-        let size = self.geometry.blob_size;
-        let policy = self.settings.retry;
-        let mut up = retry(&policy, "begin parity upload", || {
-            self.backend.begin_blob(&id, size)
-        })
-        .await?;
-        let f = std::fs::File::open(path)?;
-        let mut h = Sha512::new();
-        let step = self.settings.upload_chunk as u64;
-        let mut off = 0;
-        while off < size {
-            let len = step.min(size - off) as usize;
-            let mut buf = vec![0u8; len];
-            f.read_exact_at(&mut buf, off)?;
-            mask_xor(&key, off, &mut buf);
-            h.update(&buf);
-            let chunk = UploadChunk {
-                offset: off,
-                last: off + len as u64 == size,
-                data: Bytes::from(buf),
-            };
-            if let Err(e) = upload_chunk_with_retry(&policy, &mut up, &chunk).await {
-                up.abort().await;
-                return Err(e);
-            }
-            off += len as u64;
-        }
-        let fid = finish_with_retry(&policy, &mut up).await?;
-        Ok((id, fid, h.finalize().into()))
+            "undone"
+        };
+        self.clear_check_damage(&mended, &[])?;
+        Ok(Some(done))
     }
 }
 
 enum Upload {
     File(PathBuf),
-    Plain(Vec<u8>),
-}
-
-/// Check a rebuilt blob's header and every frame; return its plaintext (the written capacity).
-fn verify_stage(
-    keys: &crate::crypto::VaultKeys,
-    g: crate::format::Geometry,
-    id: &[u8; 16],
-    path: &std::path::Path,
-) -> Result<Vec<u8>> {
-    let ct = std::fs::read(path)?;
-    if ct.len() as u64 != g.blob_size {
-        return Err(Error::Integrity("rebuilt blob has the wrong size".into()));
-    }
-    let h = BlobHeader::decode(keys, &ct[..BLOB_HEADER_LEN])?;
-    if h.blob_id != *id {
-        return Err(Error::Integrity("rebuilt blob names another blob".into()));
-    }
-    decrypt_frames(keys, g, id, 0, &ct[BLOB_HEADER_LEN..])
+    Plain(Bytes),
 }

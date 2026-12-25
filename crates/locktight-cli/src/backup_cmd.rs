@@ -1,8 +1,8 @@
 //! `locktight backup …`: encrypted backups of folders on this Mac (plan §12, Phase 5).
 
 use crate::{
-    Cli, ask_secret, confirm, fmt_bytes, interactive, make_backend, parse_size, secret, settings,
-    with_progress,
+    Cli, ask_secret, can_ask, confirm, fmt_bytes, interactive, make_backend, parse_size, secret,
+    settings, with_progress,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
@@ -56,7 +56,7 @@ enum BackupCmd {
         /// Don't skip caches, node_modules, .DS_Store and the like
         #[arg(long)]
         no_default_excludes: bool,
-        /// Protect the key file with a passphrase too (asked for, or KEY_PASSPHRASE)
+        /// Protect the key file with a passphrase too (asked for, or LOCKTIGHT_KEY_PASSPHRASE)
         #[arg(long)]
         with_passphrase: bool,
         /// Save the key even if that folder is synced to iCloud, Google Drive or Dropbox
@@ -158,8 +158,8 @@ enum BackupCmd {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Move this backup's files on its target to the trash (Google Drive keeps them 30 days) and
-    /// stop backing up. Vaults, other backups and your own files are not touched
+    /// Move this backup's files on its target to the trash (Google Drive keeps them 30 days; on a
+    /// disk it is the folder LockTight/Trash, until you delete it) and stop backing up. Vaults, other backups and your own files are not touched
     Delete {
         #[arg(short = 'y', long)]
         yes: bool,
@@ -201,9 +201,11 @@ fn read_key(path: &Path) -> Result<BackupKey> {
         )
     };
     match BackupKey::parse(&text, None) {
-        Err(locktight_core::error::Error::BadRecoveryKit(m)) if m.contains("passphrase") => {
+        Err(e @ locktight_core::error::Error::KeyPassphraseNeeded) => {
             let pass = match secret("KEY_PASSPHRASE") {
                 Some(p) => p,
+                // The app learns from the exit code that it has to ask for it.
+                None if !can_ask() => return Err(e.into()),
                 None => ask_secret("Key file passphrase: ")?,
             };
             Ok(BackupKey::parse(&text, Some(pass.as_bytes()))?)
@@ -257,7 +259,7 @@ fn params(cli: &Cli) -> BackupParams {
 fn storage(cli: &Cli, home: &Home, spec: &BackendSpec) -> Result<DynBackend> {
     match spec {
         BackendSpec::Local { path } => {
-            let b: DynBackend = Arc::new(LocalBackend::for_backup(path));
+            let b: DynBackend = Arc::new(LocalBackend::new(path));
             #[cfg(feature = "test-tools")]
             let b = crate::test_tools::recorded(b);
             Ok(b)
@@ -498,13 +500,14 @@ fn print_old(old: &[OldBackup]) {
                 .unwrap_or_default(),
             o.why
         );
-        for e in &o.examples {
+        // Files that were deleted here do not keep it, so they are not a reason.
+        let holding = (o.only_there.unwrap_or(0).saturating_sub(o.deleted)) as usize;
+        let shown = holding.min(o.examples.len());
+        for e in &o.examples[..shown] {
             println!("  {e}");
         }
-        if let Some(n) = o.only_there.filter(|n| *n > o.examples.len() as u64)
-            && !o.examples.is_empty()
-        {
-            println!("  and {} more", n - o.examples.len() as u64);
+        if shown > 0 && holding > shown {
+            println!("  and {} more", holding - shown);
         }
     }
     if !old.is_empty() {
@@ -594,6 +597,18 @@ fn print_status(s: &StatusReport) {
                 }
             );
         }
+    }
+    if let Some(t) = s.unknown_until {
+        println!(
+            "NOT MADE BY THIS MAC: version(s) {}. This Mac was restored from an earlier state, or \
+             another Mac uses this backup too. They may have newer files than this Mac, and stay \
+             until {}.",
+            (s.unknown_versions.iter())
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            local_date(t)
+        );
     }
     print_old(&s.old_backups);
     if s.needs_key_check {
@@ -990,7 +1005,23 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                 overwrite: *overwrite,
                 partial: *partial,
             };
-            let rep = with_events(json, p, src.restore_with(sel, to, &opts)).await?;
+            let rep = with_events(json, p.clone(), src.restore_with(sel, to, &opts)).await;
+            let done = p.files_done.load(std::sync::atomic::Ordering::Relaxed);
+            let rep = match rep {
+                Err(e) if done > 0 => {
+                    let kept = if *overwrite {
+                        ""
+                    } else {
+                        ": files that are there already are kept"
+                    };
+                    return Err(anyhow::Error::from(e).context(format!(
+                        "the restore stopped after {done} files, which stay in {}. Restore again \
+                         to go on with the rest{kept}",
+                        to.display()
+                    )));
+                }
+                r => r?,
+            };
             if json {
                 println!("{}", serde_json::to_string(&rep)?);
             } else {
@@ -1066,6 +1097,7 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
             if old.is_empty() {
                 bail!("no backup made with an earlier key is kept");
             }
+            let about = b.about_trash();
             if !json {
                 for o in &old {
                     let dates: Vec<String> = (o.versions.iter())
@@ -1082,11 +1114,20 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                     );
                     match o.only_there {
                         Some(0) => println!("  The new backup has every file of it."),
-                        Some(n) => println!("  Files that are ONLY in this backup: {n}"),
+                        Some(n) => println!(
+                            "  Files that are ONLY in this backup: {n}{}",
+                            match o.deleted {
+                                0 => String::new(),
+                                d => format!(" ({d} of them deleted on this Mac)"),
+                            }
+                        ),
                         None => println!("  This Mac has no list of its files."),
                     }
                     for e in &o.examples {
                         println!("    {e}");
+                    }
+                    if let Some(v) = o.pinned {
+                        println!("  You pinned its version {v}.");
                     }
                 }
             }
@@ -1094,10 +1135,10 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                 if !interactive() {
                     bail!("pass --yes to move the old backup to the trash");
                 }
-                if !confirm(
-                    "Move it to the trash? Google Drive empties its trash after 30 days; after that \
-                     nobody can get these files back from it.",
-                )? {
+                if !confirm(&format!(
+                    "Move it to the trash? {about} After that nobody can get these files back \
+                     from it."
+                ))? {
                     return Ok(());
                 }
             }
@@ -1107,13 +1148,14 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                 println!("{}", serde_json::json!({ "files": r.old_files_trashed }));
             } else {
                 println!(
-                    "Moved {} file(s) of the old backup to the trash.",
+                    "Moved {} file(s) of the old backup to the trash. {about}",
                     r.old_files_trashed
                 );
             }
         }
         BackupCmd::Delete { yes } => {
             let b = open(cli, home, &args.set)?;
+            let about = b.about_trash();
             let set = b
                 .dir
                 .file_name()
@@ -1124,8 +1166,8 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                     bail!("pass --yes to delete the backup");
                 }
                 if !confirm(&format!(
-                    "Move every file of backup '{set}' to the trash and stop backing up? Google Drive \
-                     empties its trash after 30 days; after that the key file can't restore it."
+                    "Move every file of backup '{set}' to the trash and stop backing up? {about} \
+                     After that the key file can't restore it."
                 ))? {
                     return Ok(());
                 }
@@ -1136,7 +1178,7 @@ pub async fn run(cli: &Cli, home: &Home, args: &BackupArgs) -> Result<()> {
                 println!("{}", serde_json::to_string(&r)?);
             } else {
                 println!(
-                    "Moved {} file(s) ({}) of backup '{set}' to the trash. This Mac no longer backs it up.",
+                    "Moved {} file(s) ({}) of backup '{set}' to the trash. This Mac no longer backs it up. {about}",
                     r.files,
                     locktight_core::preflight::fmt_bytes(r.bytes)
                 );

@@ -93,7 +93,7 @@ impl Fx {
 
     /// Put everything back from the trash, and recover the vault as a new Mac would.
     fn recover(&self) -> Vec<String> {
-        for e in std::fs::read_dir(self.at("drive/LockTight/.trash")).unwrap() {
+        for e in std::fs::read_dir(self.at("drive/LockTight/Trash")).unwrap() {
             let e = e.unwrap();
             let to = self.at("drive/LockTight").join(e.file_name());
             std::fs::rename(e.path(), to).unwrap();
@@ -220,7 +220,11 @@ fn an_upload_that_did_not_finish_counts() {
     assert!(fx.run(&["ls", "/"]).status.success());
     let o = Command::new("/usr/bin/sqlite3")
         .arg(fx.vault().join("catalog.db"))
-        .arg("UPDATE meta SET value = '3' WHERE key = 'snapshot_version' AND value = '2'; SELECT changes();")
+        .arg(
+            "INSERT INTO snapshots (version, created_at, parent_version) VALUES (3, 0, 2); \
+             UPDATE meta SET value = '3' WHERE key = 'snapshot_version' AND value = '2'; \
+             SELECT changes();",
+        )
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "1");

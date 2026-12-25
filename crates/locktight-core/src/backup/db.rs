@@ -1,8 +1,12 @@
 //! The Mac's index of what each backup version holds (`index.db`). It lets a run upload only new
 //! or changed files and find which blobs are still needed, without ever downloading or opening
 //! a backup. It holds paths, sizes and SHA-512s, but no key that can decrypt anything.
+//!
+//! Each version goes on from this record, and the Mac cannot open a version to compare. So the
+//! record has a checksum and a second copy (see [`checked_db`]).
 
 use crate::attrs::Attrs;
+use crate::checked_db;
 use crate::error::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -121,6 +125,17 @@ CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, version INTEGER NOT NULL
     ino INTEGER NOT NULL, ctime_ns INTEGER NOT NULL);
 ";
 
+const TABLES: &checked_db::Tables = &[
+    ("runs", "run"),
+    ("blobs", "name"),
+    ("pieces", "id"),
+    ("versions", "version"),
+    ("files", "version, path"),
+    ("about", "version"),
+    ("seen", "path"),
+    ("meta", "key"),
+];
+
 /// Where a version's files came from, and what could not be read for it. A version made by an older
 /// LockTight has no such record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -146,30 +161,91 @@ pub struct RunCommit {
 
 impl IndexDb {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        // A new version is on the disk for certain before anything older is deleted from the
-        // backup, also if the power fails in between.
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=1; PRAGMA checkpoint_fullfsync=1;",
-        )?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(IndexDb { conn })
+        let open = || {
+            let conn = Connection::open(path)?;
+            // A new version is on the disk for certain before anything older is deleted from the
+            // backup, also if the power fails in between.
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=1; PRAGMA checkpoint_fullfsync=1;",
+            )?;
+            checked_db::prepare(&conn, SCHEMA, TABLES)?;
+            Ok(IndexDb { conn })
+        };
+        checked_db::opened(path, open())
+    }
+
+    /// One that is not kept.
+    pub fn in_memory() -> Result<Self> {
+        IndexDb::open(Path::new(":memory:"))
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Whether this record is about the backup `id`, and can be read as far as the status shows it.
+    pub fn serves(&self, id: &str) -> bool {
+        let shown = || -> Result<()> {
+            if let Some(v) = self.versions()?.last() {
+                self.about(v.version)?;
+            }
+            self.blobs()?;
+            Ok(())
+        };
+        self.meta("backup_id")
+            .is_ok_and(|of| of.as_deref() == Some(id))
+            && shown().is_ok()
     }
 
     /// Make sure that this record is about the backup `id`. It is not if the power failed right
     /// after a new key was saved: then the record is still the earlier key's.
     pub fn belongs_to(&mut self, id: &str) -> Result<()> {
-        let of: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = 'backup_id'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        match of {
+        match self.meta("backup_id")? {
             Some(of) if of == id => Ok(()),
             Some(_) => self.begin(id),
             None => self.name_it(id), // new, or made by an older LockTight
         }
+    }
+
+    // ------------------------------------------------------------------------------- checksum
+
+    /// What is wrong with this record, if anything is. One without a checksum was cut off in the
+    /// middle of a run, or is from an older LockTight: then all of it must be readable at least.
+    pub fn damage(&self) -> Result<Option<String>> {
+        let read = || -> Result<Option<String>> {
+            if !checked_db::is_settled(&self.conn)? {
+                for v in self.versions()? {
+                    self.files(v.version)?;
+                    self.about(v.version)?;
+                }
+                self.pieces()?;
+                self.blobs()?;
+                self.run_envelopes()?;
+            }
+            Ok(None)
+        };
+        match checked_db::damage(&self.conn, TABLES)? {
+            None => checked_db::or_damage(read()),
+            found => Ok(found),
+        }
+    }
+
+    /// Is this record an earlier state than the one `copy` was made from?
+    pub fn is_behind(&self, copy: &Path) -> Result<bool> {
+        checked_db::is_behind(&self.conn, copy, TABLES)
+    }
+
+    /// Note that everything in it is as it should be, and keep a second copy in the file `copy`.
+    pub fn settle(&self, copy: &Path) -> Result<()> {
+        checked_db::settle(&self.conn, TABLES, copy)
+    }
+
+    /// The second copy at `path`, if all of it is as [`IndexDb::settle`] left it.
+    pub fn second_copy(path: &Path) -> Result<Option<Self>> {
+        Ok(checked_db::second_copy(path, TABLES)?.map(|conn| IndexDb { conn }))
     }
 
     /// Start over for the backup `id` (a new backup key, or an empty place): nothing recorded is
@@ -191,20 +267,7 @@ impl IndexDb {
 
     /// A copy of the whole record in a new file.
     pub fn copy_to(&self, path: &Path) -> Result<()> {
-        IndexDb::remove(path);
-        self.conn
-            .execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
-        std::fs::File::open(path)?.sync_all()?;
-        Ok(())
-    }
-
-    /// Delete a record's file and what SQLite keeps next to it.
-    pub fn remove(path: &Path) {
-        for end in ["", "-wal", "-shm"] {
-            let mut p = path.as_os_str().to_owned();
-            p.push(end);
-            let _ = std::fs::remove_file(p);
-        }
+        checked_db::copy_to(&self.conn, path)
     }
 
     pub fn about(&self, version: u64) -> Result<Option<About>> {

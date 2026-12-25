@@ -191,7 +191,7 @@ async fn restore(
 /// The files of the backup's folder itself, without its trash.
 fn stored(target: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut t = tree(&target.join("LockTight"));
-    t.retain(|k, _| !k.starts_with(".trash"));
+    t.retain(|k, _| !k.starts_with("Trash"));
     t
 }
 
@@ -395,6 +395,7 @@ async fn a4_settings_that_arrive_during_the_setup_are_not_replaced() {
 async fn a4_objects_made_at_once_are_all_kept() {
     let mac = Mac::new();
     let b = at(&mac.path("disk"));
+    b.prepare().await.unwrap();
     let made = futures_join(20, |i| {
         let b = b.clone();
         async move {
@@ -538,15 +539,18 @@ async fn a8_a_run_never_reads_the_backups_own_folder() {
     assert!(b.set_folders(vec![mac.docs.clone(), disk.clone()]).is_err());
 }
 
-/// LockTight's own index and clones are no part of a backup.
+/// LockTight's own files (file lists, caches, a backup's record and clones) are no part of a
+/// backup. A run says so if their folder itself was chosen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a8_the_work_folder_is_not_read() {
     let mac = Mac::new();
     let (mut b, key) = mac.init("main", &mac.path("disk")).await;
     b.set_folders(vec![mac.docs.clone(), mac.home.root.clone()])
         .unwrap();
-    b.run().await.unwrap();
-    b.run().await.unwrap();
+    for _ in 0..2 {
+        let rep = b.run().await.unwrap();
+        assert!(rep.warnings[0].contains("its own working files"), "{rep:?}");
+    }
     let out = mac.path("out");
     restore(
         &mac.path("disk"),
@@ -559,7 +563,7 @@ async fn a8_the_work_folder_is_not_read() {
     .await
     .unwrap();
     let names: Vec<String> = tree(&out).into_keys().collect();
-    assert_eq!(names, ["Docs/", "Docs/a.txt", "home/"]);
+    assert_eq!(names, ["Docs/", "Docs/a.txt"]);
 }
 
 /// A key file next to the backup, or inside a folder that is backed up, is accepted and named.
@@ -707,7 +711,10 @@ async fn a9_unchanged_files_are_not_uploaded_again() {
     // The index of an older version, which has no such notes, with an older LockTight's run on top.
     for old in ["DROP TABLE seen", "UPDATE seen SET version = version - 1"] {
         drop(b);
-        index_db(&mac, "main").execute_batch(old).unwrap();
+        // It has no checksum either.
+        index_db(&mac, "main")
+            .execute_batch(&format!("{old}; UPDATE kept SET sum = NULL"))
+            .unwrap();
         b = mac.open("main");
         let r = b.run().await.unwrap();
         nothing_stored(&r);
@@ -950,7 +957,7 @@ async fn a16_a_delete_covers_the_files_of_earlier_keys() {
         let r = b.delete_remote(&mac.home).await.unwrap();
         assert_eq!(r.files as usize, ours);
         assert_eq!(stored(&disk), before, "exactly this backup's files left");
-        assert_eq!(tree(&disk.join("LockTight/.trash")).len(), ours);
+        assert_eq!(tree(&disk.join("LockTight/Trash")).len(), ours);
         assert!(Source::open(at(&disk), &first).await.is_err());
         assert_eq!(versions(&disk, &neighbour).await, [1]);
         assert_eq!(backup::list_sets(&mac.home).unwrap(), ["neighbour"]);
@@ -980,7 +987,7 @@ async fn a16_an_interrupted_delete_is_finished_later() {
     let r = mac.open("main").delete_remote(&mac.home).await.unwrap();
     assert_eq!(r.files as usize, all, "counts both tries");
     assert!(stored(&disk).is_empty());
-    assert_eq!(tree(&disk.join("LockTight/.trash")).len(), all);
+    assert_eq!(tree(&disk.join("LockTight/Trash")).len(), all);
     assert!(Source::open(at(&disk), &key).await.is_err());
     assert!(backup::list_sets(&mac.home).unwrap().is_empty());
 }
@@ -1002,10 +1009,10 @@ async fn a16_the_report_counts_each_key() {
             (id, g.current, g.files, g.versions.clone())
         })
         .collect();
-    // Settings only; and settings, a blob of each run and two versions.
+    // Settings only; and settings, a blob and two versions.
     assert_eq!(
         parts,
-        [(second, true, 1, vec![]), (first, false, 5, vec![2, 1])]
+        [(second, true, 1, vec![]), (first, false, 4, vec![2, 1])]
     );
     assert_eq!(r.bytes, r.generations.iter().map(|g| g.bytes).sum::<u64>());
     assert!(r.notes.is_empty());
@@ -1301,14 +1308,16 @@ async fn a17_a_backup_can_be_started_again_on_purpose() {
 async fn a17_storage_for_a_backup_makes_no_folder_by_itself() {
     let mac = Mac::new();
     let disk = mac.path("disk");
-    let b = LocalBackend::for_backup(&disk);
+    let b = LocalBackend::new(&disk);
     let data = || bytes::Bytes::from_static(b"x");
     let kind = ObjectKind::Catalog;
     assert!(b.put_named(kind, "a", data()).await.is_err());
     assert!(b.create_named(kind, "a", data()).await.is_err());
     assert!(b.begin_blob(&[1; 16], 10).await.is_err());
     assert!(b.trash("a").await.is_err());
-    assert!(b.list().await.unwrap().is_empty());
+    assert!(b.delete("a").await.is_err());
+    let e = b.list().await.unwrap_err();
+    assert!(matches!(e, Error::StorageGone(_)), "{e}");
     assert!(!disk.exists());
     b.prepare().await.unwrap();
     b.put_named(kind, "a", data()).await.unwrap();
@@ -1453,6 +1462,7 @@ async fn a17_missing_settings_next_to_the_backup_are_repaired() {
 async fn a17_an_empty_drive_is_not_the_backups_place() {
     let mac = Mac::new();
     let (mine, other) = (mac.path("my-account"), mac.path("other-account"));
+    at(&other).prepare().await.unwrap();
     let (mut b, _) = Backup::init(
         &mac.home,
         "main",

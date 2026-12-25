@@ -229,12 +229,17 @@ async fn everything_that_is_only_here_is_listed() {
         .await
         .unwrap();
     drop(fs);
+    // What had no name is in a folder that is held back, too.
     let left = fx.unsent();
-    assert_eq!(left.items.len(), 2, "{:?}", lines(&left));
-    assert_eq!(left.items[0].what, What::Unnamed);
-    assert_eq!(left.items[1].path, "/lost.txt");
-    assert_eq!(left.items[1].what, What::New);
-    assert!(left.items[1].note.is_some());
+    assert_eq!(left.items.len(), 3, "{:?}", lines(&left));
+    let [folder, found, lost] = &left.items[..] else {
+        unreachable!()
+    };
+    assert!(folder.path.starts_with("/Recovered Files ") && folder.note.is_some());
+    assert_eq!((found.what, found.size), (What::New, 6));
+    assert_eq!(found.path, format!("{}/File 1", folder.path));
+    assert_eq!((lost.path.as_str(), lost.what), ("/lost.txt", What::New));
+    assert!(lost.note.is_some());
 }
 
 /// "I cannot tell" is never "nothing is waiting".

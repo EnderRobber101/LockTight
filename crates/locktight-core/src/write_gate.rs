@@ -28,36 +28,51 @@ impl WriteGate {
     /// Take the gate, or fail at once with [`Error::Busy`] if another process (or another
     /// handle in this process) holds it.
     pub fn try_acquire(vault_dir: &Path) -> Result<WriteGate> {
-        let path = vault_dir.join(Self::FILE);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
-        // SAFETY: flock on a file descriptor we own.
-        let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if r != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Err(Error::Busy(
-                    "the app, the Finder mount or a Terminal command".into(),
-                ));
-            }
-            return Err(Error::Io(e));
+        match try_lock(&vault_dir.join(Self::FILE))? {
+            Some(file) => Ok(WriteGate { _file: file }),
+            None => Err(Error::Busy(
+                "the app, the Finder mount or a Terminal command".into(),
+            )),
         }
-        Ok(WriteGate { _file: file })
     }
 
     /// Whether some process holds the gate right now (for status displays).
     pub fn is_held(vault_dir: &Path) -> bool {
-        match Self::try_acquire(vault_dir) {
-            Ok(_) => false,
-            Err(Error::Busy(_)) => true,
-            Err(_) => false,
+        matches!(lock_now(&vault_dir.join(Self::FILE)), Ok(None))
+    }
+}
+
+/// Lock the file `path` for as long as the result lives. `None`: somebody else has it.
+///
+/// A program that starts another one shares its open files with it for a moment, so a lock can
+/// outlast its holder by a little. That is waited for.
+pub(crate) fn try_lock(path: &Path) -> Result<Option<std::fs::File>> {
+    for _ in 0..5 {
+        if let Some(f) = lock_now(path)? {
+            return Ok(Some(f));
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    lock_now(path)
+}
+
+fn lock_now(path: &Path) -> Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    // SAFETY: flock on a file descriptor we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EWOULDBLOCK) => Ok(None),
+        _ => Err(e.into()),
     }
 }
 

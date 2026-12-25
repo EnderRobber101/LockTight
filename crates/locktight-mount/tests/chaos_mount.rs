@@ -9,6 +9,7 @@
 //!
 //! Reproduce a failure with:
 //!   CHAOS_SEED=<seed> CHAOS_OPS=<n> cargo test -p locktight-mount --test chaos_mount mount_seed_1 -- --nocapture
+//! and with `full_mac_1` for one in which another program fills this Mac's disk now and then.
 
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
@@ -34,6 +35,9 @@ use std::time::Duration;
 
 #[path = "../../locktight-core/tests/one_key/mod.rs"]
 mod one_key;
+#[path = "../../locktight-core/tests/small_disk/mod.rs"]
+mod small_disk;
+use small_disk::SmallDisk;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Node {
@@ -72,6 +76,7 @@ const NAMES: [&str; 9] = [
     "g h",
 ];
 const PW: &[u8] = b"chaos passphrase";
+const PLENTY: u64 = 20 << 30;
 
 fn n(s: &str) -> filename3 {
     s.as_bytes().to_vec().into()
@@ -114,6 +119,14 @@ async fn ino(fs: &MountFs, path: &str) -> Result<u64, nfsstat3> {
         i = fs.op_lookup(i, &n(p)).await?;
     }
     Ok(i)
+}
+
+/// An upload that ended without room on this Mac's disk is noted as soon as there is some.
+async fn note_last_upload(v: &mut Vault, fs: &MountFs) -> Result<(), Error> {
+    if fs.st.lock().unwrap().unnoted.is_some() {
+        refresh(v, fs, false).await?;
+    }
+    Ok(())
 }
 
 /// macOS asks again when it is told to wait.
@@ -228,9 +241,13 @@ fn uploaded(m: &Model) -> Model {
 struct Hand {
     rng: StdRng,
     model: Model,
-    /// Files with changes that no program has asked to be put on the disk yet (`COMMIT`).
+    /// Files with changes that no program has asked to be put on the disk yet (`COMMIT`), also
+    /// with one that was refused for lack of room.
     loose: BTreeSet<String>,
     log: Vec<String>,
+    /// This Mac's disk is nearly full, so anything can be refused for that.
+    tight: bool,
+    refused: u32,
 }
 
 impl Hand {
@@ -289,7 +306,12 @@ impl Hand {
         }
     }
 
-    fn answered(&mut self, what: String, ok: bool, r: Result<(), nfsstat3>) {
+    /// Says if it was done.
+    fn answered(&mut self, what: String, ok: bool, r: Result<(), nfsstat3>) -> bool {
+        if self.no_room(&r) {
+            self.log.push(format!("{what} (no room)"));
+            return false;
+        }
         self.log
             .push(format!("{what}{}", if ok { "" } else { " (refused)" }));
         if r.is_ok() != ok {
@@ -299,6 +321,36 @@ impl Hand {
                 self.said()
             );
         }
+        ok
+    }
+
+    fn no_room<T>(&mut self, r: &Result<T, nfsstat3>) -> bool {
+        let full = self.tight && matches!(r, Err(nfsstat3::NFS3ERR_NOSPC));
+        self.refused += full as u32;
+        full
+    }
+
+    /// A write was refused because the disk is full. A part of it may have been done: every byte
+    /// has to be the one from before or the new one.
+    async fn half_done(&mut self, fs: &MountFs, id: u64, path: &str, before: &[u8], new: &[u8]) {
+        let (now, end) = asking!(fs.op_read(id, 0, 4 << 20)).unwrap();
+        let at = |d: &[u8], i: usize| d.get(i).copied().unwrap_or(0);
+        let wrong = (0..now.len()).find(|&i| now[i] != at(before, i) && now[i] != at(new, i));
+        let lens = before.len().min(new.len())..=before.len().max(new.len());
+        if !end || wrong.is_some() || !lens.contains(&now.len()) {
+            panic!(
+                "{path} is wrong after a write that had no room: {} bytes, {} before, {} asked for, \
+                 the first wrong one at {wrong:?}\n{}",
+                now.len(),
+                before.len(),
+                new.len(),
+                self.said()
+            );
+        }
+        self.log
+            .push(format!("   no room, and {path} has {} bytes", now.len()));
+        self.model.insert(path.to_string(), Node::File(now));
+        self.loose.insert(path.to_string());
     }
 
     fn said(&self) -> String {
@@ -323,8 +375,10 @@ impl Hand {
         let r = asking!(fs.op_create(d, &n(name), Some(empty)));
         let what = format!("save {path} ({} bytes)", data.len());
         let id = r.as_ref().map(|x| x.0).unwrap_or(0);
-        self.answered(what, ok, r.map(|_| ()));
-        if !ok {
+        if !self.answered(what, ok, r.map(|_| ())) {
+            if ok && self.model.contains_key(&path) {
+                self.loose.insert(path);
+            }
             return;
         }
         // In pieces, in any order.
@@ -335,7 +389,11 @@ impl Hand {
         }
         for i in at {
             let to = (i + piece).min(data.len());
-            asking!(fs.op_write(id, i as u64, &data[i..to])).unwrap();
+            let r = asking!(fs.op_write(id, i as u64, &data[i..to]));
+            if self.no_room(&r) {
+                return self.half_done(fs, id, &path, &[], &data).await;
+            }
+            r.unwrap();
         }
         self.model.insert(path.clone(), Node::File(data));
         self.written(fs, id, path, 0.8).await;
@@ -353,6 +411,7 @@ impl Hand {
         let Some(Node::File(old)) = self.model.get_mut(&path) else {
             unreachable!()
         };
+        let before = old.clone();
         // Sometimes past the end: the gap is filled with zeros.
         let at = self.rng.random_range(0..=old.len() + 2000);
         if old.len() < at + data.len() {
@@ -362,7 +421,12 @@ impl Hand {
         let id = self.find(fs, &path).await;
         let r = asking!(fs.op_write(id, at as u64, &data));
         let what = format!("write {} bytes at {at} of {path}", data.len());
-        self.answered(what, true, r.map(|_| ()));
+        if !self.answered(what, true, r.map(|_| ())) {
+            let Some(Node::File(new)) = self.model.get(&path).cloned() else {
+                unreachable!()
+            };
+            return self.half_done(fs, id, &path, &before, &new).await;
+        }
         self.written(fs, id, path, 0.5).await;
     }
 
@@ -382,8 +446,15 @@ impl Hand {
 
     /// Most programs close a file after they wrote to it.
     async fn written(&mut self, fs: &MountFs, id: u64, path: String, closes: f64) {
-        if self.rng.random_bool(closes) {
-            asking!(fs.op_commit(id)).unwrap();
+        let mut closed = self.rng.random_bool(closes);
+        if closed {
+            let r = asking!(fs.op_commit(id));
+            closed = !self.no_room(&r);
+            if closed {
+                r.unwrap();
+            }
+        }
+        if closed {
             self.loose.remove(&path);
         } else {
             self.log.push(format!("   {path} is still open"));
@@ -403,6 +474,7 @@ impl Hand {
             1 => self.rng.random_range(0..=old.len()),
             _ => old.len() + self.rng.random_range(0..5000),
         };
+        let before = old.clone();
         old.resize(to, 0);
         let id = self.find(fs, &path).await;
         let size = sattr3 {
@@ -410,7 +482,11 @@ impl Hand {
             ..Default::default()
         };
         let r = asking!(fs.op_setattr(id, size));
-        self.answered(format!("make {path} {to} bytes long"), true, r.map(|_| ()));
+        if !self.answered(format!("make {path} {to} bytes long"), true, r.map(|_| ())) {
+            self.model.insert(path.clone(), Node::File(before));
+            self.loose.insert(path);
+            return;
+        }
         self.written(fs, id, path, 0.5).await;
     }
 
@@ -424,8 +500,7 @@ impl Hand {
         }
         let ok = !self.model.contains_key(&path);
         let r = asking!(fs.op_mkdir(d, &n(name)));
-        self.answered(format!("mkdir {path}"), ok, r.map(|_| ()));
-        if ok {
+        if self.answered(format!("mkdir {path}"), ok, r.map(|_| ())) {
             self.model.insert(path, Node::Dir);
         }
     }
@@ -440,8 +515,7 @@ impl Hand {
         let to = format!("to/{}", self.rng.random_range(0..1000));
         let ok = !self.model.contains_key(&path);
         let r = asking!(fs.op_symlink(d, &n(name), &to.as_bytes().to_vec().into()));
-        self.answered(format!("link {path}"), ok, r.map(|_| ()));
-        if ok {
+        if self.answered(format!("link {path}"), ok, r.map(|_| ())) {
             self.model.insert(path, Node::Link(to));
         }
     }
@@ -460,22 +534,25 @@ impl Hand {
                 .cloned()
                 .collect();
             for p in inside {
-                self.remove_one(fs, p).await;
+                if !self.remove_one(fs, p).await {
+                    return;
+                }
             }
         }
         self.remove_one(fs, path).await;
     }
 
-    async fn remove_one(&mut self, fs: &MountFs, path: String) {
+    async fn remove_one(&mut self, fs: &MountFs, path: String) -> bool {
         let (dir, name) = split(&path);
         let ok = self.children(&path) == 0;
         let d = self.find(fs, dir).await;
         let r = asking!(fs.op_remove(d, &n(name)));
-        self.answered(format!("remove {path}"), ok, r);
-        if ok {
+        let done = self.answered(format!("remove {path}"), ok, r);
+        if done {
             self.model.remove(&path);
             self.loose.remove(&path);
         }
+        done
     }
 
     async fn rename(&mut self, fs: &MountFs) {
@@ -503,8 +580,7 @@ impl Hand {
         let (td, tname) = split(&to);
         let (a, b) = (self.find(fs, fd).await, self.find(fs, td).await);
         let r = asking!(fs.op_rename(a, &n(fname), b, &n(tname)));
-        self.answered(format!("move {from} to {to}"), ok, r);
-        if ok && from != to {
+        if self.answered(format!("move {from} to {to}"), ok, r) && from != to {
             self.model.remove(&to);
             self.loose.remove(&to);
             self.moved(&from, Some(&to));
@@ -544,8 +620,11 @@ impl Hand {
 }
 
 struct World {
+    disk: Option<SmallDisk>,
     seed: u64,
     root: PathBuf,
+    /// The folder with LockTight's own files, and what has to be on the same disk.
+    near: PathBuf,
     home: Home,
     id: [u8; 16],
     faulty: Arc<FaultyBackend>,
@@ -562,13 +641,18 @@ struct World {
     uploads: u32,
     cut: u32,
     ended: u32,
+    damaged: usize,
     forgotten: u32,
+    lists: u32,
+    lost: u32,
 }
 
 impl World {
-    async fn new(seed: u64, root: &Path) -> World {
+    async fn new(seed: u64, root: &Path, tight: bool) -> World {
         let drive = root.join("drive");
-        let home = Home::new(root.join("home")).unwrap();
+        let disk = tight.then(|| SmallDisk::new(root, "small", 400));
+        let near = disk.as_ref().map_or(root, |d| d.path()).to_path_buf();
+        let home = Home::new(near.join("home")).unwrap();
         let id = new_vault_id();
         let local: DynBackend = Arc::new(LocalBackend::new(&drive));
         let faulty = Arc::new(FaultyBackend::new(local, 0.0, seed | 1));
@@ -588,8 +672,10 @@ impl World {
         vault.confirm_recovery_kit(&words.to_words()).await.unwrap();
         faulty.set_transient_rate(0.02);
         let mut w = World {
+            disk,
             seed,
             root: root.to_path_buf(),
+            near,
             home,
             id,
             faulty,
@@ -607,11 +693,16 @@ impl World {
                 model: Model::new(),
                 loose: BTreeSet::new(),
                 log: Vec::new(),
+                tight: false,
+                refused: 0,
             },
             uploads: 0,
             cut: 0,
             ended: 0,
+            damaged: 0,
             forgotten: 0,
+            lists: 0,
+            lost: 0,
         };
         w.show().await;
         w
@@ -626,6 +717,10 @@ impl World {
     }
 
     async fn show(&mut self) {
+        self.try_show().await.unwrap();
+    }
+
+    async fn try_show(&mut self) -> Result<(), Error> {
         let opts = MountOptions {
             mountpoint: self.root.join("unused"),
             ssd_cap: 1 << 30,
@@ -634,9 +729,14 @@ impl World {
             zip_folders: false,
             nobrowse: true,
         };
-        let fs = build_fs(self.vault.as_mut().unwrap(), &opts).await.unwrap();
+        let fs = build_fs(self.vault.as_mut().unwrap(), &opts).await?;
         fs.ask_about_writers(Arc::new(|| Ok(HashMap::new())));
+        if self.disk.is_some() {
+            // LockTight leaves 1 GiB of this Mac's disk alone, which is more than there is.
+            fs.pretend_free(Some(PLENTY));
+        }
         self.fs = Some(fs);
+        Ok(())
     }
 
     fn fail(&self, why: &str) -> ! {
@@ -692,9 +792,14 @@ impl World {
     }
 
     async fn end(&mut self, kept: Option<PathBuf>) {
+        self.end_and(kept, |_| ()).await;
+    }
+
+    /// `then` gets the vault's folder on this Mac when nobody has it open.
+    async fn end_and(&mut self, kept: Option<PathBuf>, then: impl FnOnce(&Path)) {
         let stage = self.stage();
         let kept = kept.unwrap_or_else(|| {
-            let kept = self.root.join("kept");
+            let kept = self.near.join("kept");
             let _ = std::fs::remove_dir_all(&kept);
             copy_dir(&stage, &kept);
             kept
@@ -703,14 +808,22 @@ impl World {
         self.vault = None;
         std::fs::remove_dir_all(&stage).unwrap();
         std::fs::rename(&kept, &stage).unwrap();
+        then(stage.parent().unwrap());
         self.vault = Some(
             Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings())
                 .await
                 .unwrap(),
         );
         self.show().await;
-        // Files that were not on the disk for good wait for the person, who looks at them and
-        // keeps them here. No other file may be held back.
+        self.look_at_what_is_held();
+    }
+
+    /// Files that were not on the disk for good wait for the person, who looks at them and keeps
+    /// them here. No other file may be held back. While the disk is full even that can be refused,
+    /// and then this says so.
+    fn look_at_what_is_held(&mut self) -> bool {
+        let tight = self.hand.tight;
+        let full = |r: &Result<(), Error>| tight && r.as_ref().is_err_and(|e| e.is_disk_full());
         let fs = self.fs();
         let held: Vec<(Option<String>, String)> = {
             let st = fs.st.lock().unwrap();
@@ -722,14 +835,97 @@ impl World {
         for (path, why) in held {
             match path {
                 Some(p) if self.hand.loose.contains(&p) => {
-                    fs.keep_incomplete(&p).unwrap();
+                    let r = fs.keep_incomplete(&p).map(drop);
+                    if full(&r) {
+                        self.hand.log.push(format!("   no room to keep {p}"));
+                        return false;
+                    }
+                    r.unwrap();
                     self.hand.log.push(format!("   kept {p}"));
                 }
                 p => self.fail(&format!("{p:?} is held back: {why}")),
             }
         }
-        fs.settle_all().unwrap();
-        self.hand.loose.clear();
+        match fs.settle_all() {
+            Ok(()) => self.hand.loose.clear(),
+            Err(e) if e.is_disk_full() => {}
+            Err(e) => self.fail(&format!("not on the disk for good: {e} ({e:?})")),
+        }
+        true
+    }
+
+    /// The same, and the list of what waits is damaged. It has a second copy.
+    async fn end_damaged(&mut self) {
+        let fs = self.fs();
+        fs.st.lock().unwrap().ov.make_durable().unwrap();
+        fs.keep_copy(true);
+        drop(fs);
+        let kept = self.near.join("kept");
+        let _ = std::fs::remove_dir_all(&kept);
+        copy_dir(&self.stage(), &kept);
+        let (list, journal) = (kept.join("stage.db"), kept.join("stage.db-wal"));
+        let how = self.hand.rng.random_range(0..5);
+        let mut hurt = |p: &Path| {
+            let mut b = std::fs::read(p).unwrap_or_default();
+            if b.is_empty() {
+                return;
+            }
+            let at = self.hand.rng.random_range(0..b.len());
+            match how {
+                0 => b.clear(),
+                1 => b.truncate(at),
+                2 => b[at..].iter_mut().take(4096).for_each(|x| *x = 0),
+                _ => b[at] ^= 1 << (at % 8),
+            }
+            std::fs::write(p, b).unwrap();
+        };
+        hurt(&list);
+        hurt(&journal);
+        self.hand.log.push(format!(
+            "   the process ended, and the list is damaged ({how})"
+        ));
+        self.end(Some(kept)).await;
+        let fs = self.fs();
+        let mut st = fs.st.lock().unwrap();
+        self.damaged += !st.ov.notes().is_empty() as usize;
+        st.ov.clear_notes().unwrap();
+    }
+
+    /// The same, and this Mac's copies of the vault's file list are damaged, one or all. Changes
+    /// that were uploaded with a version which only they had wait again.
+    async fn end_list_damaged(&mut self) {
+        let unfinished = !self.vault.as_ref().unwrap().is_published();
+        let from = self.hand.rng.random_range(0..3);
+        let files = &["snapshot.last", "snapshot.next", "catalog.db"][from..];
+        let how: Vec<u8> = files.iter().map(|_| self.hand.rng.random()).collect();
+        self.hand.log.push(format!(
+            "   the process ended, and {files:?} are damaged {how:?}, unfinished: {unfinished}"
+        ));
+        self.end_and(None, |dir| {
+            for (f, how) in files.iter().zip(how) {
+                let Ok(mut b) = std::fs::read(dir.join(f)) else {
+                    continue;
+                };
+                let at = b.len() * how as usize / 256;
+                match how % 4 {
+                    0 => b.clear(),
+                    1 => b.truncate(at),
+                    2 => b[at..].iter_mut().take(4096).for_each(|x| *x = 0),
+                    _ => b[at] ^= 1 << (at % 8),
+                }
+                std::fs::write(dir.join(f), b).unwrap();
+                if *f == "catalog.db" {
+                    let _ = std::fs::remove_file(dir.join("catalog.db-wal"));
+                    let _ = std::fs::remove_file(dir.join("catalog.db-shm"));
+                }
+            }
+        })
+        .await;
+        let fs = self.fs();
+        let mut st = fs.st.lock().unwrap();
+        self.lost += (unfinished && self.vault.as_ref().unwrap().is_published()) as u32;
+        self.lists += !st.ov.notes().is_empty() as u32;
+        st.ov.clear_notes().unwrap();
     }
 
     async fn check(&mut self) {
@@ -776,6 +972,8 @@ impl World {
             v.execute_resume(plan.token).await?;
             refresh(v, &fs, false).await?;
         }
+        // The app does this before it shows a preview.
+        note_last_upload(v, &fs).await?;
         let token = match by_hand {
             true => Some(preview(&fs)?.token),
             false => {
@@ -963,7 +1161,9 @@ impl World {
                 ));
                 self.cut += r.is_err() as u32;
                 self.faulty.set_crash_after(None);
-                if ended {
+                if ended && self.hand.rng.random_bool(0.3) {
+                    self.end_list_damaged().await;
+                } else if ended {
                     self.end(None).await;
                 }
             }
@@ -971,7 +1171,7 @@ impl World {
             4 => {
                 self.fs().settle_all().unwrap();
                 self.hand.loose.clear();
-                let kept = self.root.join("before");
+                let kept = self.near.join("before");
                 let _ = std::fs::remove_dir_all(&kept);
                 copy_dir(&self.stage(), &kept);
                 self.complete_upload().await;
@@ -998,6 +1198,8 @@ impl World {
                         model: Model::new(),
                         loose: BTreeSet::new(),
                         log: vec![],
+                        tight: false,
+                        refused: 0,
                     },
                 );
                 let more = hand.rng.random_range(1..25);
@@ -1033,31 +1235,198 @@ impl World {
     }
 }
 
-async fn run(seed: u64, steps: usize) {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut w = World::new(seed, tmp.path()).await;
-    for _ in 0..steps {
-        match w.hand.rng.random_range(0..100) {
-            0..88 => {
-                let fs = w.fs();
-                w.hand.act(&fs).await;
-            }
-            88..91 => {
-                w.hand.log.push("   the process ended".into());
-                w.end(None).await;
-                w.ended += 1;
-            }
-            91..94 => w.other_mac().await,
-            _ => w.upload_step().await,
+impl World {
+    /// Another program fills the disk with LockTight's own files for a while, up to 4 KiB to
+    /// 4 MiB. Work goes on all the same.
+    async fn full_disk(&mut self) {
+        let left = 1u64 << self.hand.rng.random_range(12..23);
+        self.disk.as_ref().unwrap().fill(left);
+        let said = format!("   another program leaves {} KiB on the disk", left >> 10);
+        self.hand.log.push(said);
+        self.hand.tight = true;
+        // LockTight sees it coming, or macOS says so in the middle of something.
+        if self.hand.rng.random_bool(0.2) {
+            self.hand.log.push("   LockTight knows it".into());
+            self.fs().pretend_free(None);
         }
-        w.check().await;
+        let mut closed = false;
+        for _ in 0..self.hand.rng.random_range(1..15) {
+            // Nobody knows about an upload that could not be noted when the program ends then. What
+            // was done to its files after it is in `full_disk.rs`.
+            let noted = self.fs().st.lock().unwrap().unnoted.is_none();
+            match self.hand.rng.random_range(0..12) {
+                0 if noted => {
+                    self.hand.log.push("   the process ended".into());
+                    self.fs = None;
+                    self.vault = None;
+                    let b = self.backend.clone();
+                    let r = match Vault::unlock(&self.home, self.id, b, PW, settings()).await {
+                        Ok(v) => {
+                            self.vault = Some(v);
+                            self.try_show().await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = r {
+                        if !e.is_disk_full() {
+                            self.fail(&format!("the vault does not open: {e} ({e:?})"));
+                        }
+                        self.hand.log.push(format!("   it does not open: {e}"));
+                        closed = true;
+                        break;
+                    }
+                    if !self.look_at_what_is_held() {
+                        break;
+                    }
+                }
+                1 | 2 => {
+                    let by_hand = self.hand.rng.random_bool(0.5);
+                    let r = self.upload(by_hand).await;
+                    let said = r.as_ref().map_or_else(|e| e.to_string(), |_| "done".into());
+                    self.hand.log.push(format!("   upload: {said}"));
+                    if let Err(e) = r
+                        && !e.is_disk_full()
+                    {
+                        self.fail(&format!("upload: {e} ({e:?})"));
+                    }
+                }
+                _ => {
+                    let fs = self.fs();
+                    self.hand.act(&fs).await;
+                }
+            }
+            self.check().await;
+        }
+        self.disk.as_ref().unwrap().make_room();
+        self.hand.log.push("   there is room again".into());
+        self.hand.tight = false;
+        if let Some(fs) = &self.fs {
+            fs.pretend_free(Some(PLENTY));
+        }
+        if closed {
+            self.vault = None;
+            let b = self.backend.clone();
+            let v = Vault::unlock(&self.home, self.id, b, PW, settings()).await;
+            self.vault = Some(v.unwrap());
+            self.show().await;
+        }
+        self.look_at_what_is_held();
+        let fs = self.fs();
+        let r = note_last_upload(self.vault.as_mut().unwrap(), &fs).await;
+        r.unwrap();
+    }
+
+    async fn step(&mut self) {
+        if self.disk.is_some() && self.hand.rng.random_bool(0.08) {
+            self.full_disk().await;
+            return self.check().await;
+        }
+        match self.hand.rng.random_range(0..100) {
+            0..88 => {
+                let fs = self.fs();
+                self.hand.act(&fs).await;
+            }
+            88..90 => {
+                self.hand.log.push("   the process ended".into());
+                self.end(None).await;
+                self.ended += 1;
+            }
+            90 => self.end_damaged().await,
+            91 => self.end_list_damaged().await,
+            92..95 => self.other_mac().await,
+            _ => self.upload_step().await,
+        }
+        self.check().await;
+    }
+
+    /// Everything that LockTight has on this Mac is as it was when `saved` was made. The storage
+    /// is as it is now.
+    async fn set_back(&mut self, saved: &Path) {
+        self.fs = None;
+        self.vault = None;
+        let home = self.near.join("home");
+        std::fs::remove_dir_all(&home).unwrap();
+        copy_dir(saved, &home);
+        self.vault = Some(
+            Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings())
+                .await
+                .unwrap(),
+        );
+        self.show().await;
+    }
+}
+
+/// Time Machine puts the Mac back to an earlier state, with the changes that waited then. The vault
+/// has what was uploaded after that, and nothing old may take its place.
+async fn run_set_back(seed: u64) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = World::new(seed, tmp.path(), false).await;
+    for _ in 0..w.hand.rng.random_range(3..60) {
+        w.step().await;
+    }
+    w.fs().settle_all().unwrap();
+    w.hand.loose.clear();
+    let saved = tmp.path().join("saved");
+    copy_dir(&tmp.path().join("home"), &saved);
+    let c = preview(&w.fs()).unwrap().changes;
+    let waited = c.renamed.len() + c.added.len() + c.overwritten.len() + c.deleted.len();
+    w.hand.log.push("   the state is saved".into());
+    for _ in 0..w.hand.rng.random_range(3..60) {
+        w.step().await;
+    }
+    w.complete_upload().await;
+    w.check_vault().await;
+    let now = uploaded(&w.hand.model);
+
+    w.hand.log.push("   set back".into());
+    w.set_back(&saved).await;
+    // Uploads begin by themselves, and a person begins one by hand.
+    let by_hand = w.hand.rng.random_bool(0.5);
+    if let Err(e) = w.upload(by_hand).await {
+        w.fail(&format!("upload (by hand: {by_hand}): {e}"));
+    }
+    let has = stored(w.vault.as_mut().unwrap()).await;
+    // What was moved then is moved once more, and nothing else happens to it.
+    let moved = c.renamed.len() + c.meta_changed.len() > 0 || !c.dirs_created.is_empty();
+    let lost: Vec<String> = (now.iter())
+        .filter(|(p, x)| has.get(*p) != Some(x))
+        .filter(|(_, x)| !(moved && (**x == Node::Dir || has.values().any(|h| h == *x))))
+        .map(|(p, x)| format!("{p}: {x:?}"))
+        .collect();
+    if !lost.is_empty() {
+        w.fail(&format!(
+            "newer items are gone: {lost:?}\n  there is {has:?}\n  waited {c:?}"
+        ));
+    }
+    println!(
+        "seed {seed}: {waited} changes waited then, {} held back; {}",
+        w.fs().st.lock().unwrap().ov.incomplete().len(),
+        w.seen.assert_one_content_per_key()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_newer_is_lost_after_the_mac_was_set_back() {
+    let first = from_env(1, 0).0;
+    let last = std::env::var("CHAOS_SEED").map_or(first + 5, |_| first);
+    for seed in first..=last {
+        run_set_back(seed).await;
+    }
+}
+
+async fn run(seed: u64, steps: usize, tight: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut w = World::new(seed, tmp.path(), tight).await;
+    for _ in 0..steps {
+        w.step().await;
     }
     w.complete_upload().await;
     w.check_vault().await;
     w.check_nothing_waits();
     println!(
         "seed {seed}: {steps} steps, {} items at the end, {} uploads, {} cut off, {} forgotten, \
-         {} dropped, {} folders changed elsewhere, ended {} times; {}",
+         {} dropped, {} folders changed elsewhere, ended {} times, {} damaged lists here, {} of \
+         the vault, {} unfinished uploads lost with them, {} times no room; {}",
         w.hand.model.len(),
         w.uploads,
         w.cut,
@@ -1065,6 +1434,10 @@ async fn run(seed: u64, steps: usize) {
         w.dropped,
         w.folders,
         w.ended,
+        w.damaged,
+        w.lists,
+        w.lost,
+        w.hand.refused,
         w.seen.assert_one_content_per_key()
     );
 }
@@ -1080,10 +1453,16 @@ fn from_env(seed: u64, steps: usize) -> (u64, usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mount_seed_1() {
     let (seed, steps) = from_env(1, 250);
-    run(seed, steps).await;
+    run(seed, steps, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mount_seed_2() {
-    run(2, 250).await;
+    run(2, 250, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_mac_1() {
+    let (seed, steps) = from_env(1, 150);
+    run(seed, steps, true).await;
 }

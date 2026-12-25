@@ -3,6 +3,25 @@
 //! Every mutating command prints a Pre-Flight Diff and asks for confirmation before anything is
 //! written (`--yes` skips the prompt for scripting; the diff is always printed).
 
+/// Like the standard ones, except that nobody has to be there to read it. The standard ones end
+/// the program when the other end is closed (`locktight ls | head`). If the app is ended by force,
+/// that would be before its vault process has closed the volume, and every program that then looks
+/// into the folder would hang.
+macro_rules! print {
+    ($($t:tt)*) => {{ let _ = ::std::io::Write::write_fmt(&mut ::std::io::stdout(), format_args!($($t)*)); }};
+}
+macro_rules! println {
+    () => { print!("\n") };
+    ($($t:tt)*) => { print!("{}\n", format_args!($($t)*)) };
+}
+macro_rules! eprint {
+    ($($t:tt)*) => {{ let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr(), format_args!($($t)*)); }};
+}
+macro_rules! eprintln {
+    () => { eprint!("\n") };
+    ($($t:tt)*) => { eprint!("{}\n", format_args!($($t)*)) };
+}
+
 mod backup_cmd;
 #[cfg(feature = "test-tools")]
 mod test_tools;
@@ -173,8 +192,8 @@ enum Cmd {
     /// Show exactly what Google sees in the LockTight folder (names and sizes only), and what
     /// each file is, decoded on this Mac with the vault's keys
     Inspect,
-    /// Move all of this vault's files to the trash (Google Drive keeps them 30 days) and remove
-    /// the vault from this Mac. Other vaults and your own files are not touched.
+    /// Move all of this vault's files to the trash (Google Drive keeps them 30 days; on a disk it
+    /// is the folder LockTight/Trash, until you delete it) and remove the vault from this Mac. Other vaults and your own files are not touched.
     ///
     /// Changes made in Finder that were never uploaded do not go to the trash. If there are any,
     /// they are listed, nothing is deleted, and the exit status is 7.
@@ -491,7 +510,7 @@ enum DriveCmd {
         /// Print the sign-in URL instead of opening the browser
         #[arg(long)]
         no_browser: bool,
-        /// Refuse a Google account that does not hold the LockTight folder this Mac uses
+        /// Refuse any Google account other than the one this Mac uses for LockTight
         #[arg(long)]
         same_account: bool,
     },
@@ -553,8 +572,10 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("LOCKTIGHT_LOG"))
         .with_writer(std::io::stderr)
+        .log_internal_errors(false)
         .init();
     let cli = Cli::parse();
+    NO_QUESTIONS.store(cli.stdin_secrets, Ordering::Relaxed);
     if cli.stdin_secrets
         && let Err(e) = read_stdin_secrets()
     {
@@ -582,8 +603,15 @@ fn main() {
         if known.is_some_and(|e| e.is_catalog_damage()) {
             eprintln!(
                 "This Mac's copy of the catalog looks damaged. Your files on Drive are not \
-                 affected: rebuild this Mac's copy with `locktight recover` and your 24 words \
-                 (it tells you which folder to remove first)."
+                 affected. Lock the vault and unlock it again: LockTight then mends the copy."
+            );
+        }
+        if matches!(known, Some(locktight_core::error::Error::BadPassphrase))
+            && std::io::stderr().is_terminal()
+        {
+            eprintln!(
+                "If you forgot it, `locktight recover` sets a new one with your 24 recovery words. \
+                 Everything else on this Mac stays as it is."
             );
         }
         if matches!(
@@ -610,6 +638,12 @@ fn main() {
         if e.is::<UnsentChanges>() {
             std::process::exit(UNSENT_EXIT);
         }
+        if matches!(
+            e.downcast_ref::<locktight_core::error::Error>(),
+            Some(locktight_core::error::Error::KeyPassphraseNeeded)
+        ) {
+            std::process::exit(KEY_PASSPHRASE_EXIT);
+        }
         std::process::exit(1);
     }
 }
@@ -623,6 +657,8 @@ const FILE_LIST_LOST_EXIT: i32 = 4;
 const KIT_PENDING_EXIT: i32 = 5;
 /// Delete Vault found changes from Finder that were never uploaded.
 const UNSENT_EXIT: i32 = 7;
+/// A backup key file has a passphrase of its own, and none was given. The app then asks for it.
+const KEY_PASSPHRASE_EXIT: i32 = 8;
 
 fn settings(p: &PerfArgs) -> Settings {
     Settings {
@@ -630,6 +666,8 @@ fn settings(p: &PerfArgs) -> Settings {
         download_concurrency: p.download_concurrency.clamp(1, 32),
         zstd_level: p.zstd_level.clamp(1, 19),
         force_unlock: p.force_unlock,
+        #[cfg(feature = "test-tools")]
+        lease_settle: test_tools::lease_settle(),
         ..Default::default()
     }
 }
@@ -778,7 +816,20 @@ fn secret(name: &str) -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
+/// Another program started this command and gives it the secrets (`--stdin-secrets`). It may do
+/// that from a terminal, but nobody looks there for a question.
+static NO_QUESTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Whether a secret can be asked for: that happens on the terminal itself, whatever stdin is.
+fn can_ask() -> bool {
+    !NO_QUESTIONS.load(Ordering::Relaxed) && std::fs::File::open("/dev/tty").is_ok()
+}
+
 fn ask_secret(prompt: &str) -> Result<Zeroizing<String>> {
+    if !can_ask() {
+        let what = prompt.trim_end_matches([':', ' ']);
+        bail!("\"{what}\" was not given, and nobody is there to ask");
+    }
     Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
 }
 
@@ -1046,12 +1097,25 @@ async fn open_vault(cli: &Cli, home: &Home) -> Result<Vault> {
     let (id, entry) = home.select_vault(cli.vault.as_deref())?;
     let s = settings(&cli.perf);
     let backend = make_backend(home, &entry.backend, &s)?;
-    if let Some(key) = quick_key()? {
-        return Ok(Vault::unlock_quick(home, id, backend, &key, s).await?);
+    let mut v = match quick_key()? {
+        Some(key) => Vault::unlock_quick(home, id, backend, &key, s).await?,
+        None => {
+            let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
+            Vault::unlock(home, id, backend, pw.as_bytes(), s).await?
+        }
+    };
+    // The app shows them itself.
+    if !matches!(cli.cmd, Cmd::Mount { .. }) {
+        print_notes(&mut v);
     }
-    let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
-    let v = Vault::unlock(home, id, backend, pw.as_bytes(), s).await?;
     Ok(v)
+}
+
+/// What LockTight found and mended in its own files.
+fn print_notes(v: &mut Vault) {
+    for n in v.take_notes() {
+        eprintln!("Note: {n}");
+    }
 }
 
 /// Open the vault only to put its lost catalog back.
@@ -1076,6 +1140,11 @@ fn open_for_catalog_recovery(
     let key = UnlockWith::Passphrase(pw.as_bytes());
     Ok(CatalogRecovery::open(home, id, backend, key, s)?)
 }
+
+/// What `mount` ends with if LockTight itself failed. The changes made in the folder are on the
+/// disk, and the next `mount` has them.
+const BROKEN: &str = "LockTight had an internal error, so it closed the vault. Changes that were \
+                      not uploaded are kept on this Mac. Open the vault again to go on";
 
 /// The mount as run by the Mac app: JSON events on stdout, and lock (unmount and exit) when
 /// the app closes stdin, asks over the control socket, or the process gets Ctrl-C/SIGTERM.
@@ -1105,6 +1174,10 @@ async fn run_for_app(m: Arc<locktight_mount::mount::Mount>) -> Result<()> {
         _ = term.recv() => "signal",
         _ = closed.notified() => "app closed",
         _ = m.shutdown.notified() => "requested",
+        _ = m.broken() => {
+            m.abandon().await;
+            bail!(BROKEN);
+        }
     };
     // Unmount: politely first, then forced (the app is gone or asked to lock).
     let mut forced = false;
@@ -1218,22 +1291,7 @@ async fn with_progress<T>(progress: Arc<Progress>, f: impl std::future::Future<O
 }
 
 fn fmt_time(ts: i64) -> String {
-    // SAFETY: localtime_r writes into the provided struct only.
-    unsafe {
-        let t: libc::time_t = ts as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return ts.to_string();
-        }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min
-        )
-    }
+    locktight_core::home::local_time(ts)[..16].to_string()
 }
 
 /// Whether a recovery kit file can go there, before anything is created.
@@ -1400,7 +1458,10 @@ fn print_storage(r: &serde_json::Value) {
                 fmt_bytes(total),
                 b(&space["used"]),
                 match space["trash"].as_u64() {
-                    Some(t) if t > 0 => format!(", {} of it in the trash", fmt_bytes(t)),
+                    Some(t) if t > 0 && service == "Google Drive" =>
+                        format!(", {} of it in the trash", fmt_bytes(t)),
+                    Some(t) if t > 0 =>
+                        format!(", {} of it in the folder LockTight/Trash", fmt_bytes(t)),
                     _ => String::new(),
                 }
             ),
@@ -1468,8 +1529,13 @@ fn print_check_report(r: &CheckReport) {
     println!("Files verified:     {}", r.files_verified);
     if r.files_unverified > 0 {
         println!(
-            "Files not verified: {} (changed during the check, or outside the sample)",
-            r.files_unverified
+            "Files not verified: {} ({})",
+            r.files_unverified,
+            if r.sample.is_some() {
+                "outside the sample, or the vault changed meanwhile"
+            } else {
+                "the vault changed meanwhile, or the check was cut off: the next one includes them"
+            }
         );
     }
     println!("Parity groups OK:   {}", r.stripes_compared);
@@ -1718,7 +1784,7 @@ async fn run(cli: Cli) -> Result<()> {
             let b = make_backend(&home, &spec, &s)?;
             let words = recovery_words(kit_file.as_deref())?;
             let pw = new_passphrase(true)?;
-            let v = Vault::recover(
+            let mut v = Vault::recover(
                 &home,
                 spec,
                 b,
@@ -1728,21 +1794,25 @@ async fn run(cli: Cli) -> Result<()> {
                 s,
             )
             .await?;
+            print_notes(&mut v);
+            let (id, version) = (locktight_core_hex(&v.vault_id()), v.version());
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({
-                        "vault_id": locktight_core_hex(&v.vault_id()),
-                        "version": v.version(),
+                        "vault_id": id,
+                        "version": version,
+                        "was_here": v.was_here(),
                     })
                 );
-                return Ok(());
+            } else if v.was_here() {
+                println!(
+                    "Vault {id} was on this Mac already (catalog v{version}). It has the new \
+                     passphrase now. Everything else on this Mac stays as it was."
+                );
+            } else {
+                println!("Recovered vault {id} at catalog v{version}.");
             }
-            println!(
-                "Recovered vault {} at catalog v{}.",
-                locktight_core_hex(&v.vault_id()),
-                v.version()
-            );
         }
         Cmd::Backup(args) => backup_cmd::run(&cli, &home, args).await?,
         Cmd::Drive { cmd } => match cmd {
@@ -1775,50 +1845,50 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 })
                 .await?;
-                if *same_account {
-                    let d =
-                        drive_with(&home, &settings(&cli.perf), client.clone(), refresh.clone())?;
-                    if d.has_known_folder(&drive_layout_cache(&home)).await? == Some(false) {
-                        bail!(
-                            "this Google account does not hold the {APP_NAME} folder this Mac \
-                             uses. Nothing was changed. Sign in with the account you used before"
-                        );
-                    }
+                let d = drive_with(&home, &settings(&cli.perf), client.clone(), refresh.clone())?;
+                let known = drive_layout_cache(&home);
+                if *same_account && d.is_known_account(&known).await? == Some(false) {
+                    bail!(
+                        "this is not the Google account that this Mac uses for {APP_NAME}. Nothing \
+                         was changed. Sign in with the account you used before"
+                    );
                 }
                 token_store().save(&client.client_id, &refresh)?;
-                // The account may have changed; look the LockTight folder up again next time.
-                let _ = std::fs::remove_file(drive_layout_cache(&home));
+                let account = d.remember_account(&known).await;
                 println!(
                     "Google Drive connected. The refresh token is stored in the macOS Keychain."
                 );
                 // The app asks for this itself, with `status --verify`.
-                if !cli.json {
-                    let d = drive_with(&home, &settings(&cli.perf), client, refresh)?;
-                    if let Err(e @ locktight_core::error::Error::ApiOff) = d.account_id().await {
-                        println!("One step is left: {e}.");
-                    }
+                if !cli.json
+                    && let Err(e @ locktight_core::error::Error::ApiOff) = account
+                {
+                    println!("One step is left: {e}.");
                 }
             }
             DriveCmd::Status { verify } if cli.json => {
-                let (configured, mut signed_in) = match load_oauth_client(&home) {
-                    Ok(c) => (true, token_store().load(&c.client_id)?.is_some()),
-                    Err(_) => (false, false),
+                let (configured, saved) = match load_oauth_client(&home) {
+                    Ok(c) => (true, token_store().load(&c.client_id)),
+                    Err(_) => (false, Ok(None)),
                 };
+                // Saved, but macOS did not hand it over: the person is not signed out.
+                let kept = saved.as_ref().err().map(|e| e.to_string());
+                let mut signed_in = matches!(saved, Ok(Some(_)));
                 let mut api_off = false;
                 if *verify && signed_in {
                     // Anything but a clear refusal (no connection, say) leaves it as it was.
                     let r = drive_backend(&home, &settings(&cli.perf))?
-                        .account_id()
+                        .remember_account(&drive_layout_cache(&home))
                         .await;
                     signed_in = !matches!(r, Err(locktight_core::error::Error::SignedOut));
                     api_off = matches!(r, Err(locktight_core::error::Error::ApiOff));
                 }
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "configured": configured, "signed_in": signed_in, "api_off": api_off
-                    })
-                );
+                let mut r = serde_json::json!({
+                    "configured": configured, "signed_in": signed_in, "api_off": api_off
+                });
+                if let Some(why) = kept {
+                    r["kept"] = why.into();
+                }
+                println!("{r}");
             }
             DriveCmd::Status { .. } => match load_oauth_client(&home) {
                 Ok(c) => {
@@ -2021,7 +2091,7 @@ async fn run(cli: Cli) -> Result<()> {
             discard_unsent,
         } => {
             use locktight_mount::pending;
-            let (id, entry) = home.select_vault(cli.vault.as_deref())?;
+            let (id, _) = home.select_vault(cli.vault.as_deref())?;
             // From here on nothing can be changed in Finder.
             let _held = pending::hold(&home.vault_dir(&id))?;
             let v = open_vault(&cli, &home).await?;
@@ -2045,7 +2115,6 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let ours = v.destroy_plan().await?;
             let bytes: u64 = ours.iter().map(|o| o.size).sum();
-            let drive = matches!(entry.backend, BackendSpec::Drive);
             println!(
                 "Vault {} has {} files ({}) in {}.",
                 locktight_core_hex(&v.vault_id()),
@@ -2055,12 +2124,11 @@ async fn run(cli: Cli) -> Result<()> {
             );
             println!("They will be moved to the trash and the vault removed from this Mac.");
             println!("Files of other vaults and your own files are not touched.");
-            if drive {
-                println!(
-                    "Google Drive deletes trashed files for good after 30 days. Until then you can restore them \
-                     and run `locktight recover` with the recovery kit."
-                );
-            }
+            println!(
+                "{} Until then you can restore the files and run `locktight recover` with the \
+                 recovery kit.",
+                v.backend().about_trash()
+            );
             if *yes || confirm("Move this vault to the trash?")? {
                 let r = v.destroy(&home, &ours).await?;
                 println!(
@@ -2290,6 +2358,17 @@ async fn run(cli: Cli) -> Result<()> {
                 fmt_bytes((r.bytes as f64 / secs.max(0.001)) as u64)
             );
             print_renamed(&r.renamed);
+            if !r.failed.is_empty() {
+                eprintln!("Not restored, because what storage has of them is damaged:");
+                for (path, why) in &r.failed {
+                    eprintln!("  {path}: {why}");
+                }
+                bail!(
+                    "{} file(s) could not be restored. Run a full check (`locktight check`), then \
+                     `locktight repair`, and restore them again",
+                    r.failed.len()
+                );
+            }
         }
         Cmd::Rm {
             paths,
@@ -2844,6 +2923,10 @@ async fn run(cli: Cli) -> Result<()> {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = m.shutdown.notified() => {}
+                    _ = m.broken() => {
+                        m.abandon().await;
+                        bail!(BROKEN);
+                    }
                 }
                 match m.stop(forced).await {
                     Ok(None) => break,

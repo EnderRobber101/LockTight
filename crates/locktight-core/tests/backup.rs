@@ -401,7 +401,7 @@ async fn damage_is_found_and_written_again_from_this_mac() {
     let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
     assert_eq!(tree(&dest), expected(&fx.src));
     // The first damaged blob is used by no kept version any more: it went to the trash.
-    let trash = fx.drive().join(".trash");
+    let trash = fx.drive().join("Trash");
     assert!(trash.exists() && std::fs::read_dir(&trash).unwrap().count() >= 1);
 }
 
@@ -570,7 +570,7 @@ async fn a_lost_index_uploads_again_and_retires_old_versions_later() {
     fx.b.run().await.unwrap();
     fx.b.run().await.unwrap();
     // This Mac loses its index (but keeps its keys).
-    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+    for f in ["index.db", "index.db-wal", "index.db-shm", "index.copy"] {
         let _ = std::fs::remove_file(fx.b.dir.join(f));
     }
     let mut b = Backup::open(&fx.home, "main", fx.backend.clone(), params()).unwrap();
@@ -644,6 +644,54 @@ async fn a_pinned_version_is_kept() {
     assert_eq!(tree(&dest)["Documents/notes/todo.txt"], b"buy milk\n");
 }
 
+/// A backup can run for hours. What a person changes in the app meanwhile is not undone when it
+/// ends, and a version that they choose to keep is not removed by that very run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_chosen_while_a_backup_runs_stays() {
+    let mut fx = fixture().await;
+    fx.b.verify_key(&fx.key(), None).unwrap();
+    for n in 0..2 {
+        fx.write("note.txt", &[n; 100]);
+        fx.b.run().await.unwrap();
+    }
+    let more = fx.root.join("More");
+    std::fs::create_dir_all(&more).unwrap();
+    std::fs::write(more.join("m.txt"), b"in the new folder").unwrap();
+    let more = std::fs::canonicalize(more).unwrap();
+
+    let (root, new) = (fx.root.clone(), more.clone());
+    fx.seen.at_the_next_blob(move || {
+        let home = Home::new(root.join("home")).unwrap();
+        let open = || {
+            let backend = Arc::new(LocalBackend::new(&root.join("drive")));
+            Backup::open(&home, "main", backend, params()).unwrap()
+        };
+        let mut folders = open().state.folders.clone();
+        folders.push(new);
+        open().set_folders(folders).unwrap();
+        open().set_schedule("daily").unwrap();
+        open().set_excludes(vec!["skipped".into()]).unwrap();
+        open().pin(Some(1)).unwrap();
+        assert!(open().pin(Some(9)).is_err());
+        assert!(Backup::forget(&home, "main").is_err(), "it is running");
+    });
+    fx.write("big.bin", &rnd(3_000_000, 5));
+    let r = fx.b.run().await.unwrap();
+    assert_eq!(r.versions_kept, [3, 2, 1], "version 1 was pinned meanwhile");
+
+    let mut b = Backup::open(&fx.home, "main", fx.backend.clone(), params()).unwrap();
+    assert_eq!(b.state.folders.last(), Some(&more));
+    assert_eq!(b.state.schedule, "daily");
+    assert_eq!(b.state.excludes, ["skipped"]);
+    assert_eq!(b.state.pinned, Some(1));
+    assert_eq!(b.state.last_run.as_ref().unwrap().version, Some(3));
+    b.run().await.unwrap();
+    let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
+    assert_eq!(tree(&dest)["More/m.txt"], b"in the new folder");
+    let (dest, _) = fx.restore(VersionSel::Number(1), &[]).await;
+    assert_eq!(tree(&dest)["Documents/note.txt"], [0; 100]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_target_can_share_the_key() {
     let fx = fixture().await;
@@ -712,6 +760,91 @@ async fn an_interrupted_run_leaves_nothing_behind_and_flaky_networks_are_retried
     assert_eq!(st.blobs, blob_files(&fx.drive()).len());
 }
 
+/// The last blob is mostly empty as a rule. That alone is no reason to send its files again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_without_changes_stores_nothing_again() {
+    let mut fx = fixture().await;
+    let dir = fx.root.join("Letters");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.bin"), rnd(200_000, 1)).unwrap();
+    std::fs::write(dir.join("b.bin"), rnd(300_000, 2)).unwrap();
+    fx.b.set_folders(vec![dir.clone()]).unwrap();
+    fx.b.verify_key(&fx.key(), None).unwrap();
+    assert_eq!(fx.b.run().await.unwrap().blobs_written, 1);
+    let stored = blob_files(&fx.drive());
+    for _ in 0..4 {
+        let r = fx.b.run().await.unwrap();
+        assert_eq!(
+            (r.blobs_written, r.files_repacked, r.bytes_read),
+            (0, 0, 0),
+            "{r:?}"
+        );
+        assert_eq!(blob_files(&fx.drive()), stored);
+    }
+    let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
+    assert!(tree(&dest)["Letters/b.bin"] == rnd(300_000, 2));
+
+    // A file that cannot be read now keeps its copy in that blob, so nothing can empty it, and
+    // nothing else is moved out of it in vain.
+    let set = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir.join("a.bin"), mode).unwrap()
+    };
+    set(0o000);
+    for _ in 0..2 {
+        let r = fx.b.run().await.unwrap();
+        assert_eq!((r.files_total, r.unread.len()), (2, 1), "{r:?}");
+        assert_eq!((r.blobs_written, r.files_repacked), (0, 0), "{r:?}");
+    }
+    for day in 0..3 {
+        std::fs::write(dir.join("c.bin"), rnd(100_000, 3 + day)).unwrap();
+        let r = fx.b.run().await.unwrap();
+        assert_eq!((r.files_uploaded, r.files_repacked), (1, 0), "{r:?}");
+    }
+    set(0o600);
+    let r = fx.b.run().await.unwrap();
+    assert_eq!((r.files_uploaded, r.files_repacked), (0, 3), "{r:?}");
+    fx.b.run().await.unwrap();
+    assert_eq!(blob_files(&fx.drive()).len(), 1);
+    let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
+    for (name, data) in tree(&dir) {
+        assert_eq!(tree(&dest)[&format!("Letters/{name}")], data, "{name}");
+    }
+}
+
+/// A run that stores something anyway takes the few files of mostly unused blobs along, so a
+/// small change a day does not leave a blob a day behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_changes_do_not_pile_up_blobs() {
+    let mut fx = fixture().await;
+    let dir = fx.root.join("Diary");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..10 {
+        std::fs::write(dir.join(format!("{i}.bin")), rnd(500_000, i)).unwrap();
+    }
+    fx.b.set_folders(vec![dir.clone()]).unwrap();
+    fx.b.verify_key(&fx.key(), None).unwrap();
+    fx.b.run().await.unwrap();
+    // 5 MB need three blobs of 2 MiB.
+    for day in 0..20u64 {
+        let name = format!("{}.bin", day * 7 % 10);
+        std::fs::write(dir.join(&name), rnd(500_000 + day as usize, 100 + day)).unwrap();
+        let r = fx.b.run().await.unwrap();
+        assert_eq!(r.files_uploaded, 1, "day {day}: {r:?}");
+        assert!(r.blobs_written <= 1, "day {day}: {r:?}");
+        let n = blob_files(&fx.drive()).len();
+        // Two versions are kept: three blobs for each, and one mostly unused.
+        assert!(n <= 7, "day {day}: {n} blobs");
+        assert!(fx.b.run().await.unwrap().blobs_written <= 1);
+        assert_eq!(fx.b.run().await.unwrap().blobs_written, 0, "day {day}");
+    }
+    let (dest, _) = fx.restore(VersionSel::Latest, &[]).await;
+    for (name, data) in tree(&dir) {
+        assert_eq!(tree(&dest)[&format!("Diary/{name}")], data, "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn freeing_space_rewrites_only_the_pieces_of_a_big_file_that_need_it() {
     let mut fx = fixture().await;
@@ -725,13 +858,15 @@ async fn freeing_space_rewrites_only_the_pieces_of_a_big_file_that_need_it() {
     fx.b.verify_key(&fx.key(), None).unwrap();
     let r1 = fx.b.run().await.unwrap();
     assert_eq!(r1.files_total, 2);
-    // Removing the filler leaves the second blob mostly empty.
+    // Removing the filler leaves the second blob mostly empty. A new file needs a blob anyway, and
+    // takes along what is left in that one.
     std::fs::remove_file(dir.join("z-filler.bin")).unwrap();
+    std::fs::write(dir.join("new.bin"), rnd(1000, 43)).unwrap();
     let r2 = fx.b.run().await.unwrap();
     assert_eq!(r2.files_repacked, 1, "{r2:?}");
-    assert_eq!(r2.files_uploaded, 0, "{r2:?}");
+    assert_eq!((r2.files_uploaded, r2.blobs_written), (1, 1), "{r2:?}");
     assert!(
-        r2.bytes_read <= 2 * 256 * 1024,
+        r2.bytes_read <= 1000 + 2 * 256 * 1024,
         "only the pieces in that blob are read again, not {} bytes: {r2:?}",
         r2.bytes_read
     );
@@ -840,7 +975,7 @@ async fn deleting_a_backup_trashes_only_its_own_files() {
         "exactly the backup's files left the folder"
     );
     assert_eq!(
-        files(&drive.join(".trash")),
+        files(&drive.join("Trash")),
         backup_files,
         "and went to the trash"
     );

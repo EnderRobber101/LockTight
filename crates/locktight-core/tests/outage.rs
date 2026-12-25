@@ -315,8 +315,9 @@ async fn a_long_outage_stops_an_upload_cleanly_and_it_runs_again_later() {
 
     // The line goes down for good part way through. With at most 3 blobs uploading at once
     // and 4 chunks per blob, a 13th chunk means at least one blob is already complete on
-    // Drive when the line drops.
-    fx.line.cut_after(13, None);
+    // Drive when the line drops. An upload reads the newest file list first, so that is the
+    // 14th request.
+    fx.line.cut_after(14, None);
     let plan = fx.v.plan_put(std::slice::from_ref(&src), "/").unwrap();
     let t = Instant::now();
     let err = fx.v.execute_put(plan).await.unwrap_err();

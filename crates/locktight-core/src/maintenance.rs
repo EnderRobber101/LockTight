@@ -9,7 +9,7 @@
 //!   file through the new layout and checks its SHA-512, and only then commits and deletes the old
 //!   blobs.
 
-use crate::backend::{ObjectInfo, retry};
+use crate::backend::{ObjectInfo, Stored, retry};
 use crate::catalog::*;
 use crate::error::{Error, Result};
 use crate::format::blob_name;
@@ -195,7 +195,16 @@ impl Vault {
         older_than_secs: Option<i64>,
         keep_dead: bool,
     ) -> Result<GcPlan> {
-        let cutoff = now_unix() - older_than_secs.unwrap_or(0);
+        // All of them are more than the ones up to now: if this Mac's clock was wrong once, a file
+        // can have been deleted at a time that is still to come.
+        let cutoff = match older_than_secs.unwrap_or(0) {
+            0 => i64::MAX,
+            s => now_unix() - s,
+        };
+        // One listing of the folder for orphans and strays. Only names this vault's own key
+        // made (and nothing else in the folder) can be either.
+        let there = self.list_stored(false).await?;
+        let _one_moment = self.catalog.one_moment()?;
         let purge_nodes = self.catalog.soft_deleted_before(cutoff)?;
         let conn = self.catalog.conn();
         conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS gc_purge (node_id INTEGER PRIMARY KEY); DELETE FROM gc_purge;")?;
@@ -265,9 +274,7 @@ impl Vault {
                 ),
             });
         }
-        // One listing of the folder for orphans and strays. Only names this vault's own key
-        // made (and nothing else in the folder) can be either.
-        let found = self.classify_leftovers().await?;
+        let found = self.classify_leftovers(&there)?;
         for o in &found.orphans {
             let parity = matches!(
                 self.keys.names().decode(&o.name),
@@ -329,9 +336,9 @@ impl Vault {
     /// Sort the folder's files into orphans (whole uploads nothing records: deleted), strays
     /// (other unused leftovers: trashed) and files of others (left alone). Lease, settings and
     /// the recovery-sealed config are never either, nor is anything the catalog records.
-    pub(crate) async fn classify_leftovers(&self) -> Result<Leftovers> {
+    pub(crate) fn classify_leftovers(&self, there: &Stored) -> Result<Leftovers> {
+        let _one_moment = self.catalog.one_moment()?;
         let names = self.keys.names();
-        let listing = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
         let blob_ids: HashMap<[u8; 16], String> = self
             .catalog
             .blobs()?
@@ -345,13 +352,12 @@ impl Vault {
             .map(|r| (r.object_id, r.drive_file_id))
             .collect();
         let queued: HashSet<String> = self.catalog.pending_deletes()?.into_iter().collect();
-        let present: HashSet<&str> = listing.iter().map(|o| o.id.as_str()).collect();
         let blob_size = self.geometry.blob_size;
         let version = self.version();
         let keep_from = version.saturating_sub(self.settings.snapshot_retention.max(1) as u64 - 1);
         let cfg = crate::names::config_name(&self.config.recovery_public);
         let mut out = Leftovers::default();
-        for o in &listing {
+        for o in &there.objects {
             if o.name == cfg {
                 continue;
             }
@@ -362,14 +368,17 @@ impl Vault {
             if queued.contains(&o.id) {
                 continue;
             }
+            // Replaced since storage was asked: whoever did that deletes it.
+            let replaced = there.was_known(&o.id);
             // A second copy counts only while the copy the catalog records is there too: if it
             // isn't, Check & Repair deals with it and nothing here is touched.
             let duplicate =
-                |recorded: &String| recorded != &o.id && present.contains(recorded.as_str());
+                |recorded: &String| recorded != &o.id && there.size_of(recorded).is_some();
             let stray = match name {
                 ObjectName::Blob(id) => match blob_ids.get(&id) {
                     Some(rec) if duplicate(rec) => Some(StrayKind::Duplicate),
                     Some(_) => None,
+                    None if replaced => None,
                     None if o.size == blob_size => {
                         out.orphans.push(o.clone());
                         None
@@ -379,6 +388,7 @@ impl Vault {
                 ObjectName::Parity(id) => match parity_ids.get(&id) {
                     Some(rec) if duplicate(rec) => Some(StrayKind::Duplicate),
                     Some(_) => None,
+                    None if replaced => None,
                     None if o.size == blob_size => {
                         out.orphans.push(o.clone());
                         None
@@ -508,9 +518,9 @@ impl Vault {
         // Strays: only those shown in the plan that are still strays now, to the trash.
         let mut strays_trashed = 0;
         if !plan.strays.is_empty() {
+            let there = self.list_storage().await?;
             let now: HashSet<String> = self
-                .classify_leftovers()
-                .await?
+                .classify_leftovers(&there)?
                 .strays
                 .into_iter()
                 .map(|s| s.object.id)
@@ -564,11 +574,15 @@ impl Vault {
         threshold: f64,
         path: Option<&str>,
     ) -> Result<DefragPlan> {
-        let trial = self.catalog.begin()?;
+        let trial = self.catalog.trial()?;
+        self.check_plan_version(gc.version)?;
         self.apply_gc(gc)?;
         for (stripe, leaving) in self.group_by_stripe(&gc.blobs)? {
             for (blob, _) in &leaving {
                 self.catalog.remove_member(blob)?;
+            }
+            for (blob, _) in self.damage_known()?.leaving_with(self, stripe, &leaving)? {
+                self.catalog.remove_member(&blob)?;
             }
             if self.catalog.stripe_members(stripe)?.is_empty() {
                 self.catalog.delete_stripe(stripe)?;
@@ -607,6 +621,7 @@ impl Vault {
     // ============================================================================ defrag
 
     pub fn plan_defrag(&self, threshold: f64, path: Option<&str>) -> Result<DefragPlan> {
+        let _one_moment = self.catalog.one_moment()?;
         let cap = self.geometry.capacity();
         let mut changes = ChangeSet::new("optimize & defrag");
         let mut sources: Vec<[u8; 16]> = Vec::new();
@@ -851,10 +866,11 @@ impl Vault {
                 Arc::new(Mutex::new(vec![None; batch.len()]));
             let col = collected.clone();
             let cb: ChunkCallback = Box::new(move |i, bytes| {
+                let bytes = bytes.map_err(|d| cannot_move(&d.why))?;
                 col.lock().unwrap()[i] = Some(bytes.to_vec());
                 Ok(())
             });
-            if let Err(e) = stream_chunks(&ctx, Arc::new(batch), cb).await {
+            if let Err(e) = stream_chunks(&ctx, Arc::new(batch), Default::default(), cb).await {
                 let mut p = packer;
                 tokio::task::spawn_blocking(move || p.abort()).await.ok();
                 return Err(e);
@@ -929,6 +945,9 @@ impl Vault {
             let ctx = self.read_ctx(extra)?;
             let n = files.len();
             let sink = read_files(&ctx, files, VerifySink::default()).await?;
+            if let Some((_, d)) = sink.unreadable.first() {
+                return Err(cannot_move(&d.why));
+            }
             if !sink.bad.is_empty() || !sink.unhashed.is_empty() {
                 return Err(Error::Integrity(format!(
                     "defrag verification failed for {} file(s); nothing was changed",
@@ -1101,6 +1120,14 @@ impl Vault {
         }
         Ok(affected)
     }
+}
+
+fn cannot_move(why: &str) -> Error {
+    Error::Integrity(format!(
+        "{why}, and it holds data of a file that would be repacked. Nothing was changed. Run a \
+         full check and then Repair (`locktight check`, `locktight repair`). Files that cannot \
+         be repaired have to be deleted before their blobs can be repacked"
+    ))
 }
 
 /// Merge (offset, len) ranges into a sorted list of disjoint, non-adjacent intervals.

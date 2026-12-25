@@ -18,7 +18,8 @@
 //! tokio runtime, one per blob, bounded by a semaphore.
 
 use crate::backend::{
-    DynBackend, ObjectSource, RetryPolicy, delete_unfinished, retry, send_object, send_piece,
+    DynBackend, NewObject, ObjectSource, RetryPolicy, delete_unfinished, retry, send_object,
+    send_piece,
 };
 use crate::catalog::Compression;
 use crate::consts::*;
@@ -28,6 +29,7 @@ use crate::format::{BlobBuilder, Geometry, UploadChunk};
 use crate::parity::ParityTxn;
 use crate::progress::Progress;
 use crate::stable::{Reviewed, freeze_for};
+use bytes::Bytes;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -109,7 +111,7 @@ pub struct PackOutput {
     pub left_out: Vec<(u64, String)>,
     /// Index into `blobs` of the partially filled final blob (the new Active Tail) and its
     /// plaintext, if the last blob is not exactly full.
-    pub tail: Option<(usize, Vec<u8>)>,
+    pub tail: Option<(usize, Bytes)>,
     /// Index of the blob that begins with the old tail's plaintext, if it was seeded.
     pub seeded: Option<usize>,
     pub stats: PackStats,
@@ -516,10 +518,13 @@ impl Packer {
             none_offset += take as u64;
             rest = &rest[take..];
             first = false;
-            let chunks = cur.builder.drain_ready();
-            let full = cur.builder.remaining() == 0;
-            self.send(chunks)?;
-            if full {
+            while let Some(c) = cur.builder.next_full() {
+                if let Some(p) = &mut self.parity {
+                    p.fold_chunk(cur.index, &c)?;
+                }
+                write_chunk(&mut cur.sink, c)?;
+            }
+            if cur.builder.remaining() == 0 {
                 self.seal_current()?;
             }
         }
@@ -619,7 +624,7 @@ impl Packer {
         });
         let mut builder = builder;
         if let Some(seed) = self.pending_seed.take() {
-            builder.append(&seed);
+            builder.begin_with(seed);
             self.seeded = Some(index);
         }
         self.current = Some(CurrentBlob {
@@ -630,17 +635,7 @@ impl Packer {
         Ok(())
     }
 
-    fn send(&mut self, chunks: Vec<UploadChunk>) -> Result<()> {
-        let cur = self.current.as_mut().unwrap();
-        if let Some(p) = &mut self.parity {
-            for c in &chunks {
-                p.fold_chunk(cur.index, c)?;
-            }
-        }
-        write_chunks(&mut cur.sink, chunks)
-    }
-
-    fn seal_current(&mut self) -> Result<Option<Vec<u8>>> {
+    fn seal_current(&mut self) -> Result<Option<Bytes>> {
         let Some(cur) = self.current.take() else {
             return Ok(None);
         };
@@ -650,13 +645,13 @@ impl Packer {
             mut sink,
         } = cur;
         let used = builder.used();
-        let (chunks, plaintext) = builder.finish();
-        if let Some(p) = &mut self.parity {
-            for c in &chunks {
-                p.fold_chunk(index, c)?;
+        let mut rest = builder.seal();
+        for c in &mut rest {
+            if let Some(p) = &mut self.parity {
+                p.fold_chunk(index, &c)?;
             }
+            write_chunk(&mut sink, c)?;
         }
-        write_chunks(&mut sink, chunks)?;
         match sink {
             Sink::Stream(tx) => drop(tx),
             Sink::Spool {
@@ -668,12 +663,12 @@ impl Packer {
             }
         }
         self.blobs[index].used = used;
-        Ok(Some(plaintext))
+        Ok(Some(rest.into_plaintext().into()))
     }
 
     /// Seal the last blob as the Active Tail, wait for every upload, and return the layout.
     pub fn finish(mut self) -> Result<PackOutput> {
-        let result = (|| -> Result<Option<(usize, Vec<u8>)>> {
+        let result = (|| -> Result<Option<(usize, Bytes)>> {
             self.flush_batch()?;
             let idx = self.current.as_ref().map(|c| c.index);
             let tail = self.seal_current()?;
@@ -760,28 +755,24 @@ impl Packer {
     }
 }
 
-fn write_chunks(sink: &mut Sink, chunks: Vec<UploadChunk>) -> Result<()> {
-    for c in chunks {
-        match sink {
-            Sink::Stream(tx) => {
-                if tx.blocking_send(c).is_err() {
-                    // The upload task failed; its error is reported by `finish`.
-                    return Err(Error::Backend("blob upload task stopped".into()));
-                }
+fn write_chunk(sink: &mut Sink, c: UploadChunk) -> Result<()> {
+    match sink {
+        // If the upload task failed, its error is reported by `finish`.
+        Sink::Stream(tx) => tx
+            .blocking_send(c)
+            .map_err(|_| Error::Backend("blob upload task stopped".into())),
+        Sink::Spool { file, written, .. } => {
+            if c.offset != *written {
+                return Err(Error::Backend(format!(
+                    "blob chunk at {} after {} bytes",
+                    c.offset, written
+                )));
             }
-            Sink::Spool { file, written, .. } => {
-                if c.offset != *written {
-                    return Err(Error::Backend(format!(
-                        "blob chunk at {} after {} bytes",
-                        c.offset, written
-                    )));
-                }
-                file.write_all(&c.data)?;
-                *written += c.data.len() as u64;
-            }
+            file.write_all(&c.data)?;
+            *written += c.data.len() as u64;
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// Upload one finished blob from its spool file, in `chunk`-sized pieces.
@@ -801,16 +792,13 @@ async fn upload_spooled(
             "spooled blob is {len} bytes, expected {total}"
         )));
     }
-    send_object(
-        &backend,
-        &policy,
-        &blob_id,
+    let blob = NewObject {
+        id: &blob_id,
         total,
         chunk,
-        &progress,
-        &mut SpoolFile(f),
-    )
-    .await
+        beside: &[],
+    };
+    send_object(&backend, &policy, blob, &progress, &mut SpoolFile(f)).await
 }
 
 struct SpoolFile(tokio::fs::File);
@@ -879,7 +867,7 @@ pub fn extents_by_key(extents: &[PackedExtent]) -> HashMap<u64, Vec<&PackedExten
 }
 
 /// The same error again, for reporting it in two places. Kinds that decide what happens next
-/// (a lost connection, a retryable error, a cancel) keep their kind; others keep their text.
+/// (a lost connection, a full disk, a cancel) keep their kind; others keep their text.
 fn copy_err(e: &Error) -> Error {
     match e {
         Error::Network(m) => Error::Network(m.clone()),
@@ -888,6 +876,12 @@ fn copy_err(e: &Error) -> Error {
         Error::NoRoom(m) => Error::NoRoom(m.clone()),
         Error::SignedOut => Error::SignedOut,
         Error::ApiOff => Error::ApiOff,
+        Error::DailyLimit => Error::DailyLimit,
+        Error::StorageGone(m) => Error::StorageGone(m.clone()),
+        Error::Io(e) => Error::Io(match e.raw_os_error() {
+            Some(code) => std::io::Error::from_raw_os_error(code),
+            None => std::io::Error::new(e.kind(), e.to_string()),
+        }),
         Error::Cancelled => Error::Cancelled,
         Error::UploadDamaged(m) => Error::UploadDamaged(m.clone()),
         other => Error::Backend(other.to_string()),

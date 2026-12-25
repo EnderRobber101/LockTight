@@ -9,11 +9,11 @@
 //! Mac must recover everything from the 24 words alone.
 //!
 //! Reproduce a failure with:
-//!   CHAOS_SEED=<seed> CHAOS_OPS=<n> cargo test -p locktight-core --test chaos -- --nocapture
+//!   CHAOS_SEED=<seed> CHAOS_OPS=<n> cargo test -p locktight-core --test chaos -- --nocapture chaos_seed_1
+//! and with `drive_seed_1` for one over the fake Google Drive, `full_mac_1` for one in which
+//! another program fills this Mac's disk now and then, or `full_storage_1` for the storage's disk.
 
-use locktight_core::backend::faulty::FaultyBackend;
-use locktight_core::backend::local::LocalBackend;
-use locktight_core::backend::{BackendSpec, DynBackend, RetryPolicy};
+use locktight_core::backend::RetryPolicy;
 use locktight_core::catalog::{BlobState, NodeType, ROOT_ID};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
@@ -21,12 +21,16 @@ use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use small_disk::{SmallDisk, Tight};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
+use storage::{End, Kind, Storage};
 
+mod fake;
 mod one_key;
+mod small_disk;
+mod storage;
 
 /// Vault path of every live regular file -> expected content.
 type Model = BTreeMap<String, Vec<u8>>;
@@ -76,15 +80,13 @@ fn walk_files(root: &Path, rel: &str, out: &mut Model) {
 }
 
 struct World {
+    disk: Option<SmallDisk>,
     seed: u64,
     rng: StdRng,
     tmp: PathBuf,
     home: Home,
-    drive: PathBuf,
     id: [u8; 16],
-    faulty: Arc<FaultyBackend>,
-    seen: Arc<one_key::Seen>,
-    backend: DynBackend,
+    storage: Storage,
     words: String,
     vault: Option<Vault>,
     /// Local working tree: `src/<path>` mirrors the vault path `/<path>` we intend to upload.
@@ -106,23 +108,24 @@ struct World {
 }
 
 impl World {
-    async fn new(seed: u64, tmp: &Path) -> World {
-        let drive = tmp.join("drive");
-        let home = Home::new(tmp.join("home")).unwrap();
+    async fn new(seed: u64, tmp: &Path, kind: Kind, tight: Tight) -> World {
+        let disk = (tight != Tight::No).then(|| SmallDisk::new(tmp, "small", 400));
+        let at = |which: Tight| match &disk {
+            Some(d) if tight == which => d.path().to_path_buf(),
+            _ => tmp.to_path_buf(),
+        };
+        let home = Home::new(at(Tight::Mac).join("home")).unwrap();
         let id = new_vault_id();
-        let local: DynBackend = Arc::new(LocalBackend::new(&drive));
-        let faulty = Arc::new(FaultyBackend::new(
-            local,
-            0.0,
-            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
-        ));
-        let (backend, seen) = one_key::Watch::over(faulty.clone());
+        let storage = Storage::new(kind, &at(Tight::Storage), seed).await;
+        // LockTight leaves 1 GiB of such a disk alone, which is more than there is.
+        storage.seen.keeps_quiet.store(
+            tight == Tight::Storage,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let (mut vault, words) = Vault::create(
             &home,
-            BackendSpec::Local {
-                path: drive.clone(),
-            },
-            backend.clone(),
+            storage.spec(),
+            storage.open(),
             id,
             PW,
             Geometry::new(1024 * 1024).unwrap(),
@@ -141,19 +144,17 @@ impl World {
         };
         let mut vault = vault;
         vault.set_parity(k, m).await.unwrap();
-        faulty.set_transient_rate(0.03);
+        storage.trouble(true);
         let src = tmp.join("src");
         std::fs::create_dir_all(&src).unwrap();
         World {
+            disk,
             seed,
             rng: StdRng::seed_from_u64(seed),
             tmp: tmp.to_path_buf(),
             home,
-            drive,
             id,
-            faulty,
-            seen,
-            backend,
+            storage,
             words: words.to_words().to_string(),
             vault: Some(vault),
             src,
@@ -438,8 +439,8 @@ impl World {
     /// Fails while storage does.
     async fn try_reopen(&mut self) -> locktight_core::Result<()> {
         self.vault = None;
-        self.vault =
-            Some(Vault::unlock(&self.home, self.id, self.backend.clone(), PW, settings()).await?);
+        let storage = self.storage.open();
+        self.vault = Some(Vault::unlock(&self.home, self.id, storage, PW, settings()).await?);
         Ok(())
     }
 
@@ -480,6 +481,15 @@ impl World {
         got
     }
 
+    /// Which Mac is changing the vault, by the storage, and until when that counts.
+    async fn lease(&mut self) -> Option<(String, i64)> {
+        let v = self.vault.as_ref().unwrap();
+        let (codec, policy) = (v.lock_codec(), RetryPolicy::fast());
+        locktight_core::lease::current_holder(v.backend(), &codec, 900, &policy)
+            .await
+            .unwrap()
+    }
+
     async fn check_invariants(&mut self, full: bool) {
         let may_orphan = self.may_have_orphans;
         let v = self.vault.as_mut().unwrap();
@@ -510,12 +520,13 @@ impl World {
             "corrupt files {:?}",
             rep.files_corrupt
         );
-        if !may_orphan {
-            assert!(
-                rep.orphan_blobs.is_empty(),
-                "orphans without a crash: {:?}",
-                rep.orphan_blobs
-            );
+        if !may_orphan && !rep.orphan_blobs.is_empty() {
+            // A late list can still have a file that was deleted. One that is up to date has not.
+            self.storage.prompt(true);
+            let left = v.verify(false).await.unwrap().orphan_blobs;
+            self.storage.prompt(false);
+            let said = format!("orphans without a crash: {left:?}");
+            assert!(left.is_empty(), "{}", self.describe_failure(&said));
         }
         if full {
             let audit = v.audit_parity().await.unwrap();
@@ -556,30 +567,28 @@ impl World {
         let mut said = Vec::new();
         for _ in 0..self.rng.random_range(1..=st.m) {
             let o = objects.swap_remove(self.rng.random_range(0..objects.len()));
-            let p = self.drive.join("LockTight").join(o);
-            let mut d = std::fs::read(&p).unwrap();
+            let mut d = self.storage.read(&o);
             let i = self.rng.random_range(0..d.len());
             said.push(match self.rng.random_range(0..3) {
                 0 => {
-                    std::fs::remove_file(&p).unwrap();
+                    self.storage.remove(&o);
                     "lost"
                 }
                 1 => {
                     d[i] ^= 1 << self.rng.random_range(0..8);
-                    std::fs::write(&p, d).unwrap();
+                    self.storage.write(&o, d);
                     "changed"
                 }
                 _ => {
                     d.truncate(i);
-                    std::fs::write(&p, d).unwrap();
+                    self.storage.write(&o, d);
                     "cut short"
                 }
             });
         }
         let crash = self.rng.random_bool(0.4);
         if crash {
-            let n = self.rng.random_range(0..200);
-            self.faulty.set_crash_after(Some(n));
+            self.crash_within(200);
         }
         self.log.push(format!(
             "   DAMAGE to group {}: {}{}",
@@ -588,7 +597,7 @@ impl World {
             if crash { " [crash armed]" } else { "" }
         ));
         let mut r = self.repair().await;
-        self.faulty.set_crash_after(None);
+        self.storage.back();
         if crash && let Err(e) = &r {
             self.log.push(format!("   repair crashed: {e}"));
             self.may_have_orphans = true;
@@ -600,6 +609,20 @@ impl World {
             panic!("{}", self.describe_failure(&format!("not repaired: {e}")));
         }
         self.repairs += 1;
+    }
+
+    /// The storage fails for good within that many calls.
+    fn crash_within(&mut self, calls: u64) -> End {
+        let n = self.rng.random_range(0..calls);
+        // One call is several requests on Google Drive.
+        let n = if self.storage.fake().is_some() {
+            n * 3
+        } else {
+            n
+        };
+        let how = [End::Dead, End::Dead, End::SignedOut, End::Full][self.rng.random_range(0..4)];
+        self.storage.end_after(n, how);
+        how
     }
 
     async fn repair(&mut self) -> locktight_core::Result<()> {
@@ -691,16 +714,26 @@ impl World {
     }
 }
 
-async fn run_chaos(seed: u64, ops: usize) {
+async fn run_chaos(seed: u64, ops: usize, kind: Kind, tight: Tight) {
     let tmp = tempfile::tempdir().unwrap();
-    let mut w = World::new(seed, tmp.path()).await;
+    let mut w = World::new(seed, tmp.path(), kind, tight).await;
     for step in 0..ops {
+        if w.rng.random_bool(0.08)
+            && let Some(what) = w.storage.owner(w.counter)
+        {
+            w.log.push(format!("   {what}"));
+        }
         let crash = w.rng.random_bool(0.15);
-        if crash {
-            let n = w.rng.random_range(0..80);
-            w.faulty.set_crash_after(Some(n));
+        let lease = w.lease().await;
+        let how = crash.then(|| w.crash_within(80));
+        // Another program leaves 4 KiB to 8 MiB.
+        let left = (w.disk.is_some() && w.rng.random_bool(0.4))
+            .then(|| 1u64 << w.rng.random_range(12..24));
+        if let (Some(d), Some(left)) = (&w.disk, left) {
+            d.fill(left);
         }
         let before = w.model.clone();
+        let late = w.storage.late_lists();
         let which = w.rng.random_range(0..100);
         let (desc, expected, result) = match which {
             0..30 => w.op_put_new().await,
@@ -715,21 +748,42 @@ async fn run_chaos(seed: u64, ops: usize) {
         let expected = expected.unwrap_or_else(|| before.clone());
         w.log.push(format!(
             "#{step} {desc}{}",
-            if crash { " [crash armed]" } else { "" }
+            how.map_or(String::new(), |h| format!(" [crash armed: {h:?}]"))
+                + &left.map_or(String::new(), |l| format!(" [{} KiB left]", l >> 10))
         ));
-        w.faulty.set_crash_after(None);
+        w.storage.back();
+        if let Some(d) = &w.disk {
+            d.make_room();
+        }
+        if result.is_ok() && !crash && left.is_none() {
+            // Only a crash leaves the lease behind, for the 15 minutes until it runs out.
+            let now = w.lease().await;
+            assert!(
+                now.is_none() || now == lease,
+                "{}",
+                w.describe_failure("done, and the lease is still taken")
+            );
+        }
         if let Err(e) = &result {
-            if !crash {
+            let full = e.is_disk_full() || matches!(e, locktight_core::Error::NoRoom(_));
+            if !crash && !(left.is_some() && full) {
                 panic!(
                     "{}",
-                    w.describe_failure(&format!("operation failed without an injected crash: {e}"))
+                    w.describe_failure(&format!(
+                        "operation failed without an injected crash: {e} ({e:?})"
+                    ))
                 );
             }
-            // Simulate a restart: a fresh process opens the vault from disk.
             w.crashes += 1;
             w.may_have_orphans = true;
             w.log.push(format!("   crashed: {e}"));
-            w.reopen().await;
+            // A restart: a new process opens the vault from disk. With room again, the same one can
+            // go on too.
+            if crash || w.vault.is_none() || w.rng.random_bool(0.5) {
+                w.reopen().await;
+            } else {
+                w.log.push("   the same process goes on".into());
+            }
             // Opening never publishes: an unfinished upload waits for a reviewed resume, which
             // is what the person does next.
             let v = w.v();
@@ -779,7 +833,8 @@ async fn run_chaos(seed: u64, ops: usize) {
         }
         w.model = if took_effect { expected } else { before };
         w.apply_bookkeeping(took_effect, &desc);
-        if desc == "gc" && result.is_ok() {
+        // What a late list does not show is left for the next Clean Up.
+        if desc == "gc" && result.is_ok() && w.storage.late_lists() == late {
             w.may_have_orphans = false;
         }
         // CHAOS_FULL=1 checks parity after every step, which names the step at fault.
@@ -798,7 +853,7 @@ async fn run_chaos(seed: u64, ops: usize) {
     }
 
     // Final: GC everything, then there must be no orphans and nothing pending.
-    w.faulty.set_transient_rate(0.0);
+    w.storage.trouble(false);
     let v = w.v();
     let plan = v.plan_gc(None).await.unwrap();
     v.execute_gc(plan).await.unwrap();
@@ -838,15 +893,20 @@ async fn run_chaos(seed: u64, ops: usize) {
         w.describe_failure("final contents differ")
     );
 
+    // A crash may have left the lease. The next change by the same Mac gives it back, so that
+    // another Mac need not wait.
+    w.v().hold_write().await.unwrap();
+    w.v().end_hold().await.unwrap();
+    assert_eq!(w.lease().await, None);
+
     // A brand-new Mac recovers everything from the 24 words.
     w.vault = None;
+    w.storage.prompt(true);
     let home2 = Home::new(w.tmp.join("home2")).unwrap();
     let mut v2 = Vault::recover(
         &home2,
-        BackendSpec::Local {
-            path: w.drive.clone(),
-        },
-        w.backend.clone(),
+        w.storage.spec(),
+        w.storage.open_elsewhere(),
         &w.words,
         b"other mac",
         KdfParams::INSECURE_FAST,
@@ -869,10 +929,11 @@ async fn run_chaos(seed: u64, ops: usize) {
     std::fs::write(extra.join("big.bin"), vec![7u8; 3 * 1024 * 1024]).unwrap();
     // A Mac that joined with the recovery kit starts read-only until it is made the writer.
     let plan = v2.plan_put(&[extra.join("big.bin")], "/v2").unwrap();
-    assert!(matches!(
-        v2.execute_put(plan).await,
-        Err(locktight_core::Error::ReadOnly(_))
-    ));
+    let refused = v2.execute_put(plan).await.map(|_| ());
+    assert!(
+        matches!(refused, Err(locktight_core::Error::ReadOnly(_))),
+        "{refused:?}"
+    );
     let t = v2.plan_takeover().await.unwrap();
     v2.take_over_writer(t.token, true).await.unwrap();
     let plan = v2.plan_put(&[extra.join("big.bin")], "/v2").unwrap();
@@ -886,16 +947,16 @@ async fn run_chaos(seed: u64, ops: usize) {
     assert_eq!(audit.unprotected_sealed, 0);
     eprintln!(
         "chaos seed {seed}: one content per key in {}",
-        w.seen.assert_one_content_per_key()
+        w.storage.seen.assert_one_content_per_key()
     );
     eprintln!(
-        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {} transient faults absorbed, {} repairs",
+        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {}, {} repairs",
         w.model.len(),
         w.model.values().map(|v| v.len()).sum::<usize>(),
         w.crashes,
         w.crash_before,
         w.crash_after,
-        w.faulty.injected(),
+        w.storage.failures(),
         w.repairs
     );
 }
@@ -908,22 +969,48 @@ fn ops() -> usize {
 }
 
 macro_rules! chaos_seeds {
-    ($($name:ident = $seed:expr),*) => {$(
+    ($kind:expr, $first:ident = $one:expr $(, $name:ident = $seed:expr)*) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn $name() {
-            if let Ok(s) = std::env::var("CHAOS_SEED") {
-                if stringify!($name) != "chaos_seed_1" { return; }
-                run_chaos(s.parse().unwrap(), ops()).await;
-            } else {
-                run_chaos($seed, ops()).await;
-            }
+        async fn $first() {
+            let seed = std::env::var("CHAOS_SEED").map_or($one, |s| s.parse().unwrap());
+            run_chaos(seed, ops(), $kind, Tight::No).await;
         }
-    )*};
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn $name() {
+                if std::env::var_os("CHAOS_SEED").is_none() {
+                    run_chaos($seed, ops(), $kind, Tight::No).await;
+                }
+            }
+        )*
+    };
 }
 
 chaos_seeds!(
+    Kind::Folder,
     chaos_seed_1 = 1,
     chaos_seed_2 = 0xC0FFEE,
     chaos_seed_3 = 20261216,
     chaos_seed_4 = 7_777_777
 );
+
+// The same, over the real client for Google Drive.
+chaos_seeds!(
+    Kind::Drive,
+    drive_seed_1 = 1,
+    drive_seed_2 = 2,
+    drive_seed_3 = 3
+);
+
+/// Another program fills a disk now and then: this Mac's own, or the one that holds the vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_mac_1() {
+    let seed = std::env::var("CHAOS_SEED").map_or(1, |s| s.parse().unwrap());
+    run_chaos(seed, ops(), Kind::Folder, Tight::Mac).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_storage_1() {
+    let seed = std::env::var("CHAOS_SEED").map_or(1, |s| s.parse().unwrap());
+    run_chaos(seed, ops(), Kind::Folder, Tight::Storage).await;
+}

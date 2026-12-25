@@ -371,19 +371,20 @@ async fn three_losses_in_one_stripe_are_reported_not_guessed() {
     let plan = fx.v.plan_repair().await.unwrap();
     assert!(plan.stripes.is_empty());
     assert_eq!(plan.unrepairable.len(), 3);
-    assert!(plan.unrepairable.iter().any(|u| !u.files.is_empty()));
+    let named = plan.unrepairable.iter().flat_map(|u| u.files.clone());
+    let lost: std::collections::BTreeSet<String> = named.collect();
+    assert!(!lost.is_empty() && lost.len() < fx.files.len());
     let rep = fx.v.execute_repair(plan).await.unwrap();
     assert_eq!(rep.blobs_rebuilt, 0);
     assert_eq!(fx.v.version(), version, "nothing changed");
-    // Files elsewhere are still readable.
-    let intact: Vec<String> = fx
-        .files
-        .keys()
-        .filter(|p| p.contains("small/f0"))
-        .cloned()
-        .collect();
-    for p in intact {
-        let _ = fx.v.read_to_memory(&p).await;
+    // Files elsewhere are still readable, and exactly the others are named.
+    for (p, data) in &fx.files.clone() {
+        let read = fx.v.read_to_memory(p).await;
+        assert_eq!(
+            read.as_ref().ok(),
+            (!lost.contains(p)).then_some(data),
+            "{p}"
+        );
     }
 }
 
@@ -420,7 +421,7 @@ async fn a_key_that_is_used_twice_is_noticed() {
         let mut blob = BlobBuilder::with_id(&keys, geometry, 256 * 1024, id);
         blob.append(text.as_bytes());
         let mut up = b.begin_blob(&id, BLOB).await.unwrap();
-        for c in blob.finish().0 {
+        for c in blob.seal() {
             up.put_chunk(&c).await.unwrap();
         }
         up.abort().await;
@@ -463,7 +464,7 @@ async fn check_finds_flipped_bytes_and_repair_fixes_only_those_frames() {
         "bytes restored exactly"
     );
     // The damaged copy is in the trash, not deleted.
-    let trashed = fx.drive_dir().join(".trash").join(blob_name(&victim));
+    let trashed = fx.drive_dir().join("Trash").join(blob_name(&victim));
     assert_eq!(std::fs::read(trashed).unwrap(), bytes);
     fx.assert_healthy().await;
     assert!(fx.full_check().await.is_clean());
@@ -554,6 +555,20 @@ async fn check_pauses_and_resumes_without_downloading_again() {
         plan.objects_remaining,
         objects - paused.objects_checked as usize
     );
+    // To look at what another check would do changes nothing.
+    for (sample, restart) in [(Some(0.05), false), (None, true)] {
+        let opts = CheckOptions {
+            sample,
+            restart,
+            ..Default::default()
+        };
+        let other = fx.v.plan_check(&opts).unwrap();
+        assert_eq!(other.discards, Some(paused.objects_checked as usize));
+        assert!(!other.resuming && other.notice().contains("cannot be continued"));
+        let again = fx.v.plan_check(&CheckOptions::default()).unwrap();
+        assert!(again.resuming && again.discards.is_none());
+        assert_eq!(again.objects_remaining, plan.objects_remaining);
+    }
     let second =
         fx.v.check(&CheckOptions::default(), Arc::new(AtomicBool::new(false)))
             .await
@@ -606,6 +621,35 @@ async fn check_pauses_and_resumes_without_downloading_again() {
     }
 }
 
+/// Two Macs can both make a version with the same number, and only one of them stays. A check that
+/// was paused with the other one goes on with what is there now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_check_follows_another_list_of_the_same_number() {
+    let mut fx = fixture(3, 1).await;
+    let stopped = Arc::new(AtomicBool::new(true));
+    let r = fx.v.check(&CheckOptions::default(), stopped).await.unwrap();
+    assert!(matches!(r, CheckOutcome::Paused(_)));
+    let p = (fx.home.vault_dir(&fx.id)).join("check/state.json");
+    let mut st: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let version = st["catalog_version"].clone();
+    let own = st["queue"].as_array().unwrap().clone();
+    let theirs = serde_json::json!({"Blob": {"id": "00112233445566778899aabbccddeeff"}});
+    st["queue"] = [vec![theirs], own[1..].to_vec()].concat().into();
+    st["commit"] = "another".into();
+    st.as_object_mut().unwrap().remove("sum");
+    std::fs::write(&p, st.to_string()).unwrap();
+    let options = CheckOptions::default();
+    let goes_on = fx.v.check(&options, Arc::default());
+    let r = tokio::time::timeout(Duration::from_secs(60), goes_on).await;
+    let CheckOutcome::Finished(r) = r.expect("it never ends").unwrap() else {
+        panic!("paused");
+    };
+    assert_eq!(serde_json::json!(fx.v.version()), version);
+    assert!(r.is_clean() && r.files_unverified == 0, "{r:?}");
+    assert_eq!(r.files_verified as usize, fx.files.len());
+    assert_eq!(r.objects_checked as usize, own.len());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sample_checks_a_fraction() {
     let mut fx = fixture(4, 2).await;
@@ -635,6 +679,12 @@ async fn sample_checks_a_fraction() {
         }
         CheckOutcome::Paused(_) => panic!(),
     }
+    // Who asks for a check and gets the rest of a paused quick one is told.
+    let stopped = Arc::new(AtomicBool::new(true));
+    fx.v.check(&opts, stopped).await.unwrap();
+    let plan = fx.v.plan_check(&CheckOptions::default()).unwrap();
+    assert!(plan.resuming && plan.notice().contains("paused quick check"));
+    assert!(!all.notice().contains("quick"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -515,7 +515,7 @@ async fn slow_mode_reads_only_what_is_asked_and_pins_survive_eviction() {
         before,
         "pinned data was evicted"
     );
-    assert_eq!(fs.store.pages.pins(), ["/docs"]);
+    assert_eq!(fs.pins(), ["/docs"]);
     // big.bin was not pinned, so its page was evicted.
     let id = ino(&fs, "/big.bin").await.unwrap();
     fs.op_read(id, 0, 1024).await.unwrap();

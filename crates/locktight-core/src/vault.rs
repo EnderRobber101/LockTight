@@ -9,23 +9,30 @@
 //! 4. Delete PENDING_GC blobs and old snapshots from the backend.
 
 use crate::attrs::Attrs;
-use crate::backend::{DynBackend, ObjectInfo, ObjectKind, RetryPolicy, delete_unfinished, retry};
+use crate::backend::{
+    DynBackend, ObjectInfo, ObjectKind, RetryPolicy, Stored, delete_unfinished, list_whole,
+    look_again, read_if_good, retry,
+};
+use crate::backup::target::DirId;
 use crate::catalog::*;
 use crate::consts::*;
+use crate::control_files::{LIST, ListState, list_file, open_list, write_list};
 use crate::crypto::{KdfParams, RecoverySeed, SecretKey32, VaultKeys, random_array, sha512};
 use crate::error::{Error, Result};
 use crate::format::{Geometry, decrypt_frames};
-use crate::home::{Home, write_atomic};
+use crate::home::{Home, load, save, write_atomic};
 use crate::lease::Lease;
 use crate::lease::LockCodec;
-use crate::local_blob::{LocalBlob, read_local};
+use crate::local_blob::LocalBlob;
 use crate::names::{ObjectName, config_name, object_name};
+use crate::own_places::{self, OwnPlaces};
 use crate::packer::{PackItem, PackOutput, PackSource, Packer, PackerConfig};
 use crate::preflight::{ChangeSet, FileChange, LeftOut, MetaChange, Overwrite, Rename, Skipped};
 use crate::progress::Progress;
 use crate::reader::{BlobLoc, FileSink, FileTarget, ReadCtx, ReadFile, read_files};
 use crate::restore_names::RestoreNames;
 use crate::snapshot::decode_snapshot;
+use crate::spelling::with_tail;
 use crate::vaultfile::{KeyFile, VaultConfig};
 use crate::writer::WRITER_META;
 use bytes::Bytes;
@@ -106,6 +113,13 @@ pub(crate) struct LocalState {
     pub(crate) old_configs: Vec<String>,
 }
 
+impl LocalState {
+    /// A record that is lost or damaged says nothing, as on a new Mac.
+    pub(crate) fn load(vault_dir: &Path) -> LocalState {
+        load(&vault_dir.join(STATE_FILE)).unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct TailState {
     blob_id: String,
@@ -120,6 +134,11 @@ pub struct DestroyReport {
     pub bytes: u64,
 }
 
+/// Whoever shows the vault's files. It is called when what the vault holds has changed, also in the
+/// middle of a job: the data of the file list before may be gone soon.
+pub type Follower =
+    Arc<dyn for<'a> Fn(&'a mut Vault) -> futures::future::LocalBoxFuture<'a, ()> + Send + Sync>;
+
 pub struct Vault {
     pub(crate) dir: PathBuf,
     pub config: VaultConfig,
@@ -131,7 +150,12 @@ pub struct Vault {
     pub(crate) geometry: Geometry,
     holder: String,
     pub(crate) state: LocalState,
-    tail_cache: Option<(String, Arc<LocalBlob>)>,
+    /// The same as it was when this process last read or wrote it.
+    state_on_disk: LocalState,
+    pub(crate) tail_cache: Option<(String, Arc<LocalBlob>)>,
+    /// The Active Tail (its id in storage) if it is damaged there or gone, so that it is not
+    /// downloaded for every read.
+    bad_tail: Option<String>,
     pub(crate) lease: Option<Lease>,
     /// This Mac's per-vault write gate, held from `acquire_lease` to `release`.
     gate: Option<crate::write_gate::WriteGate>,
@@ -143,6 +167,63 @@ pub struct Vault {
     /// The next commit records this Mac as the vault's writer.
     pub(crate) claim_writer: bool,
     in_txn: bool,
+    /// The file that `catalog` has open. Another process can put a new one in its place.
+    pub(crate) list_file: Option<FileId>,
+    /// When the working copy of the file list was last known to be good (`mend_list`).
+    pub(crate) list_checked: Option<crate::control_files::ListCheck>,
+    /// The signed file list took the working copy's place in the last sync. Plans made before are
+    /// void.
+    pub(crate) mended: bool,
+    set_up_again: bool,
+    pub(crate) notes: Vec<String>,
+    pub follower: Option<Follower>,
+}
+
+/// Read one of the files without which this Mac cannot open the vault.
+fn needed<T: serde::de::DeserializeOwned>(dir: &Path, file: &str) -> Result<T> {
+    load(&dir.join(file)).map_err(|why| made_again(file, &why))
+}
+
+fn made_again(file: &str, why: &str) -> Error {
+    let what = match file {
+        KEY_FILE => "key file",
+        _ => "settings file",
+    };
+    Error::Refused(format!(
+        "this Mac's {what} for the vault cannot be used ({why}). Your files are not affected, and \
+         changes that wait on this Mac stay. To open the vault again, set a new passphrase with \
+         your recovery kit (Forgot Your Passphrase, or `locktight recover`)"
+    ))
+}
+
+const KEY_FILE: &str = "keyfile.json";
+const SETTINGS_FILE: &str = "vault.json";
+const STATE_FILE: &str = "state.json";
+
+/// Seal the vault's keys under a new passphrase, and keep a quick-unlock slot that is there.
+fn write_key_file(dir: &Path, keys: &VaultKeys, passphrase: &[u8], kdf: KdfParams) -> Result<()> {
+    let path = dir.join(KEY_FILE);
+    let mut kf = KeyFile::wrap(keys, passphrase, kdf)?;
+    kf.quick = load::<KeyFile>(&path).ok().and_then(|k| k.quick);
+    save(&path, &kf)
+}
+
+/// The version of the newest file list in `there`.
+fn newest_list(there: &[(ObjectName, ObjectInfo)]) -> u64 {
+    let version = |(n, _): &(ObjectName, ObjectInfo)| match n {
+        ObjectName::Snapshot(v) => Some(*v),
+        _ => None,
+    };
+    there.iter().filter_map(version).max().unwrap_or(0)
+}
+
+/// A plan was made with a file list that turned out to be damaged.
+pub(crate) fn list_was_damaged() -> Error {
+    Error::Stale(
+        "this Mac's copy of the file list was damaged, and the last signed copy has taken its \
+         place. The vault was not changed. Please review the changes again"
+            .into(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +353,8 @@ pub struct GetReport {
     pub files: u64,
     pub bytes: u64,
     pub dirs: u64,
+    /// Files that could not be read back as they were saved, and why. Nothing is written for them.
+    pub failed: Vec<(String, String)>,
     /// Items written under another name, because the disk sees two names as the same.
     pub renamed: Vec<Rename>,
 }
@@ -415,7 +498,7 @@ impl Vault {
         settings: Settings,
     ) -> Result<(Vault, RecoverySeed)> {
         let dir = home.vault_dir(&vault_id);
-        if dir.join("keyfile.json").exists() {
+        if dir.join(KEY_FILE).exists() {
             return Err(Error::Exists(format!(
                 "a local vault {} already exists",
                 hex::encode(vault_id)
@@ -426,15 +509,11 @@ impl Vault {
         let seed = RecoverySeed::generate();
         let created = now_unix();
         let config = VaultConfig::new(&keys, geometry, &seed.kem_secret().public(), created)?;
-        let cfg_bytes = serde_json::to_vec_pretty(&config)?;
         let sealed = Bytes::from(config.seal_for_drive()?);
         let sealed_name = config_name(&config.recovery_public);
         std::fs::create_dir_all(&dir)?;
-        write_atomic(
-            &dir.join("keyfile.json"),
-            &serde_json::to_vec_pretty(&KeyFile::wrap(&keys, passphrase, kdf)?)?,
-        )?;
-        write_atomic(&dir.join("vault.json"), &cfg_bytes)?;
+        write_key_file(&dir, &keys, passphrase, kdf)?;
+        save(&dir.join(SETTINGS_FILE), &config)?;
         retry(&settings.retry, "upload vault config", || {
             backend.put_named(ObjectKind::VaultConfig, &sealed_name, sealed.clone())
         })
@@ -508,12 +587,7 @@ impl Vault {
     }
 
     fn read_key_file(home: &Home, vault_id: &[u8; 16]) -> Result<KeyFile> {
-        let dir = home.vault_dir(vault_id);
-        Ok(serde_json::from_slice(
-            &std::fs::read(dir.join("keyfile.json")).map_err(|_| {
-                Error::NotFound(format!("no key file for vault {}", hex::encode(vault_id)))
-            })?,
-        )?)
+        needed(&home.vault_dir(vault_id), KEY_FILE)
     }
 
     /// Add a quick-unlock slot to this Mac's key file (needs the passphrase) and return its key.
@@ -526,10 +600,7 @@ impl Vault {
         let mut kf = Self::read_key_file(home, &vault_id)?;
         let keys = kf.unwrap(passphrase)?;
         let k = kf.add_quick(&keys, now_unix());
-        write_atomic(
-            &home.vault_dir(&vault_id).join("keyfile.json"),
-            &serde_json::to_vec_pretty(&kf)?,
-        )?;
+        save(&home.vault_dir(&vault_id).join(KEY_FILE), &kf)?;
         Ok(k)
     }
 
@@ -538,10 +609,7 @@ impl Vault {
         let mut kf = Self::read_key_file(home, &vault_id)?;
         let had = kf.quick.take().is_some();
         if had {
-            write_atomic(
-                &home.vault_dir(&vault_id).join("keyfile.json"),
-                &serde_json::to_vec_pretty(&kf)?,
-            )?;
+            save(&home.vault_dir(&vault_id).join(KEY_FILE), &kf)?;
         }
         Ok(had)
     }
@@ -560,16 +628,16 @@ impl Vault {
     ) -> Result<Vault> {
         let dir = home.vault_dir(&vault_id);
         // The Drive copy of the config is sealed to the recovery kit, so it cannot stand in here.
-        let config: VaultConfig =
-            serde_json::from_slice(&std::fs::read(dir.join("vault.json")).map_err(|_| {
-                Error::NotFound(format!(
-                    "{} is missing; set this Mac up again with `locktight recover`",
-                    dir.join("vault.json").display()
-                ))
-            })?)?;
-        config.verify(&keys)?;
-        let catalog = Catalog::open(&dir.join("catalog.db"))?;
-        Vault::assemble(home, dir, config, keys, catalog, backend, settings)
+        let config: VaultConfig = needed(&dir, SETTINGS_FILE)?;
+        config.verify(&keys).map_err(|e| match e {
+            Error::NewerVersion(_) => e,
+            e => made_again(SETTINGS_FILE, &e.to_string()),
+        })?;
+        let (catalog, notes) = open_list(&dir, &keys)?;
+        let mut v = Vault::assemble(home, dir, config, keys, catalog, backend, settings)?;
+        v.notes = notes;
+        v.mend_list()?;
+        Ok(v)
     }
 
     /// Set up this Mac from the printed recovery kit.
@@ -586,6 +654,7 @@ impl Vault {
     ) -> Result<Vault> {
         let seed = RecoverySeed::from_words(words)?;
         let name = config_name(&seed.kem_secret().public());
+        backend.look_for(&name);
         let copies = retry(&settings.retry, "fetch vault config", || {
             backend.get_copies(ObjectKind::VaultConfig, &name)
         })
@@ -620,28 +689,21 @@ impl Vault {
         let config_sha512 = hex::encode(sha512(&b));
         let vault_id = config.vault_id_bytes()?;
         let dir = home.vault_dir(&vault_id);
-        if dir.join("keyfile.json").exists() {
-            return Err(Error::Exists(format!(
-                "vault {} is already set up on this Mac (remove {} to redo recovery)",
-                hex::encode(vault_id),
-                dir.display()
-            )));
+        let has = |f: &str| dir.join(f).exists();
+        if has(KEY_FILE) || has(STATE_FILE) || has(crate::control_files::SIGNED_COPY) {
+            let (fresh, wrap) = ((config, config_sha512), (passphrase, kdf));
+            return Self::set_up_again(home, spec, backend, words, fresh, keys, wrap, settings)
+                .await;
         }
         std::fs::create_dir_all(&dir)?;
-        write_atomic(
-            &dir.join("keyfile.json"),
-            &serde_json::to_vec_pretty(&KeyFile::wrap(&keys, passphrase, kdf)?)?,
-        )?;
-        write_atomic(
-            &dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&config)?,
-        )?;
+        write_key_file(&dir, &keys, passphrase, kdf)?;
+        save(&dir.join(SETTINGS_FILE), &config)?;
         for f in [
             "catalog.db",
             "catalog.db-wal",
             "catalog.db-shm",
             "tail.bin",
-            "state.json",
+            STATE_FILE,
             crate::control_files::SIGNED_COPY,
         ] {
             let _ = std::fs::remove_file(dir.join(f));
@@ -666,13 +728,13 @@ impl Vault {
             // Leave nothing half set up, so recovery can simply be run again once fixed.
             drop(v);
             for f in [
-                "keyfile.json",
-                "vault.json",
+                KEY_FILE,
+                SETTINGS_FILE,
                 "catalog.db",
                 "catalog.db-wal",
                 "catalog.db-shm",
                 "tail.bin",
-                "state.json",
+                STATE_FILE,
                 "name",
                 crate::control_files::SIGNED_COPY,
             ] {
@@ -684,6 +746,71 @@ impl Vault {
         Ok(v)
     }
 
+    /// [`Vault::recover`] on a Mac that has the vault already: its passphrase was forgotten, or its
+    /// key file or settings are damaged. They are made again. Everything else on this Mac stays,
+    /// because there may be changes in it that are nowhere else.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_up_again(
+        home: &Home,
+        spec: crate::backend::BackendSpec,
+        backend: DynBackend,
+        words: &str,
+        (config, config_sha512): (VaultConfig, String),
+        keys: VaultKeys,
+        (passphrase, kdf): (&[u8], KdfParams),
+        settings: Settings,
+    ) -> Result<Vault> {
+        let vault_id = keys.vault_id();
+        let dir = home.vault_dir(&vault_id);
+        let kept =
+            load(&dir.join(SETTINGS_FILE)).is_ok_and(|c: VaultConfig| c.verify(&keys).is_ok());
+        if !kept {
+            save(&dir.join(SETTINGS_FILE), &config)?;
+        }
+        write_key_file(&dir, &keys, passphrase, kdf)?;
+        home.register_vault(&vault_id, spec, config.created_at)?;
+        let mut v = Self::open_local(home, vault_id, backend, keys, settings)?;
+        v.set_up_again = true;
+        if !kept || v.state.config_sha512.is_none() {
+            v.state.config_sha512 = Some(config_sha512);
+            v.save_state()?;
+        }
+        if v.version() < v.state.high_water {
+            // This Mac's own list is gone, so there is none to put back. Like a new Mac, it takes
+            // what is there, and says so.
+            let newest = v.remote_versions().await?.last().copied().unwrap_or(0);
+            if (1..v.state.high_water).contains(&newest) {
+                v.notes.push(format!(
+                    "The newest file list on {} is v{newest}. This Mac had seen v{} before its own \
+                     copy was lost. What was changed in between is missing.",
+                    v.backend.describe(),
+                    v.state.high_water
+                ));
+                v.state.high_water = newest;
+                v.state.uploaded_version = v.state.uploaded_version.min(newest);
+                v.save_state()?;
+            }
+        }
+        let mut v = v.opened().await?;
+        // These words opened the vault from storage just now. That is what a confirmation asks for.
+        if v.kit_pending()
+            && let Err(e) = v.confirm_recovery_kit(words).await
+        {
+            tracing::warn!("confirming the recovery kit: {e}");
+        }
+        Ok(v)
+    }
+
+    /// Whether the last [`Vault::sync_down`] replaced a damaged working copy of the file list.
+    pub fn list_was_mended(&self) -> bool {
+        self.mended
+    }
+
+    /// Whether [`Vault::recover`] found the vault on this Mac and gave it a new passphrase.
+    pub fn was_here(&self) -> bool {
+        self.set_up_again
+    }
+
     fn assemble(
         home: &Home,
         dir: PathBuf,
@@ -693,11 +820,10 @@ impl Vault {
         backend: DynBackend,
         settings: Settings,
     ) -> Result<Vault> {
-        let state: LocalState = std::fs::read(dir.join("state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let state = LocalState::load(&dir);
         let geometry = config.geometry;
+        let list_file = list_file(&dir);
+        backend.look_for(&config_name(&config.recovery_public));
         Ok(Vault {
             dir,
             config,
@@ -708,28 +834,29 @@ impl Vault {
             progress: Arc::new(Progress::default()),
             geometry,
             holder: home.install_id()?,
+            state_on_disk: state.clone(),
             state,
             tail_cache: None,
+            bad_tail: None,
             lease: None,
             gate: None,
             setting_up: false,
             hold: false,
             claim_writer: false,
             in_txn: false,
+            list_file,
+            list_checked: None,
+            mended: false,
+            set_up_again: false,
+            notes: Vec::new(),
+            follower: None,
         })
     }
 
     /// Re-wrap the master key under a new passphrase. A quick-unlock slot (Touch ID) is kept:
     /// it is sealed under its own key, not the passphrase.
     pub fn change_passphrase(&self, new_passphrase: &[u8], kdf: KdfParams) -> Result<()> {
-        let path = self.dir.join("keyfile.json");
-        let quick = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<KeyFile>(&b).ok())
-            .and_then(|k| k.quick);
-        let mut kf = KeyFile::wrap(&self.keys, new_passphrase, kdf)?;
-        kf.quick = quick;
-        write_atomic(&path, &serde_json::to_vec_pretty(&kf)?)
+        write_key_file(&self.dir, &self.keys, new_passphrase, kdf)
     }
 
     pub fn vault_id(&self) -> [u8; 16] {
@@ -765,27 +892,58 @@ impl Vault {
 
     pub(crate) fn check_plan_version(&self, planned: u64) -> Result<()> {
         if self.version() != planned {
-            return Err(Error::Invalid(format!(
-                "the catalog changed since the plan was made (v{planned} -> v{}); please re-run",
-                self.version()
-            )));
+            return Err(Error::Invalid(
+                "the vault changed since the preview was made, so nothing was done; review it again"
+                    .into(),
+            ));
         }
         Ok(())
     }
 
-    pub(crate) fn save_state(&self) -> Result<()> {
-        write_atomic(
-            &self.dir.join("state.json"),
-            &serde_json::to_vec_pretty(&self.state)?,
-        )
+    /// Save what this process has changed in its record of the vault. The app, the Finder mount and
+    /// commands in Terminal can have the vault open at once, and each keeps what the others wrote.
+    pub(crate) fn save_state(&mut self) -> Result<()> {
+        let _turn = crate::home::my_turn(&self.dir.join("state.lock"));
+        self.look_at_state()?;
+        save(&self.dir.join(STATE_FILE), &self.state)?;
+        self.state_on_disk = self.state.clone();
+        Ok(())
+    }
+
+    /// Take over what other processes have written since this one last read the record.
+    pub(crate) fn look_at_state(&mut self) -> Result<()> {
+        let Ok(now) = load::<LocalState>(&self.dir.join(STATE_FILE)) else {
+            return Ok(()); // lost or damaged: this process knows it best
+        };
+        let mut s = crate::home::merged(&self.state_on_disk, &self.state, &now)?;
+        // These two only go up, unless this process sets them back on purpose.
+        let up = |of: fn(&LocalState) -> u64| {
+            let (before, mine) = (of(&self.state_on_disk), of(&self.state));
+            if mine < before {
+                mine
+            } else {
+                mine.max(of(&now))
+            }
+        };
+        s.high_water = up(|s| s.high_water);
+        s.uploaded_version = up(|s| s.uploaded_version);
+        self.state = s;
+        self.state_on_disk = now;
+        Ok(())
     }
 
     // ================================================================ lease & sync
+
+    /// Whether this handle holds this Mac's write gate.
+    pub(crate) fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
 
     pub(crate) async fn acquire_lease(&mut self) -> Result<()> {
         // This Mac first (before anything is written to storage), then the other Macs.
         if self.gate.is_none() {
             self.gate = Some(crate::write_gate::WriteGate::try_acquire(&self.dir)?);
+            self.look_at_state()?;
         }
         if self.lease.is_none() {
             self.lease = Some(
@@ -828,8 +986,15 @@ impl Vault {
 
     /// The same for work that adds no files, and that must not wait for the recovery kit.
     pub(crate) async fn begin_write_without_kit(&mut self, allow_pending: bool) -> Result<()> {
+        self.refuse_reader().await?;
         self.acquire_lease().await?;
-        if let SyncOutcome::LocalAheadReadOnly(v) = self.sync_down(false).await?
+        // Whole blobs that a repair left here when it was killed.
+        let _ = std::fs::remove_dir_all(self.repair_dir());
+        let synced = self.sync_down(false).await?;
+        if self.mended {
+            return Err(list_was_damaged());
+        }
+        if let SyncOutcome::LocalAheadReadOnly(v) = synced
             && !allow_pending
         {
             return Err(Error::PendingUpload(format!(
@@ -901,12 +1066,109 @@ impl Vault {
     /// This vault's objects in the LockTight folder, classified by their keyed names. Files of
     /// other vaults (and anything else) do not decode and are left out.
     pub async fn remote_objects(&self) -> Result<Vec<(ObjectName, ObjectInfo)>> {
+        self.decoded(|_| true).await
+    }
+
+    /// [`Vault::remote_objects`], asked for as in [`list_whole`].
+    async fn decoded(
+        &self,
+        whole: impl Fn(&[ObjectInfo]) -> bool,
+    ) -> Result<Vec<(ObjectName, ObjectInfo)>> {
         let names = self.keys.names();
-        let list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        let list = list_whole(&self.backend, &self.settings.retry, whole).await?;
         Ok(list
             .into_iter()
             .filter_map(|o| names.decode(&o.name).map(|n| (n, o)))
             .collect())
+    }
+
+    /// The files in storage, to find out what of `c` is missing there. So the list is asked for
+    /// again while it lacks something.
+    pub(crate) async fn list_against(&self, c: &Catalog) -> Result<Stored> {
+        let then = c.in_use()?;
+        let objects = list_whole(&self.backend, &self.settings.retry, |l| {
+            l.iter().filter(|o| then.used.contains(&o.id)).count() == then.used.len()
+        })
+        .await?;
+        Ok(Stored::new(objects, then))
+    }
+
+    /// The files in storage, to find out what is there that the vault has no use for.
+    pub(crate) async fn list_storage(&self) -> Result<Stored> {
+        let then = self.catalog.in_use()?;
+        let list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        Ok(Stored::new(list, then))
+    }
+
+    /// The files in storage, and this Mac's file list as new as them. Without the newest list,
+    /// what another Mac has replaced looks lost, and what it has uploaded looks left over. With
+    /// `all`, storage is asked again while something of the list is missing.
+    pub(crate) async fn list_stored(&mut self, all: bool) -> Result<Stored> {
+        loop {
+            let (version, then) = {
+                let _one_moment = self.catalog.one_moment()?;
+                (self.version(), self.catalog.in_use()?)
+            };
+            let list = list_whole(&self.backend, &self.settings.retry, |l| {
+                let whole =
+                    || l.iter().filter(|o| then.used.contains(&o.id)).count() == then.used.len();
+                !all || whole() || self.has_newer_list(l, version)
+            })
+            .await?;
+            if self.has_newer_list(&list, version) {
+                self.fetch_newer_list().await?;
+            }
+            if self.version() == version {
+                let mut there = Stored::new(list, then);
+                there.version = Some(version);
+                return Ok(there);
+            }
+        }
+    }
+
+    fn has_newer_list(&self, list: &[ObjectInfo], version: u64) -> bool {
+        let names = self.keys.names();
+        list.iter()
+            .any(|o| matches!(names.decode(&o.name), Some(ObjectName::Snapshot(v)) if v > version))
+    }
+
+    /// If it cannot be had, that is for [`Vault::check_control_files`] to tell.
+    async fn fetch_newer_list(&mut self) -> Result<()> {
+        match self.catch_up().await {
+            Err(e) if e.is_out_of_reach() => Err(e),
+            Err(e) => {
+                tracing::warn!("fetching the newest file list: {e}");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Get what other Macs have uploaded, in the middle of a job.
+    pub(crate) async fn catch_up(&mut self) -> Result<SyncOutcome> {
+        let r = self.sync_down(false).await;
+        self.show_change().await;
+        r
+    }
+
+    pub async fn show_change(&mut self) {
+        if let Some(f) = self.follower.clone() {
+            f(self).await;
+        }
+    }
+
+    /// Something that the file list uses is gone from storage. That is no loss if another Mac has
+    /// replaced it, so look for a newer list, which can take some seconds to show.
+    pub async fn look_for_newer_list(&mut self) -> Result<()> {
+        let version = self.version();
+        let list = list_whole(&self.backend, &self.settings.retry, |l| {
+            self.has_newer_list(l, version)
+        })
+        .await?;
+        match self.has_newer_list(&list, version) {
+            true => self.fetch_newer_list().await,
+            false => Ok(()),
+        }
     }
 
     /// Every file in the LockTight folder, exactly as the storage provider sees it (name and
@@ -917,6 +1179,7 @@ impl Vault {
         let cfg = config_name(&self.config.recovery_public);
         let mut list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
         list.sort_by(|a, b| a.name.cmp(&b.name));
+        let _one_moment = self.catalog.one_moment()?;
         Ok(list
             .into_iter()
             .map(|o| {
@@ -961,11 +1224,19 @@ impl Vault {
     /// responsible for: which files' data a blob holds and how full it is, which blobs a parity
     /// file protects, which file list a snapshot is, and what Clean Up would do with leftovers.
     /// Worked out on this Mac from the catalog and the keys; nothing is downloaded.
-    pub async fn inspect_entries(&self) -> Result<Vec<InspectEntry>> {
+    pub async fn inspect_entries(&mut self) -> Result<Vec<InspectEntry>> {
         const MAX_FILES: usize = 50;
         let names = self.keys.names();
         let cfg = config_name(&self.config.recovery_public);
-        let left = self.classify_leftovers().await?;
+        let (there, _one_moment) = loop {
+            let there = self.list_stored(false).await?;
+            let now = self.catalog.one_moment()?;
+            if there.version == Some(self.version()) {
+                break (there, now);
+            }
+        };
+        let left = self.classify_leftovers(&there)?;
+        let mut list = there.objects;
         let orphan_ids: HashSet<String> = left.orphans.iter().map(|o| o.id.clone()).collect();
         let strays: HashMap<String, crate::maintenance::Stray> = left
             .strays
@@ -973,7 +1244,6 @@ impl Vault {
             .map(|s| (s.object.id.clone(), s))
             .collect();
         let queued: HashSet<String> = self.catalog.pending_deletes()?.into_iter().collect();
-        let mut list = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
         list.sort_by(|a, b| a.name.cmp(&b.name));
         let version = self.version();
         let retention = self.settings.snapshot_retention.max(1) as u64;
@@ -1218,6 +1488,7 @@ impl Vault {
     /// Blobs and snapshots go first, then the config, then the lease, so an interrupted run
     /// leaves a vault that `destroy` can finish (the local state is removed last).
     pub async fn destroy(mut self, home: &Home, approved: &[ObjectInfo]) -> Result<DestroyReport> {
+        self.refuse_reader().await?;
         self.acquire_lease().await?;
         let ours = match self.recheck_destroy(approved).await {
             Ok(o) => o,
@@ -1343,10 +1614,14 @@ impl Vault {
     /// one is there only when a Mac was cut off right after it found that another was faster.
     async fn valid_copies(&self, r: u64) -> Result<Vec<(Bytes, Vec<u8>)>> {
         let snap_name = self.keys.names().snapshot(r);
-        let copies = retry(&self.settings.retry, "download catalog", || {
-            self.backend.get_copies(ObjectKind::Catalog, &snap_name)
-        })
-        .await?;
+        let policy = &self.settings.retry;
+        let look = || {
+            retry(policy, "download catalog", || {
+                self.backend.get_copies(ObjectKind::Catalog, &snap_name)
+            })
+        };
+        let there = |c: &Vec<(String, Bytes)>| !c.is_empty();
+        let copies = look_again(&self.backend, policy, look, there).await?;
         let (mut valid, mut why) = (Vec::new(), None);
         for (_, data) in copies {
             let keys = self.keys.clone();
@@ -1380,8 +1655,76 @@ impl Vault {
 
     /// Reconcile the local catalog with the newest snapshot on the backend.
     pub async fn sync_down(&mut self, writable: bool) -> Result<SyncOutcome> {
-        let remote = self.remote_versions().await?;
-        let r = remote.last().copied().unwrap_or(0);
+        let had = self.version();
+        self.mended = false;
+        let damaged = matches!(self.mend_list()?, ListState::Damaged(_));
+        // This Mac knows of a list at least this new.
+        let names = self.keys.names();
+        let known = self.state.high_water.max(self.state.uploaded_version);
+        let has_it = |o: &ObjectInfo| matches!(names.decode(&o.name), Some(ObjectName::Snapshot(v)) if v >= known);
+        let there = self.decoded(|l| known == 0 || l.iter().any(has_it)).await?;
+        let outcome = match damaged {
+            true => self.start_from_storage(&there).await?,
+            false => self.follow_storage(writable, had, &there).await?,
+        };
+        if matches!(outcome, SyncOutcome::UpToDate | SyncOutcome::Downloaded(_))
+            && let Err(e) = self.forget_done_deletes(&there)
+        {
+            tracing::warn!("what is left to delete: {e}");
+        }
+        Ok(outcome)
+    }
+
+    /// A published list says what is to be deleted after it. The Mac that made it does that and
+    /// notes it in its own copy only, so on another Mac, or after this one's copy was replaced,
+    /// it looked as if that was still to be done.
+    fn forget_done_deletes(&self, there: &[(ObjectName, ObjectInfo)]) -> Result<()> {
+        let gone = |id: &str| !there.iter().any(|(_, o)| o.id == id);
+        for id in self.catalog.pending_deletes()? {
+            if gone(&id) {
+                self.catalog.clear_pending_delete(&id)?;
+            }
+        }
+        for b in self.catalog.blobs_in_state(BlobState::PendingGc)? {
+            if gone(&b.drive_file_id) {
+                self.catalog.delete_blob_row(&b.blob_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// This Mac's list is damaged and it has no signed copy of its own, so the newest one on storage
+    /// takes its place. If the damaged one was never published, that upload has to be done again:
+    /// publishing it would bring the damage to every Mac.
+    async fn start_from_storage(
+        &mut self,
+        there: &[(ObjectName, ObjectInfo)],
+    ) -> Result<SyncOutcome> {
+        let (r, seen) = (newest_list(there), self.state.high_water);
+        if r < seen.max(1) {
+            return Err(Error::Rollback(format!(
+                "this Mac's copy of the file list is damaged, it was v{seen}, and the newest one \
+                 on {} is v{r}. Nothing was changed. Look for the newer files in the Drive trash. \
+                 To go on with what is there, set this Mac up again with the recovery kit",
+                self.backend.describe()
+            )));
+        }
+        let unfinished = self.catalog.newest_commit().unwrap_or(0) > self.state.uploaded_version;
+        let (signed, sqlite) = self.fetch_snapshot(r).await?;
+        self.adopt_remote(&signed, &sqlite, r)?;
+        self.mended = true;
+        self.list_was_replaced(unfinished);
+        Ok(SyncOutcome::Downloaded(r))
+    }
+
+    /// `had`: the version that this Mac had before. `there`: what is on the backend.
+    async fn follow_storage(
+        &mut self,
+        writable: bool,
+        had: u64,
+        there: &[(ObjectName, ObjectInfo)],
+    ) -> Result<SyncOutcome> {
+        let r = newest_list(there);
         let l = self.version();
         if r == l && r > 0 && self.state.uploaded_version < l {
             // Our commit v{l} was never confirmed as uploaded (crash between upload and state
@@ -1441,18 +1784,41 @@ impl Vault {
                  --catalog-from-mac`) reviews putting this Mac's verified copy of v{l} back"
             )));
         }
-        if r > 0 && self.state.signed_copy != Some(r) {
-            // From before this Mac kept it, or it could not be written. Opening does not depend
-            // on it: damage to storage's copy is for `check` to report.
+        if r < self.state.high_water {
+            let (seen, place) = (self.state.high_water, self.backend.describe());
+            let what = match r {
+                0 => format!(
+                    "{place} holds no catalog for this vault any more, and this Mac's copy is \
+                     gone as well. It was v{seen}"
+                ),
+                _ => format!(
+                    "the newest catalog on {place} and on this Mac is v{r}, but this Mac has \
+                     already seen v{seen}"
+                ),
+            };
+            return Err(Error::Rollback(format!(
+                "{what}. Nothing was changed. Look for the newer files in the Drive trash. To go \
+                 on with what is there, set this Mac up again with the recovery kit"
+            )));
+        }
+        if r > 0 && !self.has_signed(r) {
+            // From before this Mac kept it, or it could not be written, or it was lost. Opening
+            // does not depend on it: damage to storage's copy is for `check` to report.
             match self.fetch_snapshot(r).await {
                 Ok((signed, _)) => {
                     self.keep_signed(r, &signed);
                     self.save_state()?;
+                    self.list_checked = None;
+                    self.mend_list()?;
                 }
                 Err(e) => tracing::warn!("keeping a copy of the published file list: {e}"),
             }
         }
-        Ok(SyncOutcome::UpToDate)
+        // The working copy may have been set back to this version just now.
+        Ok(match self.version() == had {
+            true => SyncOutcome::UpToDate,
+            false => SyncOutcome::Downloaded(r),
+        })
     }
 
     /// Replace the local catalog with a verified remote snapshot of version `r`.
@@ -1483,30 +1849,20 @@ impl Vault {
     }
 
     pub(crate) fn replace_catalog(&mut self, sqlite: &[u8]) -> Result<()> {
-        let path = self.dir.join("catalog.db");
-        let tmp = self.dir.join("catalog.db.download");
-        // On disk for good before it takes the old one's place: a power cut or a full disk must
-        // not leave half a catalog.
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            std::io::Write::write_all(&mut f, sqlite)?;
-            f.sync_all()
-        });
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        let new = write_list(&self.dir, sqlite)?;
         self.catalog = Catalog::open_in_memory()?; // closes the old connection
-        for ext in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(self.dir.join(format!("catalog.db{ext}")));
-        }
-        std::fs::rename(&tmp, &path)?;
-        self.catalog = Catalog::open(&path)?;
-        Ok(())
+        self.list_checked = None;
+        let placed = new.take_place(&self.dir);
+        self.catalog = Catalog::open(&self.dir.join(LIST))?;
+        self.list_file = list_file(&self.dir);
+        placed
     }
 
     // ================================================================ transactions & snapshots
 
     pub(crate) fn txn_begin(&mut self) -> Result<()> {
+        // The upload that comes before this can take hours.
+        self.need_good_list()?;
         self.catalog.conn().execute_batch("BEGIN IMMEDIATE")?;
         self.in_txn = true;
         Ok(())
@@ -1539,6 +1895,7 @@ impl Vault {
                 .insert_snapshot(v, (old > 0).then_some(old), now_unix())?;
             self.catalog
                 .recompute_blob_stats(self.geometry.capacity())?;
+            self.drop_unpublished();
             self.catalog.conn().execute_batch("COMMIT")?;
             Ok(v)
         })();
@@ -1567,16 +1924,19 @@ impl Vault {
             && self.state.uploaded_version < newest
         {
             return Err(Error::Locked(format!(
-                "another Mac published catalog v{newest} concurrently"
+                "another Mac published version {newest} of the file list meanwhile, so nothing \
+                 was published here"
             )));
         }
         let (data, sig) = self.sign_catalog(version).await?;
+        self.keep_unpublished(&data);
         let id = self.publish(version, &data).await?;
         self.catalog.set_snapshot_uploaded(version, &sig, &id)?;
         self.keep_signed(version, &data);
         self.state.uploaded_version = version;
         self.state.high_water = self.state.high_water.max(version);
         self.save_state()?;
+        self.show_change().await;
         self.process_pending_gc().await?;
         // Snapshot retention.
         let keep_from = version.saturating_sub(self.settings.snapshot_retention.max(1) as u64 - 1);
@@ -1668,7 +2028,8 @@ impl Vault {
         }
         if overtaken {
             return Err(Error::Locked(format!(
-                "another Mac published catalog v{newest} while this one was asleep or offline"
+                "another Mac published version {newest} of the file list while this one was \
+                 asleep or offline, so nothing was published here"
             )));
         }
         Ok(())
@@ -1725,6 +2086,9 @@ impl Vault {
 
     /// Make sure the Active Tail's plaintext is cached locally, downloading it only if the local
     /// copy is missing or stale (e.g. right after recovery on a new Mac).
+    ///
+    /// `None` also if storage has the tail damaged or not at all. What is left of it is then read
+    /// from there, like any other blob, and nothing is added to it (see `take_tail`).
     pub async fn ensure_tail_cache(&mut self) -> Result<Option<(BlobRow, Arc<LocalBlob>)>> {
         let Some(tail) = self.catalog.active_tail()? else {
             self.tail_cache = None;
@@ -1748,33 +2112,57 @@ impl Vault {
             self.tail_cache = Some((id_hex, data.clone()));
             return Ok(Some((tail, data)));
         }
+        if self.bad_tail.as_ref() == Some(&tail.drive_file_id) {
+            return Ok(None);
+        }
         // Download only the used frames of the tail.
         let (f0, f1) = self.geometry.frames_covering(0, used.max(1));
-        let (off, len) = self.geometry.ct_span(f0, f1);
         let ct = self
             .progress
             .control
-            .unless_stopped(retry(&self.upload_retry(), "download tail", || {
-                self.backend.read_range(&tail.drive_file_id, off, len)
-            }))
+            .unless_stopped(read_if_good(
+                &self.backend,
+                &self.upload_retry(),
+                "download tail",
+                &tail.drive_file_id,
+                self.geometry.ct_span(f0, f1),
+            ))
             .await?;
         let keys = self.keys.clone();
         let g = self.geometry;
         let bid = tail.blob_id;
-        let mut pt = tokio::task::spawn_blocking(move || decrypt_frames(&keys, g, &bid, f0, &ct))
+        let pt = tokio::task::spawn_blocking(move || decrypt_frames(&keys, g, &bid, f0, &ct?))
             .await
-            .map_err(|e| Error::Backend(e.to_string()))??;
+            .map_err(|e| Error::Backend(e.to_string()))?;
+        let mut pt = match pt {
+            Ok(pt) => pt,
+            Err(e) => {
+                tracing::warn!("the newest blob is damaged or not in storage: {e}");
+                self.tail_cache = None;
+                self.bad_tail = Some(tail.drive_file_id);
+                return Ok(None);
+            }
+        };
         pt.truncate(used as usize);
         let data = self.store_tail_cache(&tail.blob_id, &pt)?;
         Ok(Some((tail, data)))
     }
 
-    /// The Active Tail and all of its plaintext, to continue it in a new blob.
-    async fn take_tail(&mut self) -> Result<Option<(BlobRow, Vec<u8>)>> {
+    /// The Active Tail and all of its plaintext, to continue it in a new blob. If storage does not
+    /// have all of it, there is nothing to continue: a new one begins, and the old one stays as it
+    /// is, as a sealed blob without parity.
+    async fn take_tail(&mut self) -> Result<Option<(BlobRow, Option<Vec<u8>>)>> {
+        // It may have been repaired.
+        self.bad_tail = None;
         let mut tries = 0;
         while let Some((row, data)) = self.ensure_tail_cache().await? {
-            match read_local(&data, 0, data.len()).await {
-                Some(pt) => return Ok(Some((row, pt))),
+            // With room for the rest of the new blob, so that it is in memory only once.
+            let room = self.geometry.capacity() as usize;
+            let all = tokio::task::spawn_blocking(move || data.read_all(room).ok())
+                .await
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            match all {
+                Some(pt) => return Ok(Some((row, Some(pt)))),
                 // Damaged since it was opened: the next round downloads it again.
                 None if tries == 0 => tries += 1,
                 None => {
@@ -1785,7 +2173,7 @@ impl Vault {
                 }
             }
         }
-        Ok(None)
+        Ok(self.catalog.active_tail()?.map(|row| (row, None)))
     }
 
     fn store_tail_cache(&mut self, blob_id: &[u8; 16], pt: &[u8]) -> Result<Arc<LocalBlob>> {
@@ -1911,6 +2299,11 @@ impl Vault {
 
     /// Build the Pre-Flight Diff for copying local `sources` into vault folder `dest_dir`.
     pub fn plan_put(&self, sources: &[PathBuf], dest_dir: &str) -> Result<PutPlan> {
+        // Reading the local files can take long. If the vault changes meanwhile, the plan is for
+        // the version before that, and is not carried out.
+        let version = self.version();
+        let spelled = self.catalog.spelled(dest_dir)?;
+        let dest_dir = &spelled[..];
         if let Some(n) = self.catalog.resolve(dest_dir)?
             && !n.is_dir()
         {
@@ -1918,7 +2311,12 @@ impl Vault {
                 "{dest_dir} is a file, not a folder"
             )));
         }
-        let mut scan = Scan::default();
+        let store = self.backend.local_folder();
+        let mut scan = Scan {
+            // It has the vault's own folder in it, at `vaults/<id>`.
+            own: OwnPlaces::new(self.dir.ancestors().nth(2), store.as_deref()),
+            ..Default::default()
+        };
         let once = scan.add_sources(sources, dest_dir)?;
         // Parent folders of dest_dir that do not exist yet.
         let mut missing = Vec::new();
@@ -1930,7 +2328,7 @@ impl Vault {
         missing.reverse();
         let mut plan = resolve_put(
             &self.catalog,
-            self.version(),
+            version,
             scan,
             format!("copy into {dest_dir}"),
             missing,
@@ -2033,6 +2431,7 @@ impl Vault {
         } else {
             self.take_tail().await?.unzip()
         };
+        let seed = seed.flatten();
         let items: Vec<PackItem> = file_idx
             .iter()
             .map(|&i| PackItem {
@@ -2175,7 +2574,7 @@ impl Vault {
         }
         if let Some(o) = &out {
             self.set_tail_after_pack(o)?;
-            if o.tail.is_none() && o.seeded.is_some() {
+            if o.tail.is_none() && old_tail.is_some() {
                 self.clear_tail_cache()?;
             }
         }
@@ -2215,13 +2614,20 @@ impl Vault {
         let mut extents: HashMap<u64, Vec<&crate::packer::PackedExtent>> = HashMap::new();
         if let Some(o) = out {
             blob_ids = self.insert_packed_blobs(o)?;
-            if let (Some(seeded), Some(t)) = (o.seeded, old_tail) {
-                self.catalog.conn().execute(
-                    "UPDATE extents SET blob_id = ?1 WHERE blob_id = ?2",
-                    rusqlite::params![&blob_ids[seeded][..], &t.blob_id[..]],
-                )?;
-                self.catalog
-                    .set_blob_state(&t.blob_id, BlobState::PendingGc)?;
+            match (o.seeded, old_tail) {
+                (Some(seeded), Some(t)) => {
+                    self.catalog.conn().execute(
+                        "UPDATE extents SET blob_id = ?1 WHERE blob_id = ?2",
+                        rusqlite::params![&blob_ids[seeded][..], &t.blob_id[..]],
+                    )?;
+                    (self.catalog).set_blob_state(&t.blob_id, BlobState::PendingGc)?;
+                }
+                // It could not be continued. Without new blobs, for example when all new files are
+                // empty, it stays the tail.
+                (None, Some(t)) if !blob_ids.is_empty() => {
+                    self.catalog.set_blob_state(&t.blob_id, BlobState::Sealed)?
+                }
+                _ => {}
             }
             for f in &o.files {
                 files.insert(f.key, f);
@@ -2310,6 +2716,7 @@ impl Vault {
     /// Plan to delete `paths` with everything inside them. What is shown and what is deleted come
     /// from one list, in which every file and folder stands once.
     pub fn plan_rm(&self, paths: &[String], recursive: bool) -> Result<RmPlan> {
+        let _one_moment = self.catalog.one_moment()?;
         let mut changes = ChangeSet::new("delete");
         let mut nodes = Vec::new();
         let mut seen = HashSet::new();
@@ -2379,6 +2786,7 @@ impl Vault {
     /// Deleted items that can still be restored (until `gc` removes them for good), newest first:
     /// each deleted file or folder once, not everything inside a deleted folder.
     pub fn deleted_items(&self, limit: usize) -> Result<Vec<DeletedItem>> {
+        let _one_moment = self.catalog.one_moment()?;
         let rows: Vec<(i64, String, u64, i64)> = {
             let mut st = self.catalog.conn().prepare(
                 "SELECT n.node_id, n.node_type, n.size_bytes, n.deleted_at FROM nodes n
@@ -2434,8 +2842,7 @@ impl Vault {
     /// Change this Mac's passphrase after checking the current one. The new one must meet the
     /// passphrase rule; the key file keeps its Argon2id settings and its Touch ID slot.
     pub fn change_passphrase_checked(&self, current: &[u8], new: &str) -> Result<()> {
-        let kf: KeyFile = serde_json::from_slice(&std::fs::read(self.dir.join("keyfile.json"))?)
-            .map_err(|e| Error::Invalid(format!("this Mac's key file can't be read: {e}")))?;
+        let kf: KeyFile = needed(&self.dir, KEY_FILE)?;
         kf.unwrap(current)?;
         if let Some(m) = crate::passphrase::problem(new) {
             return Err(Error::Invalid(format!(
@@ -2469,6 +2876,7 @@ impl Vault {
 
     /// Preview a new folder, with the folders above it that do not exist yet.
     pub fn plan_mkdir(&self, path: &str) -> Result<EditPlan> {
+        let _one_moment = self.catalog.one_moment()?;
         if self.catalog.resolve(path)?.is_some() {
             return Err(Error::Exists(path.to_string()));
         }
@@ -2493,6 +2901,7 @@ impl Vault {
 
     /// Preview renaming or moving a file or folder.
     pub fn plan_mv(&self, src: &str, dst: &str) -> Result<EditPlan> {
+        let _one_moment = self.catalog.one_moment()?;
         let (node, parent, name) = Self::mv_target(&self.catalog, src, dst)?;
         let mut changes = ChangeSet::new("rename or move");
         changes.renamed.push(Rename {
@@ -2504,6 +2913,7 @@ impl Vault {
 
     /// Preview restoring the most recently deleted item at `path`.
     pub fn plan_undelete(&self, path: &str) -> Result<EditPlan> {
+        let _one_moment = self.catalog.one_moment()?;
         let (parent_path, name) = parent_of(path);
         let parent = self
             .catalog
@@ -2514,12 +2924,15 @@ impl Vault {
                     "the folder {parent_path}. If it was deleted too, restore it first"
                 ))
             })?;
+        use unicode_normalization::UnicodeNormalization;
+        let (whole, parts): (String, String) = (name.nfc().collect(), name.nfd().collect());
         let mut found = self.catalog.conn().prepare(
-            "SELECT node_id FROM nodes WHERE parent_id = ?1 AND name = ?2
+            "SELECT node_id FROM nodes WHERE parent_id = ?1 AND name IN (?2, ?3, ?4)
              AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, node_id DESC LIMIT 1",
         )?;
+        let named = rusqlite::params![parent.node_id, name, whole, parts];
         let node = found
-            .query_map(rusqlite::params![parent.node_id, name], |r| r.get(0))?
+            .query_map(named, |r| r.get(0))?
             .next()
             .transpose()?
             .map_or(Ok(None), |id: i64| self.catalog.node(id))?;
@@ -2533,6 +2946,7 @@ impl Vault {
 
     /// Preview restoring exactly this deleted item (see [`Vault::restore`]).
     pub fn plan_restore(&self, id: DeletedId, to_top: bool) -> Result<EditPlan> {
+        let _one_moment = self.catalog.one_moment()?;
         let node = self
             .catalog
             .node_by_uid(id.uid)?
@@ -2566,10 +2980,10 @@ impl Vault {
         // Never in the place of something that is there now.
         let mut name = node.name.clone();
         let mut n = 1;
-        while self.catalog.child(parent, &name)?.is_some() {
+        while self.catalog.child_alike(parent, &name)?.is_some() {
             name = match n {
-                1 => format!("{} (restored {stamp})", node.name),
-                n => format!("{} (restored {stamp}) {n}", node.name),
+                1 => with_tail(&node.name, &format!(" (restored {stamp})")),
+                n => with_tail(&node.name, &format!(" (restored {stamp}) {n}")),
             };
             n += 1;
         }
@@ -2732,7 +3146,7 @@ impl Vault {
                 (p.node_id, nm)
             }
         };
-        if c.child(new_parent, &new_name)?.is_some() {
+        if c.child_alike(new_parent, &new_name)?.is_some() {
             return Err(Error::Exists(format!(
                 "{new_name} already exists in the destination"
             )));
@@ -2791,7 +3205,8 @@ impl Vault {
     /// Download a file or folder to `local_dest` (like `cp -R`), verifying every SHA-512.
     ///
     /// Nothing is written through a symbolic link below the chosen folder, an existing file is
-    /// never replaced unless `overwrite`, and a failed download leaves no partial file.
+    /// never replaced unless `overwrite`, and a failed download leaves no partial file. A damaged
+    /// file in a folder does not stop the others.
     pub async fn get(
         &mut self,
         vault_path: &str,
@@ -2821,6 +3236,9 @@ impl Vault {
             (parent, PathBuf::from(name))
         };
         self.ensure_tail_cache().await?;
+        let one_moment = self.catalog.one_moment()?;
+        let node = self.catalog.resolve_required(vault_path)?;
+        let mut version = self.version();
         let mut root = DestRoot::open(&base)?;
         let mut report = GetReport::default();
         let mut targets = HashMap::new();
@@ -2837,7 +3255,8 @@ impl Vault {
         };
         let rels: Vec<String> = tree.iter().map(|(p, _)| rel_of(p)).collect();
         let mut names = RestoreNames::new(root.ignores_case(), rels.iter().map(|r| r.as_str()));
-        for ((_, n), rel) in tree.into_iter().zip(&rels) {
+        let mut paths: HashMap<u64, (String, u64)> = HashMap::new();
+        for ((path, n), rel) in tree.into_iter().zip(&rels) {
             let dest = prefix.join(names.place(rel));
             // `join("")` leaves a trailing separator; the item itself has none.
             let dest: PathBuf = dest.components().collect();
@@ -2877,6 +3296,7 @@ impl Vault {
                     }
                     report.files += 1;
                     report.bytes += n.size_bytes;
+                    paths.insert(n.node_id as u64, (path, n.size_bytes));
                     targets.insert(
                         n.node_id as u64,
                         FileTarget {
@@ -2891,6 +3311,8 @@ impl Vault {
                 }
             }
         }
+        let mut ctx = self.read_ctx(None)?;
+        drop(one_moment);
         report.renamed = std::mem::take(&mut names.renamed);
         crate::safe_write::check_restore_room(&base, report.bytes)?;
         let _awake = crate::power::stay_awake();
@@ -2902,10 +3324,40 @@ impl Vault {
         self.progress
             .total_files
             .store(report.files, std::sync::atomic::Ordering::Relaxed);
-        let ctx = self.read_ctx(None)?;
         let mut folders = root.try_clone()?;
-        let sink = read_files(&ctx, files, FileSink::new(root, targets, overwrite)).await?;
-        drop(sink);
+        let mut sink = FileSink::new(root, targets, overwrite);
+        loop {
+            sink = read_files(&ctx, files, sink).await?;
+            let mut failed = std::mem::take(&mut sink.failed);
+            let sha = |k: &u64| sink.contents_of(*k);
+            let m = self.moved(&mut failed, version, sha).await?;
+            sink.failed = failed;
+            for k in m.deleted {
+                let (path, size) = paths.remove(&k).unwrap_or_default();
+                let why = "it was changed or deleted in the vault meanwhile".into();
+                if k == node.node_id as u64 {
+                    return Err(Error::NotFound(format!("{path}: {why}")));
+                }
+                report.files -= 1;
+                report.bytes -= size;
+                report.failed.push((path, why));
+            }
+            (files, version) = (m.files, m.version);
+            if files.is_empty() {
+                break;
+            }
+            ctx = self.read_ctx(None)?;
+        }
+        for (key, damage) in sink.failed {
+            if key == node.node_id as u64 {
+                return Err(damage.error());
+            }
+            let (path, size) = paths.remove(&key).unwrap_or_default();
+            report.files -= 1;
+            report.bytes -= size;
+            report.failed.push((path, damage.why));
+        }
+        report.failed.sort();
         for (dest, target) in links {
             folders.symlink(&dest, std::ffi::OsStr::new(&target), overwrite)?;
         }
@@ -2927,8 +3379,10 @@ impl Vault {
             return Err(Error::Invalid(format!("{vault_path} is not a file")));
         }
         self.ensure_tail_cache().await?;
-        let ctx = self.read_ctx(None)?;
-        let rf = self.read_file_of(&node)?;
+        let (ctx, rf) = {
+            let _one_moment = self.catalog.one_moment()?;
+            (self.read_ctx(None)?, self.read_file_of(&node)?)
+        };
         let sink = read_files(&ctx, vec![rf], crate::reader::MemSink::default()).await?;
         if !sink.bad.is_empty() {
             return Err(Error::Integrity(format!(
@@ -2943,6 +3397,7 @@ impl Vault {
     }
 
     pub fn status(&self) -> Result<StatusReport> {
+        let _one_moment = self.catalog.one_moment()?;
         let (files, file_bytes) = self.catalog.live_file_count()?;
         let (deleted_files, deleted_bytes) = self.catalog.soft_deleted_count()?;
         let blobs = self.catalog.blobs()?;
@@ -2982,34 +3437,57 @@ impl Vault {
     pub async fn verify(&mut self, full: bool) -> Result<VerifyReport> {
         let _awake = crate::power::stay_awake();
         let mut rep = VerifyReport::default();
-        let remote: HashMap<String, u64> = self
-            .remote_blobs()
+        loop {
+            let there = self.list_stored(true).await?;
+            if self.verify_list(&there, &mut rep)? {
+                break;
+            }
+        }
+        rep.control_problems = self
+            .check_control_files()
             .await?
-            .into_iter()
-            .map(|(_, o)| (o.name, o.size))
+            .iter()
+            .map(|p| p.to_string())
             .collect();
+        if full {
+            self.verify_files(&mut rep).await?;
+        }
+        Ok(rep)
+    }
+
+    /// The part of [`Vault::verify`] that needs only the file list and a listing of storage. False
+    /// if the vault has changed since that listing, which says nothing about what is new.
+    fn verify_list(&self, there: &Stored, rep: &mut VerifyReport) -> Result<bool> {
+        let _one_moment = self.catalog.one_moment()?;
+        if there.version != Some(self.version()) {
+            return Ok(false);
+        }
+        let names = self.keys.names();
+        let size = self.geometry.blob_size;
         let blobs = self.catalog.blobs()?;
         let cap = self.geometry.capacity();
-        let known: std::collections::HashSet<String> = blobs
-            .iter()
-            .map(|b| crate::format::blob_name(&b.blob_id))
-            .collect();
+        // By their ids: that is how they are read.
         for b in &blobs {
-            if b.state == BlobState::PendingGc {
+            if b.state == BlobState::PendingGc || there.is_newer(&b.drive_file_id) {
                 continue;
             }
             rep.blobs_checked += 1;
             let name = crate::format::blob_name(&b.blob_id);
-            match remote.get(&name) {
+            match there.size_of(&b.drive_file_id) {
                 None => rep.missing_blobs.push(name),
-                Some(&sz) if sz != self.geometry.blob_size => rep.wrong_size_blobs.push(name),
+                Some(n) if n != size => rep.wrong_size_blobs.push(name),
                 _ => {}
             }
         }
-        rep.orphan_blobs = remote
-            .iter()
-            .filter(|(n, sz)| !known.contains(*n) && **sz == self.geometry.blob_size)
-            .map(|(n, _)| n.clone())
+        let known: HashSet<[u8; 16]> = blobs.iter().map(|b| b.blob_id).collect();
+        rep.orphan_blobs = (there.objects.iter())
+            .filter(|o| match names.decode(&o.name) {
+                Some(ObjectName::Blob(id)) => {
+                    !known.contains(&id) && o.size == size && !there.was_known(&o.id)
+                }
+                _ => false,
+            })
+            .map(|o| o.name.clone())
             .collect();
         // Catalog invariants.
         let by_id: HashMap<[u8; 16], &BlobRow> = blobs.iter().map(|b| (b.blob_id, b)).collect();
@@ -3044,14 +3522,8 @@ impl Vault {
         drop(st);
         // Parity: every object the catalog records is there at full size, and the stripes are
         // consistent. (Contents are compared by `locktight check`, which downloads them.)
-        let remote_parity: HashMap<[u8; 16], u64> = self
-            .remote_parity()
-            .await?
-            .into_iter()
-            .map(|(id, o)| (id, o.size))
-            .collect();
         for r in self.catalog.all_parity()? {
-            if remote_parity.get(&r.object_id) != Some(&self.geometry.blob_size) {
+            if !there.has(&r.drive_file_id, size) {
                 rep.missing_parity.push(format!(
                     "parity {} of group {}",
                     r.idx.letter(),
@@ -3061,38 +3533,96 @@ impl Vault {
         }
         rep.parity_errors = self.parity_bookkeeping_errors()?;
         rep.unprotected_sealed = self.catalog.unprotected_sealed()?.len() as u64;
-        rep.control_problems = self
-            .check_control_files()
-            .await?
-            .iter()
-            .map(|p| p.to_string())
-            .collect();
-        if full {
-            let mut files = Vec::new();
-            let mut paths = HashMap::new();
+        Ok(true)
+    }
+
+    /// Download every live file and compare it with its SHA-512.
+    async fn verify_files(&mut self, rep: &mut VerifyReport) -> Result<()> {
+        let mut paths = HashMap::new();
+        let mut files = Vec::new();
+        let (mut version, mut ctx) = {
+            let _one_moment = self.catalog.one_moment()?;
             for (path, n) in self.catalog.subtree(ROOT_ID, false)? {
                 if n.node_type == NodeType::File {
-                    paths.insert(n.node_id as u64, path);
+                    paths.insert(n.node_id as u64, (path, n.sha512.clone()));
                     files.push(self.read_file_of(&n)?);
                 }
             }
-            let ctx = self.read_ctx_storage_only()?;
-            let sink = crate::reader::verify_files(&ctx, files).await?;
-            rep.files_verified = sink.ok.len() as u64;
-            rep.files_corrupt = sink.bad.iter().map(|k| paths[k].clone()).collect();
-            rep.files_corrupt.extend(
-                sink.unreadable
-                    .iter()
-                    .map(|(k, why)| format!("{} (unreadable: {why})", paths[k])),
-            );
-            rep.files_corrupt.extend(
-                sink.unhashed
-                    .iter()
-                    .map(|k| format!("{} (no hash recorded)", paths[k])),
-            );
+            (self.version(), self.read_ctx_storage_only()?)
+        };
+        let mut sink = crate::reader::VerifySink::default();
+        loop {
+            sink = read_files(&ctx, files, sink).await?;
+            let sha = |k: &u64| paths[k].1.clone();
+            // What was deleted for good meanwhile is not looked for any more.
+            let m = self.moved(&mut sink.unreadable, version, sha).await?;
+            (files, version) = (m.files, m.version);
+            if files.is_empty() {
+                break;
+            }
+            ctx = self.read_ctx_storage_only()?;
         }
-        Ok(rep)
+        rep.files_verified = sink.ok.len() as u64;
+        rep.files_corrupt = sink.bad.iter().map(|k| paths[k].0.clone()).collect();
+        rep.files_corrupt.extend(
+            sink.unreadable
+                .iter()
+                .map(|(k, d)| format!("{} (unreadable: {})", paths[k].0, d.why)),
+        );
+        rep.files_corrupt.extend(
+            sink.unhashed
+                .iter()
+                .map(|k| format!("{} (no hash recorded)", paths[k].0)),
+        );
+        Ok(())
     }
+
+    /// Another program or Mac can move the data of files while they are read, and delete the blobs
+    /// it was in. If the vault is not at `version` any more, this takes the files that failed for
+    /// that reason out of `failed`, and says where their contents (`sha`) are now.
+    async fn moved(
+        &mut self,
+        failed: &mut Vec<(u64, crate::reader::Damage)>,
+        version: u64,
+        sha: impl Fn(&u64) -> Option<Vec<u8>>,
+    ) -> Result<Moved> {
+        let mut m = Moved {
+            version,
+            ..Default::default()
+        };
+        if !failed.iter().any(|(_, d)| d.gone) {
+            return Ok(m);
+        }
+        if self.version() == version {
+            self.look_for_newer_list().await?;
+        }
+        let _one_moment = self.catalog.one_moment()?;
+        m.version = self.version();
+        if m.version != version {
+            let (gone, lost) = std::mem::take(failed)
+                .into_iter()
+                .partition(|(_, d)| d.gone);
+            *failed = lost;
+            for (k, _) in gone {
+                let n = self.catalog.node(k as i64)?;
+                match n.filter(|n| n.sha512.is_some() && n.sha512 == sha(&k)) {
+                    Some(n) => m.files.push(self.read_file_of(&n)?),
+                    None => m.deleted.push(k),
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// What became of files whose data was not where it had been ([`Vault::moved`]).
+#[derive(Default)]
+struct Moved {
+    /// Where the data is now.
+    files: Vec<ReadFile>,
+    /// The vault does not have these any more.
+    deleted: Vec<u64>,
+    version: u64,
 }
 
 /// [`Vault::plan_put_files`] against any catalog (the Finder mount uses a simulated one to show
@@ -3144,7 +3674,10 @@ fn resolve_put(
     changes.dirs_created.extend(missing_dirs);
     changes.left_out = scan.left_out;
     changes.skipped = scan.skipped;
-    let found = one_place_each(scan.entries, strict)?;
+    let mut found = one_place_each(scan.entries, strict)?;
+    if !strict {
+        as_the_vault_spells(catalog, &mut found)?;
+    }
     let mut entries = Vec::with_capacity(found.len());
     // Same contents: note what else differs, if anything.
     let details = |e: &PutEntry, n: &NodeRow, changes: &mut ChangeSet| -> Result<bool> {
@@ -3168,6 +3701,7 @@ fn resolve_put(
     };
     for mut e in found {
         let existing = catalog.resolve(&e.vault_path)?;
+        let old_size = existing.as_ref().map_or(0, |n| n.size_bytes);
         e.action = match (&e.kind, existing) {
             (EntryKind::Dir, None) => PutAction::CreateDir,
             (EntryKind::Dir, Some(n)) if n.is_dir() => {
@@ -3239,11 +3773,10 @@ fn resolve_put(
                 size: e.size,
                 sha512: None,
             }),
-            (PutAction::Overwrite { old_node }, EntryKind::Symlink(_)) => {
-                let n = catalog.node(*old_node)?.unwrap();
+            (PutAction::Overwrite { .. }, EntryKind::Symlink(_)) => {
                 changes.overwritten.push(Overwrite {
                     path: e.vault_path.clone(),
-                    old_size: n.size_bytes,
+                    old_size,
                     new_size: 0,
                     old_sha512: None,
                     new_sha512: None,
@@ -3269,6 +3802,35 @@ fn resolve_put(
         strict,
         ops: Vec::new(),
     })
+}
+
+/// Give everything the name that the vault has for it already, where only the spelling of accents
+/// differs. Otherwise the vault would get a second item that looks the same.
+fn as_the_vault_spells(catalog: &Catalog, entries: &mut [PutEntry]) -> Result<()> {
+    let given: HashSet<String> = entries.iter().map(|e| e.vault_path.clone()).collect();
+    // Folders of this upload that the vault spells in another way.
+    let mut folders: HashMap<String, String> = HashMap::new();
+    for e in entries {
+        let (folder, name) = parent_of(&e.vault_path);
+        let there = folders.get(&folder).unwrap_or(&folder);
+        let mut path = join_path(there, &name);
+        if !name.is_ascii()
+            && let Some(d) = catalog.resolve(there)?
+            && let Some(n) = catalog.child_alike(d.node_id, &name)?
+            && n.name != name
+            // A disk that tells the two apart can have both, and then both go up.
+            && !given.contains(&join_path(&folder, &n.name))
+        {
+            path = join_path(there, &n.name);
+        }
+        if path != e.vault_path {
+            let was = std::mem::replace(&mut e.vault_path, path.clone());
+            if matches!(e.kind, EntryKind::Dir) {
+                folders.insert(was, path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse an upload in which two different things would get one place in the vault, before any of
@@ -3340,9 +3902,9 @@ struct Source<'a> {
 }
 
 /// Device and number of a file: the same for one file however its path is written.
-type FileId = (u64, u64);
+pub(crate) type FileId = (u64, u64);
 
-fn file_id(md: &std::fs::Metadata) -> FileId {
+pub(crate) fn file_id(md: &std::fs::Metadata) -> FileId {
     (md.dev(), md.ino())
 }
 
@@ -3425,6 +3987,9 @@ const NO_NAME: &str = "its name is not readable text";
 /// What an upload found on this Mac.
 #[derive(Default)]
 struct Scan {
+    /// What it passes over, and where that is.
+    own: OwnPlaces,
+    open: Vec<PathBuf>,
     entries: Vec<PutEntry>,
     /// Passed over because of their name or kind.
     skipped: Vec<Skipped>,
@@ -3467,6 +4032,10 @@ impl Scan {
         let (inner, outer): (Vec<&Source>, Vec<&Source>) = sources
             .iter()
             .partition(|s| sources.iter().any(|o| s.path_inside(o).is_some()));
+        self.open = outer
+            .iter()
+            .flat_map(|s| self.own.open_in(s.path))
+            .collect();
         for s in &outer {
             self.walk(s.path, &s.md, &join_path(dest_dir, &s.name));
         }
@@ -3542,6 +4111,18 @@ impl Scan {
             self.skip(src.display().to_string(), md.is_dir(), HELPER);
             return;
         }
+        if md.is_dir() {
+            let id = Some(DirId::from(md));
+            for (own, why) in [
+                (self.own.store, own_places::STORE),
+                (self.own.work, own_places::WORK),
+            ] {
+                if id == own {
+                    self.skip(src.display().to_string(), true, why);
+                    return;
+                }
+            }
+        }
         let mut kids = Vec::new();
         let readable = if md.is_dir() {
             std::fs::read_dir(src)
@@ -3568,6 +4149,10 @@ impl Scan {
                 self.skip(k.path().display().to_string(), folder, NO_NAME);
                 continue;
             };
+            if self.open.contains(&k.path()) {
+                self.skip(k.path().display().to_string(), true, own_places::OPEN);
+                continue;
+            }
             match std::fs::symlink_metadata(k.path()) {
                 Ok(kmd) => self.walk(&k.path(), &kmd, &join_path(vault_path, kname)),
                 Err(e) => self.left_out.push(left_out(&k.path(), &e)),

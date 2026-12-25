@@ -108,12 +108,8 @@ async fn work() {
     let mut ledger = std::fs::File::create(var("LT_POWER_LEDGER")).unwrap();
     let begun = Instant::now();
     let mut say = |what: &str, name: &str, sum: &str| {
-        writeln!(
-            ledger,
-            "{what} {name} {sum} {}",
-            begun.elapsed().as_millis()
-        )
-        .unwrap();
+        let line = format!("{what} {name} {sum} {}\n", begun.elapsed().as_millis());
+        ledger.write_all(line.as_bytes()).unwrap();
     };
     let mut there: BTreeMap<String, bool> = BTreeMap::new();
     say("ready", "-", "-");
@@ -184,7 +180,9 @@ async fn check() {
     let mut want: BTreeMap<String, Story> = BTreeMap::new();
     let mut end = 0;
     let ledger = std::fs::read_to_string(var("LT_POWER_LEDGER")).unwrap();
-    for l in ledger.lines() {
+    // The last line may have been cut off as well.
+    let whole = ledger.rfind('\n').map_or("", |end| &ledger[..end]);
+    for l in whole.lines() {
         let p: Vec<&str> = l.split(' ').collect();
         let [what, name, sum, at] = p[..] else {
             panic!("{l}")

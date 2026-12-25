@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use bytes::Bytes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Geometry {
@@ -180,21 +181,102 @@ impl BlobHeader {
     }
 }
 
-/// Minimum number of frames encrypted per parallel batch while streaming.
-const ENCRYPT_BATCH_FRAMES: u64 = 64;
+/// The stored bytes of one blob, made from its plaintext when they are needed, and the same ones
+/// every time. What was never filled counts as zeros. So a blob that is mostly empty takes little
+/// memory, and one that is sent again needs no second copy.
+pub struct BlobBytes<P> {
+    geometry: Geometry,
+    header: [u8; BLOB_HEADER_LEN],
+    cipher: FrameCipher,
+    plaintext: P,
+}
 
-/// Incrementally fills, encrypts and emits one blob as resumable-upload chunks.
+impl<P: AsRef<[u8]> + Sync> BlobBytes<P> {
+    /// `blob_id` must come from [`crate::names::Names::new_blob_id`]: it is also the keyed file name.
+    pub fn new(keys: &VaultKeys, geometry: Geometry, blob_id: [u8; 16], plaintext: P) -> Self {
+        let filled = plaintext.as_ref().len() as u64;
+        assert!(filled <= geometry.capacity(), "blob overflow");
+        let header = BlobHeader::v1(blob_id);
+        BlobBytes {
+            geometry,
+            header: header.encode(keys),
+            cipher: header.cipher(keys),
+            plaintext,
+        }
+    }
+
+    /// Frames `[first, last)` that hold the stored bytes `[offset, end)`.
+    fn frames(&self, offset: u64, end: u64) -> (u64, u64) {
+        let frame = FRAME_CIPHERTEXT as u64;
+        let body = |at: u64| at.saturating_sub(BLOB_HEADER_LEN as u64);
+        (body(offset) / frame, body(end).div_ceil(frame))
+    }
+
+    /// The `n` bytes at `offset`.
+    pub fn read(&self, offset: u64, n: usize) -> Bytes {
+        let end = offset + n as u64;
+        assert!(end <= self.geometry.blob_size, "past the end of the blob");
+        let (first, last) = self.frames(offset, end);
+        let (mut start, len) = self.geometry.ct_span(first, last);
+        let mut out = Vec::new();
+        if offset < BLOB_HEADER_LEN as u64 {
+            out.reserve_exact(BLOB_HEADER_LEN + len as usize);
+            out.extend_from_slice(&self.header);
+            start = 0;
+        }
+        let body = out.len();
+        out.resize(body + len as usize, 0);
+        out[body..]
+            .par_chunks_mut(FRAME_CIPHERTEXT)
+            .enumerate()
+            .for_each(|(k, o)| self.encrypt_frame(first + k as u64, o));
+        Bytes::from(out).slice((offset - start) as usize..(end - start) as usize)
+    }
+
+    fn encrypt_frame(&self, i: u64, out: &mut [u8]) {
+        let len = self.geometry.frame_pt_len(i);
+        let at = i as usize * FRAME_PLAINTEXT;
+        let filled = self.plaintext.as_ref().get(at..).unwrap_or_default();
+        // The padding is made in `out`. A buffer on the stack would be there once for every piece
+        // of work that this thread of the pool has begun, and its stack is small.
+        let (text, padding) = out[..len].split_at_mut(filled.len().min(len));
+        text.copy_from_slice(&filled[..text.len()]);
+        padding.fill(0);
+        self.cipher.encrypt_in_place(i, out);
+    }
+
+    /// All stored bytes from `offset` on, in pieces of `step`: the offset of each and its bytes.
+    pub fn pieces_from(&self, offset: u64, step: usize) -> impl Iterator<Item = (u64, Bytes)> {
+        let size = self.geometry.blob_size;
+        (offset..size).step_by(step).map(move |at| {
+            let n = step.min((size - at) as usize);
+            (at, self.read(at, n))
+        })
+    }
+
+    /// The SHA-512 of all stored bytes, `step` of them in memory at a time.
+    pub fn sha512(&self, step: usize) -> [u8; 64] {
+        let mut h = Sha512::new();
+        for (_, data) in self.pieces_from(0, step) {
+            h.update(&data);
+        }
+        h.finalize().into()
+    }
+
+    pub fn into_plaintext(self) -> P {
+        self.plaintext
+    }
+}
+
+/// Fills one blob bit by bit and hands out the upload chunks that are full.
 ///
-/// Plaintext is retained for the life of the builder (at most one blob's capacity) because the
-/// final blob of an upload becomes the locally cached Active Tail.
+/// The plaintext stays in memory (at most one blob's capacity), because the final blob of an
+/// upload becomes the locally cached Active Tail.
 pub struct BlobBuilder {
     pub blob_id: [u8; 16],
-    geometry: Geometry,
-    cipher: FrameCipher,
-    plaintext: Vec<u8>,
-    frames_encrypted: u64,
-    ct_pending: Vec<u8>,
-    ct_emitted: u64,
+    bytes: BlobBytes<Vec<u8>>,
+    /// Bytes handed out so far.
+    emitted: u64,
     chunk_size: usize,
 }
 
@@ -211,7 +293,7 @@ impl BlobBuilder {
         Self::with_id(keys, geometry, chunk_size, keys.names().new_blob_id())
     }
 
-    /// `blob_id` must come from [`crate::names::Names::new_blob_id`]: it is also the keyed file name.
+    /// `blob_id` as for [`BlobBytes::new`].
     pub fn with_id(
         keys: &VaultKeys,
         geometry: Geometry,
@@ -222,109 +304,101 @@ impl BlobBuilder {
             chunk_size.is_multiple_of(DRIVE_CHUNK_ALIGN),
             "upload chunk must be a multiple of 256 KiB"
         );
-        let header = BlobHeader::v1(blob_id);
-        let mut ct_pending =
-            Vec::with_capacity(chunk_size + FRAME_CIPHERTEXT * ENCRYPT_BATCH_FRAMES as usize);
-        ct_pending.extend_from_slice(&header.encode(keys));
         BlobBuilder {
             blob_id,
-            geometry,
-            cipher: header.cipher(keys),
-            plaintext: Vec::new(),
-            frames_encrypted: 0,
-            ct_pending,
-            ct_emitted: 0,
+            bytes: BlobBytes::new(keys, geometry, blob_id, Vec::new()),
+            emitted: 0,
             chunk_size,
         }
     }
 
     pub fn used(&self) -> u64 {
-        self.plaintext.len() as u64
+        self.bytes.plaintext.len() as u64
     }
 
     pub fn remaining(&self) -> u64 {
-        self.geometry.capacity() - self.used()
+        self.bytes.geometry.capacity() - self.used()
     }
 
-    pub fn plaintext(&self) -> &[u8] {
-        &self.plaintext
+    /// The blob begins with these bytes. They are not copied if there is room for a whole blob
+    /// behind them.
+    pub fn begin_with(&mut self, mut plaintext: Vec<u8>) {
+        assert_eq!(self.used(), 0, "the blob has begun already");
+        let capacity = self.bytes.geometry.capacity() as usize;
+        assert!(plaintext.len() <= capacity, "blob overflow");
+        plaintext.reserve_exact(capacity - plaintext.len());
+        self.bytes.plaintext = plaintext;
     }
 
     pub fn append(&mut self, data: &[u8]) {
         assert!(data.len() as u64 <= self.remaining(), "blob overflow");
-        if self.plaintext.capacity() == 0 {
-            self.plaintext
-                .reserve_exact(self.geometry.capacity() as usize);
+        let pt = &mut self.bytes.plaintext;
+        if pt.capacity() == 0 {
+            pt.reserve_exact(self.bytes.geometry.capacity() as usize);
         }
-        self.plaintext.extend_from_slice(data);
+        pt.extend_from_slice(data);
     }
 
-    fn encrypt_frames(&mut self, upto: u64) {
-        let first = self.frames_encrypted;
-        if upto <= first {
-            return;
+    /// The next chunk, once every frame in it is full. A frame is encrypted with one nonce, so
+    /// none may leave this Mac before nothing can be added to it any more.
+    pub fn next_full(&mut self) -> Option<UploadChunk> {
+        let g = self.bytes.geometry;
+        let end = (self.emitted + self.chunk_size as u64).min(g.blob_size);
+        let (_, last) = self.bytes.frames(self.emitted, end);
+        let (_, needed) = g.pt_span(0, last);
+        if self.used() < needed {
+            return None;
         }
-        let (pt_off, pt_len) = self.geometry.pt_span(first, upto);
-        let (_, ct_len) = self.geometry.ct_span(first, upto);
-        let start = self.ct_pending.len();
-        self.ct_pending.resize(start + ct_len as usize, 0);
-        let pt = &self.plaintext[pt_off as usize..(pt_off + pt_len) as usize];
-        let out = &mut self.ct_pending[start..];
-        let cipher = &self.cipher;
-        out.par_chunks_mut(FRAME_CIPHERTEXT)
-            .zip(pt.par_chunks(FRAME_PLAINTEXT))
-            .enumerate()
-            .for_each(|(k, (o, p))| cipher.encrypt_frame(first + k as u64, p, o));
-        self.frames_encrypted = upto;
+        self.bytes.chunk_at(&mut self.emitted, self.chunk_size)
     }
 
-    fn take_chunks(&mut self, flush_all: bool) -> Vec<UploadChunk> {
-        let mut out = Vec::new();
-        while self.ct_pending.len() >= self.chunk_size {
-            let rest = self.ct_pending.split_off(self.chunk_size);
-            let data = std::mem::replace(&mut self.ct_pending, rest);
-            let offset = self.ct_emitted;
-            self.ct_emitted += data.len() as u64;
-            let last = self.ct_emitted == self.geometry.blob_size;
-            out.push(UploadChunk {
-                offset,
-                data: Bytes::from(data),
-                last,
-            });
+    /// The blob takes nothing more. What was not filled counts as zeros.
+    pub fn seal(self) -> SealedBlob {
+        SealedBlob {
+            bytes: self.bytes,
+            emitted: self.emitted,
+            chunk_size: self.chunk_size,
         }
-        if flush_all && !self.ct_pending.is_empty() {
-            let data = std::mem::take(&mut self.ct_pending);
-            let offset = self.ct_emitted;
-            self.ct_emitted += data.len() as u64;
-            out.push(UploadChunk {
-                offset,
-                data: Bytes::from(data),
-                last: true,
-            });
-        }
-        out
     }
 
-    /// Encrypt frames that are completely filled and return any full upload chunks.
-    pub fn drain_ready(&mut self) -> Vec<UploadChunk> {
-        let full_frames = self.used() / FRAME_PLAINTEXT as u64;
-        let full_frames = full_frames.min(self.geometry.frame_count() - 1);
-        if full_frames >= self.frames_encrypted + ENCRYPT_BATCH_FRAMES {
-            self.encrypt_frames(full_frames);
-        }
-        self.take_chunks(false)
+    /// As [`BlobBuilder::seal`], for a blob that is sent as a whole.
+    pub fn into_bytes(self) -> BlobBytes<Vec<u8>> {
+        self.bytes
     }
+}
 
-    /// Zero-pad to capacity, encrypt the rest and return the remaining chunks plus the
-    /// (unpadded) plaintext.
-    pub fn finish(mut self) -> (Vec<UploadChunk>, Vec<u8>) {
-        let used = self.plaintext.len();
-        self.plaintext.resize(self.geometry.capacity() as usize, 0);
-        self.encrypt_frames(self.geometry.frame_count());
-        let chunks = self.take_chunks(true);
-        debug_assert_eq!(self.ct_emitted, self.geometry.blob_size);
-        self.plaintext.truncate(used);
-        (chunks, self.plaintext)
+impl BlobBytes<Vec<u8>> {
+    /// The next chunk after the `emitted` bytes that were handed out, if there is one.
+    fn chunk_at(&self, emitted: &mut u64, chunk_size: usize) -> Option<UploadChunk> {
+        let (offset, data) = self.pieces_from(*emitted, chunk_size).next()?;
+        *emitted += data.len() as u64;
+        Some(UploadChunk {
+            offset,
+            last: *emitted == self.geometry.blob_size,
+            data,
+        })
+    }
+}
+
+/// A blob that is done. Hands out the upload chunks that are left.
+pub struct SealedBlob {
+    bytes: BlobBytes<Vec<u8>>,
+    emitted: u64,
+    chunk_size: usize,
+}
+
+impl Iterator for SealedBlob {
+    type Item = UploadChunk;
+
+    fn next(&mut self) -> Option<UploadChunk> {
+        self.bytes.chunk_at(&mut self.emitted, self.chunk_size)
+    }
+}
+
+impl SealedBlob {
+    /// What the blob was filled with, without the zeros behind it.
+    pub fn into_plaintext(self) -> Vec<u8> {
+        self.bytes.into_plaintext()
     }
 }
 
@@ -358,6 +432,32 @@ pub fn decrypt_frames(
     Ok(pt)
 }
 
+/// Decrypt frames `[first, …)` from their contiguous ciphertext. A frame that fails its tag does
+/// not stop the others: its bytes are zeros, and its number is in the second value.
+pub(crate) fn decrypt_around(
+    cipher: &crate::crypto::FrameCipher,
+    geometry: Geometry,
+    first: u64,
+    ct: &[u8],
+) -> (Vec<u8>, Vec<u64>) {
+    let n = ct.len().div_ceil(FRAME_CIPHERTEXT) as u64;
+    let (_, pt_len) = geometry.pt_span(first, first + n);
+    let mut pt = vec![0u8; pt_len as usize];
+    let bad = pt
+        .par_chunks_mut(FRAME_PLAINTEXT)
+        .zip(ct.par_chunks(FRAME_CIPHERTEXT))
+        .enumerate()
+        .filter_map(|(k, (o, c))| {
+            let i = first + k as u64;
+            cipher.decrypt_frame(i, c, o).is_err().then(|| {
+                o.fill(0);
+                i
+            })
+        })
+        .collect();
+    (pt, bad)
+}
+
 pub fn blob_name(blob_id: &[u8; 16]) -> String {
     uuid::Uuid::from_bytes(*blob_id).hyphenated().to_string()
 }
@@ -382,6 +482,26 @@ mod tests {
         assert_eq!(off + len, PRODUCTION_BLOB_SIZE);
     }
 
+    /// The threads of the pool have 2 MiB of stack, and a thread that waits for a piece of its
+    /// work begins another one on top of it.
+    #[test]
+    fn a_mostly_empty_blob_needs_little_stack() {
+        let keys = VaultKeys::new(SecretKey32::random(), [9; 16]);
+        let g = Geometry::PRODUCTION;
+        let b = BlobBytes::new(&keys, g, [7; 16], b"a small file".to_vec());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(48 * 1024)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            rayon::scope(|s| {
+                for _ in 0..16 {
+                    s.spawn(|_| assert_eq!(b.read(0, 32 << 20).len(), 32 << 20));
+                }
+            })
+        });
+    }
+
     #[test]
     fn small_geometry_round_trip() {
         let keys = VaultKeys::new(SecretKey32::random(), [9; 16]);
@@ -391,12 +511,12 @@ mod tests {
         let mut chunks = Vec::new();
         for piece in data.chunks(77_777) {
             b.append(piece);
-            chunks.extend(b.drain_ready());
+            chunks.extend(std::iter::from_fn(|| b.next_full()));
         }
         let id = b.blob_id;
-        let (rest, pt) = b.finish();
-        chunks.extend(rest);
-        assert_eq!(pt, data);
+        let mut rest = b.seal();
+        chunks.extend(&mut rest);
+        assert_eq!(rest.into_plaintext(), data);
         let mut blob = Vec::new();
         for c in &chunks {
             assert_eq!(c.offset, blob.len() as u64);
@@ -448,18 +568,17 @@ mod tests {
         let mut n = 0usize;
         for piece in data.chunks(4 << 20) {
             b.append(piece);
-            n += b.drain_ready().iter().map(|c| c.data.len()).sum::<usize>();
+            n += std::iter::from_fn(|| b.next_full())
+                .map(|c| c.data.len())
+                .sum::<usize>();
         }
         let id = b.blob_id;
-        let (rest, _) = b.finish();
-        n += rest.iter().map(|c| c.data.len()).sum::<usize>();
+        n += b.seal().map(|c| c.data.len()).sum::<usize>();
         let enc = t.elapsed();
         assert_eq!(n as u64, g.blob_size);
         let mut blob = Vec::with_capacity(n);
-        let mut b = BlobBuilder::with_id(&keys, g, DEFAULT_UPLOAD_CHUNK, id);
-        b.append(&data);
-        for c in b.finish().0 {
-            blob.extend_from_slice(&c.data);
+        for (_, d) in BlobBytes::new(&keys, g, id, &data).pieces_from(0, DEFAULT_UPLOAD_CHUNK) {
+            blob.extend_from_slice(&d);
         }
         let t = std::time::Instant::now();
         let pt = decrypt_frames(&keys, g, &id, 0, &blob[64..]).unwrap();

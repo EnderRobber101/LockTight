@@ -24,7 +24,7 @@
 use crate::consts::KDF_PARITY;
 use crate::crypto::{SecretKey32, VaultKeys, hkdf_key};
 use crate::error::{Error, Result};
-use crate::format::{BlobBuilder, Geometry, UploadChunk};
+use crate::format::{BlobBytes, Geometry, UploadChunk};
 use aes::Aes256;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use rayon::prelude::*;
@@ -270,112 +270,93 @@ pub fn plan_rebuild(
     }
 }
 
-/// Rebuilt data ranges (in the order asked for), and freshly computed P and Q when asked for.
-pub type Rebuilt = (Vec<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+/// Rebuilds one byte range of a stripe. The members that are there are added one after another, so
+/// only one of them has to be in memory.
+pub struct Rebuild {
+    /// What P and Q would be if the members added so far were all there are.
+    p: Vec<u8>,
+    q: Vec<u8>,
+}
 
-/// Rebuild one byte range of a stripe.
-///
-/// `present` holds the bytes of every member that is not erased, `erased` lists the data positions
-/// to rebuild, and `p`/`q` are the parity bytes that [`plan_rebuild`] asked for. Returns the rebuilt
-/// data ranges (in the order of `erased`) and, if asked, freshly computed P and Q for the range.
-pub fn rebuild(
-    len: usize,
-    present: &[(usize, &[u8])],
-    erased: &[usize],
-    p: Option<&[u8]>,
-    q: Option<&[u8]>,
-    want_p: bool,
-    want_q: bool,
-) -> Result<Rebuilt> {
-    for (_, d) in present {
-        if d.len() != len {
-            return Err(Error::Invalid(
-                "parity rebuild: ranges differ in length".into(),
-            ));
+/// Rebuilt data ranges (in the order asked for), and P and Q of the whole stripe.
+pub type Rebuilt = (Vec<Vec<u8>>, Vec<u8>, Vec<u8>);
+
+impl Rebuild {
+    pub fn new(len: usize) -> Self {
+        Rebuild {
+            p: vec![0; len],
+            q: vec![0; len],
         }
     }
-    // Syndromes of the present data: what P and Q would be if the erased blobs were zero.
-    let syn_p = |acc: &mut Vec<u8>| {
-        for (_, d) in present {
-            xor_into(acc, d);
+
+    fn same_length(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() == self.p.len() {
+            return Ok(());
         }
-    };
-    let syn_q = |acc: &mut Vec<u8>| {
-        for (i, d) in present {
-            mul_xor_into(acc, d, coeff(*i));
-        }
-    };
-    let mut rebuilt: Vec<Vec<u8>> = Vec::new();
-    match erased {
-        [] => {}
-        [x] => {
-            if let Some(p) = p {
-                let mut a = p.to_vec();
-                syn_p(&mut a);
-                rebuilt.push(a);
-            } else if let Some(q) = q {
-                let mut b = q.to_vec();
-                syn_q(&mut b);
-                mul_in_place(&mut b, gf_inv(coeff(*x)));
-                rebuilt.push(b);
-            } else {
-                return Err(Error::Integrity(
-                    "parity rebuild: one blob is lost and no parity is available".into(),
-                ));
-            }
-        }
-        [x, y] => {
-            let (Some(p), Some(q)) = (p, q) else {
-                return Err(Error::Integrity(
-                    "parity rebuild: two blobs are lost and P or Q is unavailable".into(),
-                ));
-            };
-            // a = D_x ⊕ D_y, b = g^x·D_x ⊕ g^y·D_y
-            // => D_x = (b ⊕ g^y·a) / (g^x ⊕ g^y), D_y = a ⊕ D_x
-            let mut a = p.to_vec();
-            syn_p(&mut a);
-            let mut b = q.to_vec();
-            syn_q(&mut b);
-            let gx = coeff(*x);
-            let gy = coeff(*y);
-            let inv = gf_inv(gx ^ gy);
-            mul_xor_into(&mut b, &a, gy);
-            mul_in_place(&mut b, inv);
-            let dx = b;
-            let mut dy = a;
-            xor_into(&mut dy, &dx);
-            rebuilt.push(dx);
-            rebuilt.push(dy);
-        }
-        _ => {
-            return Err(Error::Integrity(format!(
-                "parity rebuild: {} blobs of one stripe are lost (at most 2 can be rebuilt)",
-                erased.len()
-            )));
-        }
+        Err(Error::Invalid(
+            "parity rebuild: ranges differ in length".into(),
+        ))
     }
-    let mut new_p = None;
-    let mut new_q = None;
-    if want_p || want_q {
-        let mut pp = vec![0u8; len];
-        let mut qq = vec![0u8; len];
-        for (i, d) in present.iter().map(|(i, d)| (*i, *d)).chain(
-            erased
-                .iter()
-                .copied()
-                .zip(rebuilt.iter().map(|v| v.as_slice())),
-        ) {
-            if want_p {
-                xor_into(&mut pp, d);
-            }
-            if want_q {
-                mul_xor_into(&mut qq, d, coeff(i));
-            }
-        }
-        new_p = want_p.then_some(pp);
-        new_q = want_q.then_some(qq);
+
+    /// The bytes of the member at `position`, which is not erased.
+    pub fn add(&mut self, position: usize, data: &[u8]) -> Result<()> {
+        self.same_length(data)?;
+        fold(&mut self.p, Some(&mut self.q), position, data);
+        Ok(())
     }
-    Ok((rebuilt, new_p, new_q))
+
+    /// The bytes at the `erased` data positions. `p` and `q` are the parity bytes that
+    /// [`plan_rebuild`] asked for.
+    pub fn finish(
+        mut self,
+        erased: &[usize],
+        p: Option<&[u8]>,
+        q: Option<&[u8]>,
+    ) -> Result<Rebuilt> {
+        // What the erased members add to P and to Q.
+        let missing = |parity: &[u8], sum: &[u8]| {
+            self.same_length(parity)?;
+            let mut m = parity.to_vec();
+            xor_into(&mut m, sum);
+            Ok::<_, Error>(m)
+        };
+        let rebuilt = match (erased, p, q) {
+            ([], ..) => vec![],
+            ([_], Some(p), _) => vec![missing(p, &self.p)?],
+            ([x], None, Some(q)) => {
+                let mut d = missing(q, &self.q)?;
+                mul_in_place(&mut d, gf_inv(coeff(*x)));
+                vec![d]
+            }
+            ([x, y], Some(p), Some(q)) => {
+                // a = D_x ⊕ D_y, b = g^x·D_x ⊕ g^y·D_y
+                // => D_x = (b ⊕ g^y·a) / (g^x ⊕ g^y), D_y = a ⊕ D_x
+                let mut a = missing(p, &self.p)?;
+                let mut b = missing(q, &self.q)?;
+                let (gx, gy) = (coeff(*x), coeff(*y));
+                mul_xor_into(&mut b, &a, gy);
+                mul_in_place(&mut b, gf_inv(gx ^ gy));
+                xor_into(&mut a, &b);
+                vec![b, a]
+            }
+            ([_] | [_, _], ..) => {
+                return Err(Error::Integrity(format!(
+                    "parity rebuild: {} blob(s) lost, and too little parity is there",
+                    erased.len()
+                )));
+            }
+            _ => {
+                return Err(Error::Integrity(format!(
+                    "parity rebuild: {} blobs of one stripe are lost (at most 2 can be rebuilt)",
+                    erased.len()
+                )));
+            }
+        };
+        for (position, d) in erased.iter().zip(&rebuilt) {
+            fold(&mut self.p, Some(&mut self.q), *position, d);
+        }
+        Ok((rebuilt, self.p, self.q))
+    }
 }
 
 // ============================================================================ on-disk parity files
@@ -720,12 +701,10 @@ impl ParityTxn {
         let Some((key, pos)) = self.slots.remove(&blob_index) else {
             return Ok(());
         };
-        let mut b = BlobBuilder::with_id(keys, geometry, chunk_size, blob_id);
-        b.append(plaintext);
-        let (chunks, _) = b.finish();
+        let bytes = BlobBytes::new(keys, geometry, blob_id, plaintext);
         let s = self.get_mut(key).unwrap();
-        for c in &chunks {
-            s.files.fold_at(pos, c.offset, &c.data)?;
+        for (offset, data) in bytes.pieces_from(0, chunk_size) {
+            s.files.fold_at(pos, offset, &data)?;
         }
         let was_full = s.is_full();
         s.used.retain(|&p| p != pos);
@@ -847,6 +826,20 @@ mod tests {
         (p, q)
     }
 
+    fn rebuild(
+        len: usize,
+        present: &[(usize, &[u8])],
+        erased: &[usize],
+        p: Option<&[u8]>,
+        q: Option<&[u8]>,
+    ) -> Result<Rebuilt> {
+        let mut r = Rebuild::new(len);
+        for (i, d) in present {
+            r.add(*i, d)?;
+        }
+        r.finish(erased, p, q)
+    }
+
     #[test]
     fn every_one_and_two_erasure_case_is_rebuilt() {
         let len = 4096 + 7;
@@ -868,13 +861,14 @@ mod tests {
             let want = &data.iter().find(|(i, _)| *i == x).unwrap().1;
             let need = plan_rebuild(&members, &[x], true, true, false, false).unwrap();
             assert!(need.p && !need.q);
-            let (r, _, _) = rebuild(len, &present, &[x], Some(&p), None, false, false).unwrap();
-            assert_eq!(&r[0], want);
+            let (r, np, nq) = rebuild(len, &present, &[x], Some(&p), None).unwrap();
+            assert_eq!((&r[0], &np, &nq), (want, &p, &q));
+            assert!(rebuild(len, &present, &[x], None, None).is_err());
             let need = plan_rebuild(&members, &[x], false, true, true, false).unwrap();
             assert!(!need.p && need.q);
-            let (r, np, _) = rebuild(len, &present, &[x], None, Some(&q), true, false).unwrap();
+            let (r, np, nq) = rebuild(len, &present, &[x], None, Some(&q)).unwrap();
             assert_eq!(&r[0], want);
-            assert_eq!(np.unwrap(), p, "P recomputed after a data+P loss");
+            assert_eq!((np, nq), (p.clone(), q.clone()), "after a data+P loss");
         }
         // Any two data blobs lost.
         for (a, &x) in positions.iter().enumerate() {
@@ -887,30 +881,25 @@ mod tests {
                 assert!(plan_rebuild(&members, &[x, y], true, false, false, false).is_none());
                 let need = plan_rebuild(&members, &[x, y], true, true, false, false).unwrap();
                 assert!(need.p && need.q && need.data.len() == positions.len() - 2);
-                let (r, _, _) =
-                    rebuild(len, &present, &[x, y], Some(&p), Some(&q), false, false).unwrap();
+                assert!(rebuild(len, &present, &[x, y], Some(&p), None).is_err());
+                assert!(rebuild(len, &present, &[x, y], None, Some(&q)).is_err());
+                let (r, np, nq) = rebuild(len, &present, &[x, y], Some(&p), Some(&q)).unwrap();
+                assert_eq!((np, nq), (p.clone(), q.clone()));
                 assert_eq!(&r[0], &data.iter().find(|(i, _)| *i == x).unwrap().1);
                 assert_eq!(&r[1], &data.iter().find(|(i, _)| *i == y).unwrap().1);
             }
         }
         // Both parity shards lost: recomputed from the data.
         let present: Vec<(usize, &[u8])> = data.iter().map(|(i, d)| (*i, d.as_slice())).collect();
-        let (_, np, nq) = rebuild(len, &present, &[], None, None, true, true).unwrap();
-        assert_eq!((np.unwrap(), nq.unwrap()), (p.clone(), q.clone()));
+        let (_, np, nq) = rebuild(len, &present, &[], None, None).unwrap();
+        assert_eq!((np, nq), (p.clone(), q.clone()));
         // Three losses are refused, never answered with wrong bytes.
         assert!(plan_rebuild(&members, &[0, 1, 2], true, true, false, false).is_none());
-        assert!(
-            rebuild(
-                len,
-                &present[3..],
-                &[0, 1, 2],
-                Some(&p),
-                Some(&q),
-                false,
-                false
-            )
-            .is_err()
-        );
+        assert!(rebuild(len, &present[3..], &[0, 1, 2], Some(&p), Some(&q)).is_err());
+        // So are ranges of another length.
+        let mut r = Rebuild::new(len);
+        assert!(r.add(0, &data[0].1[1..]).is_err());
+        assert!(r.finish(&[0], Some(&p[1..]), None).is_err());
     }
 
     #[test]

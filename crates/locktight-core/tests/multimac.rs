@@ -5,6 +5,7 @@ use locktight_core::Error;
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{BackendSpec, DynBackend, ObjectKind, RetryPolicy};
+use locktight_core::catalog::BlobState;
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
 use locktight_core::home::Home;
@@ -194,6 +195,128 @@ async fn a_recovered_mac_is_read_only_until_it_takes_over_from_a_stopped_writer(
     assert!(!t.a.writer_status().unwrap().this_mac_writes);
 }
 
+/// Whoever holds the lease keeps every other Mac from changing the vault. So a Mac that only reads
+/// must never ask for it: that would stop the writer's next upload, or even the running one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mac_that_only_reads_never_stops_the_writer() {
+    let mut t = two_macs().await;
+    let lease = Lease::acquire(
+        t.a.backend().clone(),
+        t.a.lock_codec(),
+        "mac-a-install",
+        900,
+        Duration::ZERO,
+        false,
+        RetryPolicy::fast(),
+    )
+    .await
+    .unwrap();
+    for force in [false, true] {
+        t.b.settings.force_unlock = force;
+        let err = put_file(&mut t.b, &t.files, "y.bin", b"from b")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly(_)), "{err:?}");
+        assert!(matches!(
+            t.b.hold_write().await.unwrap_err(),
+            Error::ReadOnly(_)
+        ));
+        lease.confirm().await.unwrap();
+    }
+    lease.release().await.unwrap();
+    // Neither for a moment: this storage refuses every lease.
+    let no_change = Arc::new(FaultyBackend::new(t.backend_b.clone(), 0.0, 1));
+    no_change.set_fail_put_kind(Some(ObjectKind::Lock));
+    let home = Home::new(t.tmp.path().join("mac-b")).unwrap();
+    let mut b = Vault::unlock(&home, t.id, no_change, b"pw-b", settings())
+        .await
+        .unwrap();
+    let err = put_file(&mut b, &t.files, "y.bin", b"from b")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::ReadOnly(_)), "{err:?}");
+    let approved = b.destroy_plan().await.unwrap();
+    let err = b.destroy(&home, &approved).await.unwrap_err();
+    assert!(matches!(err, Error::ReadOnly(_)), "{err:?}");
+
+    // It may have become the writer without knowing it yet: its own list is an older copy.
+    let mine = t.tmp.path().join("mac-b/vaults");
+    let earlier = t.tmp.path().join("earlier");
+    copy_dir(&mine, &earlier);
+    let plan = t.b.plan_takeover().await.unwrap();
+    t.b.take_over_writer(plan.token, true).await.unwrap();
+    drop(t.b);
+    std::fs::remove_dir_all(&mine).unwrap();
+    copy_dir(&earlier, &mine);
+    let mut b = Vault::unlock(&home, t.id, t.backend_b.clone(), b"pw-b", settings())
+        .await
+        .unwrap();
+    put_file(&mut b, &t.files, "y.bin", b"from b")
+        .await
+        .unwrap();
+}
+
+/// A check of a big vault takes hours. Meanwhile the other Mac uploads, and the file list that was
+/// the newest one when the check began is removed as one of the old ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_of_another_mac_do_not_make_a_check_fail() {
+    let mut t = two_macs().await;
+    let began = t.b.version();
+    for i in 0..4 {
+        put_file(&mut t.a, &t.files, "y.bin", &pattern(i, 50_000))
+            .await
+            .unwrap();
+    }
+    let mut lists = t.a.inspect_remote().await.unwrap();
+    lists.retain(|(_, what)| what.as_ref().is_some_and(|w| w.contains("snapshot")));
+    let old = Some(format!("catalog snapshot v{began}"));
+    assert!(lists.len() == 2 && lists.iter().all(|(_, what)| *what != old));
+    assert_eq!(t.b.check_control_files().await.unwrap(), []);
+    // If none of the newer ones can be read, it is a problem.
+    for (o, _) in lists {
+        let bad = vec![7; o.size as usize].into();
+        let r = t.backend_b.put_named(ObjectKind::Catalog, &o.name, bad);
+        r.await.unwrap();
+    }
+    assert_eq!(t.b.check_control_files().await.unwrap().len(), 1);
+}
+
+/// A Mac whose clock is years ahead dies in the middle of an upload. Its lease must not keep the
+/// other Mac out until that time comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_from_a_wrong_clock_does_not_last_for_years() {
+    let mut t = two_macs().await;
+    let year = 365 * 86_400;
+    let lease = |secs| {
+        let (b, codec) = (t.a.backend().clone(), t.a.lock_codec());
+        Lease::acquire(
+            b,
+            codec,
+            "mac-a",
+            secs,
+            Duration::ZERO,
+            true,
+            RetryPolicy::fast(),
+        )
+    };
+    drop(lease(year).await.unwrap());
+    let plan = t.b.plan_takeover().await.unwrap();
+    assert_eq!(plan.other_busy_until, None);
+    // One that lasts as long as a lease can does count, also if the clocks differ a little.
+    drop(lease(900 + 300).await.unwrap());
+    assert!(
+        t.b.plan_takeover()
+            .await
+            .unwrap()
+            .other_busy_until
+            .is_some()
+    );
+    let r = t.b.take_over_writer(plan.token, true).await;
+    assert!(matches!(r, Err(Error::Locked(_))), "{r:?}");
+    drop(lease(year).await.unwrap());
+    t.b.take_over_writer(plan.token, true).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_operation_on_the_same_mac_fails_before_writing() {
     let mut t = two_macs().await;
@@ -218,6 +341,42 @@ async fn a_second_operation_on_the_same_mac_fails_before_writing() {
         .unwrap();
 }
 
+/// The app keeps the vault open for days, and commands in Terminal use it at the same time. What
+/// one of them writes down is not undone by the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_programs_on_one_mac_keep_each_others_records() {
+    let mut t = two_macs().await;
+    let home_a = Home::new(t.tmp.path().join("mac-a")).unwrap();
+    let mut a2 = Vault::unlock(&home_a, t.id, t.fa.clone(), b"pw-a", settings())
+        .await
+        .unwrap();
+    let dir = home_a.vault_dir(&t.id);
+    let right = |when: &str| {
+        let b = std::fs::read(dir.join("state.json")).unwrap();
+        let s: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let tail = locktight_core::crypto::sha512(&std::fs::read(dir.join("tail.bin")).unwrap());
+        assert_eq!(s["tail"]["sha512"], hex::encode(tail), "{when}");
+        (
+            s["uploaded_version"].as_u64().unwrap(),
+            s["high_water"].as_u64().unwrap(),
+        )
+    };
+    for i in 0..3u8 {
+        let name = format!("y{i}.bin");
+        let v = put_file(&mut a2, &t.files, &name, &pattern(i, 50_000))
+            .await
+            .unwrap();
+        assert_eq!(right("after a command"), (v, v));
+        t.a.sync_down(false).await.unwrap();
+        assert_eq!(right("after the app looked"), (v, v));
+        let name = format!("z{i}.bin");
+        let v = put_file(&mut t.a, &t.files, &name, &pattern(i, 40_000))
+            .await
+            .unwrap();
+        assert_eq!(right("after the app"), (v, v));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lease_never_overwrites_another_holder() {
     let t = two_macs().await;
@@ -233,24 +392,32 @@ async fn the_lease_never_overwrites_another_holder() {
     )
     .await
     .unwrap();
-    // Y takes over explicitly (the person confirmed X is gone).
-    let y = Lease::acquire(
-        b.clone(),
-        t.a.lock_codec(),
-        "install-y",
-        900,
-        Duration::ZERO,
-        true,
-        RetryPolicy::fast(),
-    )
-    .await
-    .unwrap();
+    // Y takes over explicitly (the person confirmed X is gone). A refresh by X can cross with
+    // that. Y sees it, and has to do it again.
+    let y = loop {
+        let y = Lease::acquire(
+            b.clone(),
+            t.a.lock_codec(),
+            "install-y",
+            900,
+            Duration::from_millis(300),
+            true,
+            RetryPolicy::fast(),
+        )
+        .await;
+        match y {
+            Ok(y) => break y,
+            Err(Error::Locked(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    };
     // X's refresher notices within a refresh period and stops; X cannot publish.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(matches!(x.confirm().await, Err(Error::Locked(_))));
     // Releasing X leaves Y's record alone.
     x.release().await.unwrap();
-    let holder = locktight_core::lease::current_holder(&b, &t.a.lock_codec(), &RetryPolicy::fast())
+    let codec = t.a.lock_codec();
+    let holder = locktight_core::lease::current_holder(&b, &codec, 900, &RetryPolicy::fast())
         .await
         .unwrap();
     assert_eq!(holder.map(|h| h.0).as_deref(), Some("install-y"));
@@ -399,13 +566,13 @@ async fn uploaded_but_unrecorded_snapshot_is_recognised_as_own() {
     drop(t.a);
     let home_a = Home::new(t.tmp.path().join("mac-a")).unwrap();
     let state_path = home_a.vault_dir(&t.id).join("state.json");
-    let state = std::fs::read_to_string(&state_path).unwrap();
-    let edited = state.replace(
-        &format!("\"uploaded_version\": {v}"),
-        &format!("\"uploaded_version\": {}", v - 1),
-    );
-    assert_ne!(state, edited, "state.json format changed: {state}");
-    std::fs::write(&state_path, edited).unwrap();
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["uploaded_version"], v);
+    state["uploaded_version"] = (v - 1).into();
+    // A record without a checksum is one from an older version.
+    assert!(state.as_object_mut().unwrap().remove("sum").is_some());
+    std::fs::write(&state_path, state.to_string()).unwrap();
     let mut a = Vault::unlock(&home_a, t.id, t.fa.clone(), b"pw-a", settings())
         .await
         .unwrap();
@@ -526,4 +693,74 @@ async fn a_vault_is_deleted_only_as_it_was_reviewed() {
     let plan = t.b.destroy_plan().await.unwrap();
     t.b.destroy(&home_b, &plan).await.unwrap();
     assert!(listing(&t.backend_b).await.is_empty());
+}
+
+/// What one Mac deletes after an upload is not left for another Mac to do, or to look at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_upload_is_finished_on_the_other_mac_too() {
+    let mut t = two_macs().await;
+    for i in 0..6u8 {
+        let name = format!("f{i}.bin");
+        put_file(&mut t.a, &t.files, &name, &pattern(i, 700_000))
+            .await
+            .unwrap();
+        t.b.sync_down(false).await.unwrap();
+        assert!(t.a.pending_work().unwrap().is_empty());
+        let left = t.b.pending_work().unwrap();
+        assert!(left.is_empty(), "after upload {i}: {left:?}");
+    }
+    // It writes now, and the list that it goes on with is the other Mac's.
+    let plan = t.b.plan_takeover().await.unwrap();
+    t.b.take_over_writer(plan.token, true).await.unwrap();
+    assert!(t.b.pending_work().unwrap().is_empty());
+}
+
+/// The first Mac stops right before it deletes. The other one may read only, so it says nothing.
+/// When it becomes the writer, it removes what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_another_mac_did_not_delete_waits_for_the_writer() {
+    let mut t = two_macs().await;
+    let mut calls = 1;
+    // Find the moment after the new list is there and before the blob that got more files, and has
+    // a new copy, is deleted.
+    loop {
+        let whole = put_file(&mut t.a, &t.files, "z.bin", &pattern(calls as u8, 5000)).await;
+        whole.unwrap();
+        t.fa.set_crash_after(Some(calls));
+        let r = put_file(&mut t.a, &t.files, "y.bin", &pattern(calls as u8, 200_000)).await;
+        t.fa.set_crash_after(None);
+        if t.a.pending_work().unwrap().cleanup_objects > 0 {
+            break;
+        }
+        if r.is_err() {
+            let plan = t.a.plan_resume().await.unwrap();
+            t.a.execute_resume(plan.token).await.unwrap();
+        }
+        calls += 1;
+        assert!(calls < 60, "no such moment");
+    }
+    let old = t.a.catalog().blobs_in_state(BlobState::PendingGc).unwrap();
+    let old = old[0].drive_file_id.clone();
+    // Its lease runs out.
+    let lease = Lease::acquire(
+        t.backend_b.clone(),
+        t.b.lock_codec(),
+        "test",
+        900,
+        Duration::ZERO,
+        true,
+        RetryPolicy::fast(),
+    );
+    lease.await.unwrap().release().await.unwrap();
+    t.b.sync_down(false).await.unwrap();
+    assert!(t.b.pending_work().unwrap().is_empty());
+    let there = async |b: &DynBackend| b.list().await.unwrap().iter().any(|o| o.id == old);
+    assert!(there(&t.backend_b).await);
+    let plan = t.b.plan_takeover().await.unwrap();
+    t.b.take_over_writer(plan.token, true).await.unwrap();
+    assert!(t.b.pending_work().unwrap().is_empty());
+    assert!(!there(&t.backend_b).await);
+    // The first Mac learns that it is done.
+    t.a.sync_down(false).await.unwrap();
+    assert!(t.a.pending_work().unwrap().is_empty());
 }

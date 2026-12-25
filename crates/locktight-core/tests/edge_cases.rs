@@ -497,15 +497,11 @@ async fn a_newer_vault_asks_for_an_update() {
     )
     .await
     .unwrap();
-    // The first Mac moves the file list to a newer format.
-    let db = fx.v.dir().join("catalog.db");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute(
-            "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
-            [],
-        )
-        .unwrap();
+    // With its next version, the first Mac moves the file list to a newer format.
+    let newer = "CREATE TEMP TRIGGER newer AFTER INSERT ON snapshots BEGIN
+                     UPDATE meta SET value = '2' WHERE key = 'schema_version';
+                 END";
+    fx.v.catalog().conn().execute_batch(newer).unwrap();
     fx.v.mkdir("/new").await.unwrap();
     // The second keeps what it had, and says why.
     let before = v2.version();
@@ -523,6 +519,22 @@ async fn a_newer_vault_asks_for_an_update() {
         .err()
         .expect("refused");
     assert!(matches!(e, Error::NewerVersion(_)), "{e}");
+}
+
+/// Ends the job when a check fails while it is paused. Otherwise the thread that reads the files
+/// waits for somebody to continue, and the test program waits for that thread.
+struct NeverLeftPaused(Arc<Progress>);
+
+impl Drop for NeverLeftPaused {
+    fn drop(&mut self) {
+        self.0.control.end();
+    }
+}
+
+/// As the app begins a job: nothing is left of the counts of the one before.
+fn begin_job(p: &Progress) {
+    p.reset();
+    p.control.open();
 }
 
 async fn wait_for(what: &str, p: impl Fn() -> bool) {
@@ -543,10 +555,11 @@ async fn an_upload_pauses_continues_and_stops() {
     let (version, stored) = (fx.v.version(), fx.stored().await);
     fx.line.ms_per_piece.store(15, Ordering::SeqCst);
     let p = fx.v.progress.clone();
+    let _ends = NeverLeftPaused(p.clone());
     let sent = || Progress::get(&p.bytes_uploaded);
 
     // Pause, wait, and stop from the pause: nothing is left behind.
-    p.control.open();
+    begin_job(&p);
     let plan = fx.v.plan_put(&[fx.path("D")], "/").unwrap();
     let (r, ()) = tokio::join!(fx.v.execute_put(plan), async {
         wait_for("some data", || sent() > 1_000_000).await;
@@ -571,7 +584,7 @@ async fn an_upload_pauses_continues_and_stops() {
     );
 
     // Stop at full speed.
-    p.control.open();
+    begin_job(&p);
     let plan = fx.v.plan_put(&[fx.path("D")], "/").unwrap();
     let (r, took) = tokio::join!(fx.v.execute_put(plan), async {
         wait_for("some data", || sent() > 1_000_000).await;
@@ -584,7 +597,7 @@ async fn an_upload_pauses_continues_and_stops() {
     assert_eq!((fx.v.version(), fx.stored().await), (version, stored));
 
     // Pause, continue, and too late to stop once it is recording the files.
-    p.control.open();
+    begin_job(&p);
     let plan = fx.v.plan_put(&[fx.path("D")], "/").unwrap();
     let (r, ()) = tokio::join!(fx.v.execute_put(plan), async {
         wait_for("some data", || sent() > 1_000_000).await;
@@ -606,7 +619,8 @@ async fn stopping_works_while_the_connection_is_down() {
     fx.write("D/big.bin", &noise(6_500_000));
     fx.line.ms_per_piece.store(15, Ordering::SeqCst);
     let p = fx.v.progress.clone();
-    p.control.open();
+    let _ends = NeverLeftPaused(p.clone());
+    begin_job(&p);
     let plan = fx.v.plan_put(&[fx.path("D")], "/").unwrap();
     let (r, at) = tokio::join!(fx.v.execute_put(plan), async {
         wait_for("some data", || Progress::get(&p.bytes_uploaded) > 1_000_000).await;
@@ -669,10 +683,11 @@ async fn a_backup_pauses_continues_and_stops() {
     let key = BackupKey::parse(&text, None).unwrap();
     b.verify_key(&key, None).unwrap();
     let p = b.progress.clone();
+    let _ends = NeverLeftPaused(p.clone());
     let sent = || Progress::get(&p.bytes_uploaded);
 
     // Stopped from a pause: no version is made, and the status says who ended it.
-    p.control.open();
+    begin_job(&p);
     let (r, ()) = tokio::join!(b.run(), async {
         wait_for("some data", || sent() > 1_000_000).await;
         assert!(p.control.pause());
@@ -690,7 +705,7 @@ async fn a_backup_pauses_continues_and_stops() {
     assert!(last.stopped && !last.ok, "{last:?}");
 
     // Paused, continued and finished; the first run's leftovers are gone.
-    p.control.open();
+    begin_job(&p);
     let (r, ()) = tokio::join!(b.run(), async {
         wait_for("some data", || sent() > 1_000_000).await;
         assert!(p.control.pause());
@@ -711,4 +726,33 @@ async fn a_backup_pauses_continues_and_stops() {
         .unwrap();
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);
     assert_eq!(std::fs::read(out.join("Docs/big.bin")).unwrap(), data);
+}
+
+/// This Mac's clock was years ahead when a file was deleted. It can be cleaned up, and the files
+/// deleted after that count from when they were deleted.
+#[tokio::test]
+async fn deletions_from_a_wrong_clock_can_be_cleaned_up() {
+    let mut fx = Fx::new().await;
+    for n in ["a", "b", "c"] {
+        let f = fx.write(n, &n.repeat(1000).into_bytes());
+        let plan = fx.v.plan_put(&[f], "/").unwrap();
+        fx.v.execute_put(plan).await.unwrap();
+    }
+    let now = locktight_core::catalog::now_unix();
+    let node = |v: &Vault, p: &str| v.catalog().resolve(p).unwrap().unwrap().node_id;
+    let a = node(&fx.v, "/a");
+    fx.v.catalog().soft_delete(a, now + 100_000_000).unwrap();
+    for n in ["/b", "/c"] {
+        let stamp = fx.v.catalog().next_deletion_stamp().unwrap();
+        assert!((now..now + 10).contains(&stamp), "{}", stamp - now);
+        fx.v.catalog().soft_delete(node(&fx.v, n), stamp).unwrap();
+    }
+    let stamps: Vec<i64> = (fx.v.deleted_items(9).unwrap().iter())
+        .map(|d| d.deleted_at)
+        .collect();
+    assert_eq!(stamps.len(), 3);
+    assert!(stamps[0] > stamps[1] && stamps[1] > stamps[2], "{stamps:?}");
+    // The one from the wrong time is kept as long as it may be younger than that.
+    assert_eq!(fx.v.plan_gc(Some(-60)).await.unwrap().purge.len(), 2);
+    assert_eq!(fx.v.plan_gc(Some(0)).await.unwrap().purge.len(), 3);
 }

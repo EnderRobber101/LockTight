@@ -126,7 +126,7 @@ impl Fx {
         std::fs::read_dir(self.drive())
             .unwrap()
             .map(|e| e.unwrap())
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_file())
             .map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
                 (name, std::fs::read(e.path()).unwrap())
@@ -350,23 +350,25 @@ async fn recovery_checks_this_macs_copy_and_names_what_is_missing() {
     let mut bad = good.clone();
     let at = bad.len() - 4096;
     bad[at..].fill(0xff);
+    let signed = fx.local().join("snapshot.last");
+    let kept = std::fs::read(&signed).unwrap();
+    // Without the signed copy there is nothing to trust. One that was changed does not count.
+    let mut tampered = kept.clone();
+    tampered[9000] ^= 1;
+    for other in [None, Some(&tampered)] {
+        std::fs::write(&db, &bad).unwrap();
+        match other {
+            None => std::fs::remove_file(&signed).unwrap(),
+            Some(t) => std::fs::write(&signed, t).unwrap(),
+        }
+        let plan = fx.recovery(fx.storage()).plan().await.unwrap();
+        assert!(!plan.allowed, "{}", plan.reason);
+    }
     std::fs::write(&db, &bad).unwrap();
+    std::fs::write(&signed, &kept).unwrap();
     let mut rec = fx.recovery(fx.storage());
     let plan = rec.plan().await.unwrap();
     assert!(plan.allowed && plan.signed_copy, "{}", plan.reason);
-    // Without the signed copy there is nothing to trust.
-    let signed = fx.local().join("snapshot.last");
-    let kept = std::fs::read(&signed).unwrap();
-    std::fs::remove_file(&signed).unwrap();
-    let p2 = rec.plan().await.unwrap();
-    assert!(!p2.allowed, "{}", p2.reason);
-    // One that was changed does not count either.
-    let mut tampered = kept.clone();
-    tampered[9000] ^= 1;
-    std::fs::write(&signed, &tampered).unwrap();
-    assert!(!rec.plan().await.unwrap().allowed);
-    std::fs::write(&signed, &kept).unwrap();
-    let plan = rec.plan().await.unwrap();
     rec.publish(plan.token).await.unwrap();
     drop(rec);
     let mut v = fx.unlock().await.unwrap();

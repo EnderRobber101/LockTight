@@ -12,7 +12,7 @@ pub(super) struct Generation {
     pub current: bool,
     names: Names,
     pub settings_name: String,
-    settings_sums: Vec<String>,
+    pub(super) settings_sums: Vec<String>,
     /// The versions this Mac knows of.
     versions: Vec<u64>,
 }
@@ -85,15 +85,20 @@ const HOW_TO_GO_ON: &str = "If the folder was moved, say where it is now with `l
      made or changed";
 
 /// The app and the command line call it by different names.
-const FORGET: &str = "Forget (`locktight backup forget`, or Stop Backing Up This Mac in the app)";
+pub(super) const FORGET: &str =
+    "Forget (`locktight backup forget`, or Stop Backing Up This Mac in the app)";
 
 impl Backup {
     // ------------------------------------------------------------------------------- settings
 
     /// Put the settings of `state` into the backup's place, beside whatever is there, and read
     /// them back. Records their checksum in `state` and returns the object's id. Leaves nothing
-    /// behind if it fails.
-    pub(super) async fn create_settings(&self, state: &mut BackupState) -> Result<String> {
+    /// behind if it fails. Refuses if other contents have the name, unless `beside_others`.
+    pub(super) async fn create_settings(
+        &self,
+        state: &mut BackupState,
+        beside_others: bool,
+    ) -> Result<String> {
         let name = settings_name(&state.public);
         let data = bytes::Bytes::from(seal_settings(&state.public, &remote_settings(state))?);
         let made = retry(&self.params.retry, "upload backup settings", || {
@@ -105,7 +110,7 @@ impl Backup {
             Ok(id) => id,
             Err(e) => {
                 // It may have arrived all the same.
-                let _ = self.only_copy(state, &data, None).await;
+                let _ = self.only_copy(state, &data, None, beside_others).await;
                 return Err(e);
             }
         };
@@ -115,7 +120,7 @@ impl Backup {
                     "the backup's settings did not arrive as they were sent. Try again".into(),
                 ));
             }
-            self.only_copy(state, &data, Some(&id)).await
+            self.only_copy(state, &data, Some(&id), beside_others).await
         }
         .await;
         if let Err(e) = checked {
@@ -127,16 +132,24 @@ impl Backup {
     }
 
     /// Remove other copies of `data` (a lost answer makes an upload start over). Other contents
-    /// under the same name are another backup's: refused.
-    async fn only_copy(&self, state: &BackupState, data: &[u8], keep: Option<&str>) -> Result<()> {
+    /// under the same name are another backup's: refused, unless `beside_others`.
+    async fn only_copy(
+        &self,
+        state: &BackupState,
+        data: &[u8],
+        keep: Option<&str>,
+        beside_others: bool,
+    ) -> Result<()> {
         let name = settings_name(&state.public);
         for o in self.list().await? {
             if o.name != name || Some(o.id.as_str()) == keep {
                 continue;
             }
-            if o.size == data.len() as u64 && self.read_small(&o.id, o.size).await? == data {
+            let same = o.size == data.len() as u64
+                && (self.read_if_good(&o).await?).is_ok_and(|there| there == data);
+            if same {
                 self.take_back(&o.id).await;
-            } else {
+            } else if !beside_others {
                 return Err(taken(&state.backup_id));
             }
         }
@@ -158,6 +171,32 @@ impl Backup {
             self.backend.list()
         })
         .await
+    }
+
+    /// The files in the backup's place. A list that lacks something that this Mac has put there is
+    /// asked for again: a file that was just made can be missing from it at first.
+    pub(super) async fn list_known(&self, policy: &RetryPolicy) -> Result<Vec<ObjectInfo>> {
+        let versions = self.db.versions()?.into_iter().map(|v| v.object_name);
+        let blobs = self.db.blobs()?.into_values();
+        let known: Vec<String> = [settings_name(&self.state.public)]
+            .into_iter()
+            .chain(versions)
+            .chain(blobs.filter(|b| !b.damaged).map(|b| b.name))
+            .collect();
+        list_whole(&self.backend, policy, |l| {
+            let there: HashSet<&str> = l.iter().map(|o| o.name.as_str()).collect();
+            known.iter().all(|n| there.contains(n.as_str()))
+        })
+        .await
+    }
+
+    /// All of a small object. See [`crate::backend::read_if_good`].
+    pub(super) async fn read_if_good(
+        &self,
+        o: &ObjectInfo,
+    ) -> Result<std::result::Result<bytes::Bytes, Error>> {
+        let what = "read a small backup file";
+        read_if_good(&self.backend, &self.params.retry, what, &o.id, (0, o.size)).await
     }
 
     pub(super) async fn read_small(&self, id: &str, size: u64) -> Result<bytes::Bytes> {
@@ -201,15 +240,12 @@ impl Backup {
 
     /// Whether these are settings that this Mac wrote for `g`. Their name comes from the key
     /// alone, which another backup may use too, so only their contents prove it.
-    async fn wrote(&self, g: &Generation, o: &ObjectInfo) -> Result<bool> {
+    pub(super) async fn wrote(&self, g: &Generation, o: &ObjectInfo) -> Result<bool> {
         if o.name != g.settings_name || o.size != SMALL_OBJECT_SIZE || g.settings_sums.is_empty() {
             return Ok(false);
         }
-        match self.read_small(&o.id, o.size).await {
-            Ok(data) => Ok(g.settings_sums.contains(&hex::encode(sha512(&data)))),
-            Err(Error::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let there = self.read_if_good(o).await?;
+        Ok(there.is_ok_and(|data| g.settings_sums.contains(&hex::encode(sha512(&data)))))
     }
 
     /// Settings of the other backups on this Mac that are kept in the same place.
@@ -220,11 +256,10 @@ impl Backup {
         };
         let here = target::folder(&self.state.target).and_then(|f| DirId::of(&f));
         for e in std::fs::read_dir(all).into_iter().flatten().flatten() {
-            let Some(other) = std::fs::read(e.path().join("backup.json"))
-                .ok()
-                .filter(|_| Some(e.file_name().as_os_str()) != self.dir.file_name())
-                .and_then(|b| serde_json::from_slice::<BackupState>(&b).ok())
-            else {
+            if Some(e.file_name().as_os_str()) == self.dir.file_name() {
+                continue;
+            }
+            let Ok((other, _)) = read_state(&e.path()) else {
                 continue;
             };
             let same_place = other.target == self.state.target
@@ -319,7 +354,7 @@ impl Backup {
         } else if target::folder(&self.state.target).is_some_and(|f| !f.is_dir()) {
             return Err(self.lost());
         }
-        let listing = retry(policy, "list the backup folder", || self.backend.list()).await?;
+        let listing = self.list_known(policy).await?;
         if returning {
             let lost = !self.holds(&self.generations()?, &listing).await?;
             if self.state.target == BackendSpec::Drive && self.state.target_lost != lost {
@@ -397,7 +432,7 @@ impl Backup {
         let _lock = self.lock()?;
         let target = target::resolve(target)?;
         target::refuse_inside(&target, &self.state.folders)?;
-        let listing = self.list().await?;
+        let listing = self.list_known(&self.params.retry).await?;
         if !self.holds(&self.generations()?, &listing).await? {
             return Err(Error::NotFound(format!(
                 "{} holds none of this backup's files. {} Nothing was changed",
@@ -423,10 +458,16 @@ impl Backup {
             .map(|v| v.version)
             .filter(|v| !there.contains(v))
             .collect();
-        let ids: HashMap<&str, &str> = listing
-            .iter()
-            .map(|o| (o.name.as_str(), o.id.as_str()))
+        let mut ids: HashMap<&str, &str> = HashMap::new();
+        let recorded: HashSet<String> = (self.db.blobs()?.into_values())
+            .map(|b| b.object_id)
             .collect();
+        for o in &listing {
+            // Where there are several copies, the one on record is known to be good.
+            if recorded.contains(&o.id) || !ids.contains_key(o.name.as_str()) {
+                ids.insert(&o.name, &o.id);
+            }
+        }
         // On record before the index forgets a version: no number is used twice.
         let last = known.last().map_or(0, |v| v.version);
         self.state.version_floor = self.state.version_floor.max(last);
@@ -446,11 +487,12 @@ impl Backup {
                 }
             }
             self.db.prune_runs()?;
-            self.state.pinned = self.state.pinned.filter(|v| there.contains(v));
+            self.state.pinned = self.pinned_now().filter(|v| there.contains(v));
         }
         self.state.target = target;
         self.state.target_lost = false;
         self.save()?;
+        self.settle();
         Ok(TargetReport {
             set: self.state.set.clone(),
             target: self.state.target.display(),
@@ -471,7 +513,8 @@ impl Backup {
         let of_this_key = |o: &ObjectInfo| {
             (gens.iter()).any(|g| o.name == g.settings_name || g.names.decode(&o.name).is_some())
         };
-        if self.list().await?.iter().any(of_this_key) {
+        let there = list_if_any(&self.backend, &self.params.retry).await?;
+        if there.iter().any(of_this_key) {
             return Err(Error::Exists(format!(
                 "{} already holds files of a backup with this key. To go on with it, use \
                  `locktight backup set-target` without --start-again. To begin a new backup, \
@@ -484,23 +527,24 @@ impl Backup {
         })
         .await?;
         let mut state = self.state.clone();
-        let made = self.create_settings(&mut state).await?;
+        let made = self.create_settings(&mut state, false).await?;
         // Version numbers go on, so that no two backups with this key have the same one.
         let last = self.db.versions()?.last().map_or(0, |v| v.version);
         state.version_floor = state.version_floor.max(last);
         state.record = new_record();
+        state.lists.clear();
         state.target = target;
         state.target_lost = false;
         state.retired.clear();
         state.pinned = None;
         state.last_run = None;
         state.last_success_at = None;
-        if let Err(e) = save_state(&self.dir, &state) {
+        if let Err(e) = self.replace_state(state) {
             self.take_back(&made).await;
             return Err(e);
         }
-        self.state = state;
         self.db.begin(&self.state.record)?;
+        self.settle();
         Ok(TargetReport {
             set: self.state.set.clone(),
             target: self.state.target.display(),
@@ -542,7 +586,7 @@ impl Backup {
         if folder.is_some() && at_first.is_none() {
             return Err(self.not_here());
         }
-        let listing = self.list().await?;
+        let listing = self.list_known(&self.params.retry).await?;
         let gens = self.generations()?;
         let others = self.settings_of_others();
         let mut ours: Vec<(Own, usize, &ObjectInfo)> = Vec::new();
@@ -640,13 +684,7 @@ impl Backup {
                     }
                 }
                 // Every other file would fail in the same way.
-                Err(
-                    e @ (Error::Network(_)
-                    | Error::Transient(_)
-                    | Error::SignedOut
-                    | Error::Auth(_)
-                    | Error::ApiOff),
-                ) => {
+                Err(e) if e.is_out_of_reach() => {
                     self.save()?;
                     return Err(e);
                 }

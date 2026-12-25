@@ -20,9 +20,10 @@ pub mod local;
 mod pace;
 
 use crate::error::{Error, Result};
-use crate::format::{UploadChunk, blob_name};
+use crate::format::{BlobBytes, UploadChunk, blob_name};
 use async_trait::async_trait;
 use bytes::Bytes;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -48,14 +49,30 @@ pub struct ObjectInfo {
     pub name: String,
     pub id: String,
     pub size: u64,
+    /// Hex SHA-256 of the contents, where the storage knows it. Google Drive does.
+    pub sha256: Option<String>,
 }
 
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn describe(&self) -> String;
 
-    /// Create the LockTight folder if it does not exist yet.
+    /// Create the LockTight folder if it does not exist yet. Nothing that only reads does that.
     async fn prepare(&self) -> Result<()>;
+
+    /// The folder to use is the one with the object `name`: the settings file of a vault or a
+    /// backup. Only on Google Drive can that be another than the usual one.
+    fn look_for(&self, _name: &str) {}
+
+    /// Whether a list can be some seconds behind what was stored or deleted.
+    fn lists_lag(&self) -> bool {
+        false
+    }
+
+    /// The folder on this Mac that the objects are in, if they are on a disk.
+    fn local_folder(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 
     /// Create or replace a small named object (vault config, lock, catalog snapshot). `kind` is
     /// only a hint for diagnostics and fault injection; it is never stored.
@@ -69,14 +86,21 @@ pub trait Backend: Send + Sync {
 
     /// Every object called `name`, each with its own id, oldest first. There are several while a
     /// damaged one is being replaced, or after that was interrupted. One that is far larger than
-    /// it can be comes back empty.
+    /// it can be, or that cannot be read, comes back empty.
     async fn get_copies(&self, kind: ObjectKind, name: &str) -> Result<Vec<(String, Bytes)>> {
         let mut out = Vec::new();
         for o in self.list().await?.into_iter().filter(|o| o.name == name) {
             let data = if o.size == 0 || o.size > max_size(kind) {
                 Bytes::new()
             } else {
-                self.read_range(&o.id, 0, o.size).await?
+                match self.read_range(&o.id, 0, o.size).await {
+                    // Another copy may be good.
+                    Err(e) if e.is_about_the_object() => {
+                        tracing::warn!("one copy of a file in storage cannot be read: {e}");
+                        Bytes::new()
+                    }
+                    r => r?,
+                }
             };
             out.push((o.id, data));
         }
@@ -95,9 +119,14 @@ pub trait Backend: Send + Sync {
     async fn delete(&self, id: &str) -> Result<()>;
 
     /// Move an object to the provider's trash, where the user can still restore it (Google Drive
-    /// keeps trashed files for 30 days; the local backend uses `LockTight/.trash`). Already gone
+    /// keeps trashed files for 30 days; the local backend uses `LockTight/Trash`). Already gone
     /// is not an error.
     async fn trash(&self, id: &str) -> Result<()>;
+
+    /// What a person should know about that trash, as sentences.
+    fn about_trash(&self) -> String {
+        "What is in the trash takes up space until the trash is emptied.".into()
+    }
 
     /// How much room the storage has left (Google Drive's storage quota, or the disk's free
     /// space). `None` when the backend can't tell.
@@ -294,6 +323,168 @@ impl Backoff {
     }
 }
 
+/// Google may not show a new file in a list for some seconds, and nothing promises how long that
+/// takes. So before one counts as gone, `look` is done again until `whole` finds everything
+/// there, up to four times in about five seconds.
+pub async fn look_again<T, F, Fut>(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    mut look: F,
+    whole: impl Fn(&T) -> bool,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut looks = 0;
+    loop {
+        let seen = look().await?;
+        if looks == 4 || !backend.lists_lag() || whole(&seen) {
+            return Ok(seen);
+        }
+        tokio::time::sleep(policy.delay(looks)).await;
+        looks += 1;
+    }
+}
+
+/// The files in storage, asked for as in [`look_again`].
+pub async fn list_whole(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    whole: impl Fn(&[ObjectInfo]) -> bool,
+) -> Result<Vec<ObjectInfo>> {
+    let look = || retry(policy, "list folder", || backend.list());
+    look_again(backend, policy, look, |l: &Vec<ObjectInfo>| whole(l)).await
+}
+
+/// Files of a file list by their ids: those that it uses, and those that it has no use for any
+/// more and that wait to be deleted.
+#[derive(Default)]
+pub(crate) struct InUse {
+    pub used: HashSet<String>,
+    pub queued: HashSet<String>,
+}
+
+/// The files in storage, and what the file list said about them when storage was asked. By the
+/// time the answer is there, another program can have uploaded files that are in use now and not
+/// in the answer, and deleted others that are still in it.
+#[derive(Default)]
+pub(crate) struct Stored {
+    pub objects: Vec<ObjectInfo>,
+    /// The version of the file list then.
+    pub version: Option<u64>,
+    sizes: HashMap<String, u64>,
+    then: InUse,
+}
+
+impl Stored {
+    pub fn new(objects: Vec<ObjectInfo>, then: InUse) -> Stored {
+        let sizes = objects.iter().map(|o| (o.id.clone(), o.size)).collect();
+        Stored {
+            objects,
+            version: None,
+            sizes,
+            then,
+        }
+    }
+
+    /// Whether the file list had this file when storage was asked.
+    pub fn was_known(&self, id: &str) -> bool {
+        self.then.used.contains(id) || self.then.queued.contains(id)
+    }
+
+    pub fn size_of(&self, id: &str) -> Option<u64> {
+        self.sizes.get(id).copied()
+    }
+
+    /// Whether this file came into use after storage was asked. The answer says nothing about it.
+    pub fn is_newer(&self, id: &str) -> bool {
+        !self.sizes.contains_key(id) && !self.then.used.contains(id)
+    }
+
+    /// Whether this file is there with `size` bytes, as far as anybody knows.
+    pub fn has(&self, id: &str, size: u64) -> bool {
+        self.size_of(id) == Some(size) || self.is_newer(id)
+    }
+}
+
+/// The files in a place that LockTight may not have used yet.
+pub async fn list_if_any(backend: &DynBackend, policy: &RetryPolicy) -> Result<Vec<ObjectInfo>> {
+    match retry(policy, "list folder", || backend.list()).await {
+        Err(Error::StorageGone(_)) => Ok(Vec::new()),
+        r => r,
+    }
+}
+
+/// An error if storage has no files at all, as when its folder was moved to the trash. That says
+/// nothing about one of them.
+pub async fn still_there(backend: &DynBackend, policy: &RetryPolicy) -> Result<()> {
+    if retry(policy, "list folder", || backend.list())
+        .await?
+        .is_empty()
+    {
+        return Err(Error::StorageGone(format!(
+            "{} has no files any more",
+            backend.describe()
+        )));
+    }
+    Ok(())
+}
+
+/// `len` bytes at `off` of an object. The inner error is about this object, while storage as a
+/// whole works: it is gone, too short, or in a bad place on the disk.
+pub async fn read_if_good(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    what: &str,
+    id: &str,
+    (off, len): (u64, u64),
+) -> Result<std::result::Result<Bytes, Error>> {
+    let mut again = false;
+    loop {
+        let e = match retry(policy, what, || backend.read_range(id, off, len)).await {
+            Ok(b) if b.len() as u64 == len => return Ok(Ok(b)),
+            Ok(_) => Error::Integrity("the stored file is shorter than it should be".into()),
+            Err(e) if e.is_about_the_object() => e,
+            Err(e) => return Err(e),
+        };
+        if again {
+            tracing::warn!("{what}: {id} cannot be read: {e}");
+            return Ok(Err(e));
+        }
+        still_there(backend, policy).await?;
+        again = true;
+    }
+}
+
+/// [`read_if_good`], with zeros for what cannot be read and the reason. A disk can be bad in one
+/// place only, so there a run is read again in pieces of `step` bytes.
+pub async fn read_around(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    what: &str,
+    id: &str,
+    (off, len): (u64, u64),
+    step: usize,
+) -> Result<(Bytes, Option<Error>)> {
+    let why = match read_if_good(backend, policy, what, id, (off, len)).await? {
+        Ok(b) => return Ok((b, None)),
+        Err(e) => e,
+    };
+    let mut all = vec![0u8; len as usize];
+    if matches!(why, Error::Io(_)) {
+        for (at, part) in (off..).step_by(step).zip(all.chunks_mut(step)) {
+            match backend.read_range(id, at, part.len() as u64).await {
+                Ok(b) if b.len() == part.len() => part.copy_from_slice(&b),
+                Err(e) if !e.is_about_the_object() => return Err(e),
+                _ => {}
+            }
+        }
+        still_there(backend, policy).await?;
+    }
+    Ok((all.into(), Some(why)))
+}
+
 /// Retry an idempotent operation on transient errors with exponential backoff, waiting out a
 /// lost connection for up to `offline_patience`.
 pub async fn retry<T, F, Fut>(policy: &RetryPolicy, what: &str, mut f: F) -> Result<T>
@@ -386,7 +577,30 @@ pub(crate) trait ObjectSource: Send {
     async fn read(&mut self, offset: u64, n: usize) -> Result<Bytes>;
 }
 
-/// Upload one whole object (a blob or a parity file) of `total` bytes in `chunk`-sized pieces.
+/// A blob that is encrypted while it is sent.
+pub(crate) struct SealedNow<P>(pub Arc<BlobBytes<P>>);
+
+#[async_trait]
+impl<P: AsRef<[u8]> + Send + Sync + 'static> ObjectSource for SealedNow<P> {
+    async fn read(&mut self, offset: u64, n: usize) -> Result<Bytes> {
+        let blob = self.0.clone();
+        tokio::task::spawn_blocking(move || blob.read(offset, n))
+            .await
+            .map_err(|e| Error::Backend(e.to_string()))
+    }
+}
+
+/// A whole object to upload: a blob or a parity file.
+pub(crate) struct NewObject<'a> {
+    pub id: &'a [u8; 16],
+    pub total: u64,
+    /// The size of the pieces it is sent in.
+    pub chunk: usize,
+    /// Storage ids of objects that have its name already. They stay.
+    pub beside: &'a [String],
+}
+
+/// Upload one whole object.
 ///
 /// A piece that was cut off continues from the last byte the provider confirmed. Google keeps an
 /// unfinished upload for a week; when it is gone, only this object is sent again, after removing
@@ -394,13 +608,14 @@ pub(crate) trait ObjectSource: Send {
 pub(crate) async fn send_object(
     backend: &DynBackend,
     policy: &RetryPolicy,
-    id: &[u8; 16],
-    total: u64,
-    chunk: usize,
+    object: NewObject<'_>,
     progress: &crate::progress::Progress,
     source: &mut dyn ObjectSource,
 ) -> Result<String> {
     use crate::progress::Progress;
+    let NewObject {
+        id, total, chunk, ..
+    } = object;
     let ctl = &progress.control;
     let mut restarts = 0;
     loop {
@@ -438,7 +653,7 @@ pub(crate) async fn send_object(
                 tracing::warn!("sending an object again from its start: {why}");
                 restarts += 1;
                 Progress::sub(&progress.bytes_uploaded, off);
-                ctl.unless_stopped(remove_copies(backend, policy, id))
+                ctl.unless_stopped(remove_copies(backend, policy, &object))
                     .await?;
             }
             r => return r,
@@ -446,12 +661,16 @@ pub(crate) async fn send_object(
     }
 }
 
-/// Delete every object named by `id`. Google may have stored one whose upload was lost at the
-/// very end, before the answer with its file id arrived.
-async fn remove_copies(backend: &DynBackend, policy: &RetryPolicy, id: &[u8; 16]) -> Result<()> {
-    let name = blob_name(id);
+/// Delete what an upload left under the object's name. Google may have stored one whose upload was
+/// lost at the very end, before the answer with its file id arrived.
+async fn remove_copies(
+    backend: &DynBackend,
+    policy: &RetryPolicy,
+    object: &NewObject<'_>,
+) -> Result<()> {
+    let name = blob_name(object.id);
     for o in retry(policy, "list folder", || backend.list()).await? {
-        if o.name == name {
+        if o.name == name && !object.beside.contains(&o.id) {
             retry(policy, "delete a lost upload", || backend.delete(&o.id)).await?;
         }
     }

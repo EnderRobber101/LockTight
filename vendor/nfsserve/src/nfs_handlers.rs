@@ -115,6 +115,35 @@ enum NFSProgram {
     INVALID = 22,
 }
 
+/// LockTight: the reply for a request that failed as a whole. What follows the status differs from
+/// procedure to procedure, but all of it is optional, and "not there" is one zero each.
+pub fn failure(xid: u32, procedure: u32, stat: nfs::nfsstat3) -> std::io::Result<Vec<u8>> {
+    let parts = match NFSProgram::from_u32(procedure) {
+        Some(NFSProgram::NFSPROC3_NULL | NFSProgram::NFSPROC3_GETATTR) => 0,
+        Some(NFSProgram::NFSPROC3_RENAME) => 4,
+        Some(NFSProgram::NFSPROC3_LINK) => 3,
+        Some(
+            NFSProgram::NFSPROC3_SETATTR
+            | NFSProgram::NFSPROC3_WRITE
+            | NFSProgram::NFSPROC3_CREATE
+            | NFSProgram::NFSPROC3_MKDIR
+            | NFSProgram::NFSPROC3_SYMLINK
+            | NFSProgram::NFSPROC3_MKNOD
+            | NFSProgram::NFSPROC3_REMOVE
+            | NFSProgram::NFSPROC3_RMDIR
+            | NFSProgram::NFSPROC3_COMMIT,
+        ) => 2,
+        _ => 1,
+    };
+    let mut reply = Vec::new();
+    make_success_reply(xid).serialize(&mut reply)?;
+    stat.serialize(&mut reply)?;
+    for _ in 0..parts {
+        nfs::post_op_attr::Void.serialize(&mut reply)?;
+    }
+    Ok(reply)
+}
+
 pub async fn handle_nfs(
     xid: u32,
     call: call_body,
@@ -157,13 +186,16 @@ pub async fn handle_nfs(
         NFSProgram::NFSPROC3_MKDIR => nfsproc3_mkdir(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_SYMLINK => nfsproc3_symlink(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_READLINK => nfsproc3_readlink(xid, input, output, context).await?,
+        // LockTight: known, and not supported. Programs that try a hard link first go on without
+        // one when they get this answer.
+        NFSProgram::NFSPROC3_LINK | NFSProgram::NFSPROC3_MKNOD => {
+            let no = nfs::nfsstat3::NFS3ERR_NOTSUPP;
+            output.write_all(&failure(xid, call.proc, no)?)?;
+        }
         _ => {
             warn!("Unimplemented message {:?}", prog);
             proc_unavail_reply_message(xid).serialize(output)?;
-        } /*
-          NFSPROC3_MKNOD,
-          NFSPROC3_LINK,
-          INVALID*/
+        }
     }
     Ok(())
 }
@@ -463,6 +495,7 @@ pub async fn nfsproc3_fsinfo(
             error!("fsinfo error {:?} --> {:?}", xid, stat);
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
+            nfs::post_op_attr::Void.serialize(output)?; // LockTight: upstream left it out
         }
     }
     Ok(())
@@ -530,6 +563,14 @@ pub async fn nfsproc3_access(
     // TODO better checks here
     if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
         access &= ACCESS3_READ | ACCESS3_LOOKUP;
+    }
+    // LockTight: a file that is not a program cannot be run. Reading and writing are left to the
+    // owner, who is the only caller, whatever the mode says: macOS asks for MODIFY also before it
+    // changes a file's mode or time, so a file that is read-only would stay so for ever.
+    if let nfs::post_op_attr::attributes(a) = &obj_attr {
+        if matches!(a.ftype, nfs::ftype3::NF3REG) && a.mode & 0o111 == 0 {
+            access &= !ACCESS3_EXECUTE;
+        }
     }
     debug!(" {:?} ---> {:?}", xid, access);
     make_success_reply(xid).serialize(output)?;
@@ -615,8 +656,10 @@ pub async fn nfsproc3_pathconf(
     };
     let res = PATHCONF3resok {
         obj_attributes: obj_attr,
-        linkmax: 0,
-        name_max: 32768,
+        // LockTight: no hard links, and names as long as on a Mac's disk (255 letters of UTF-16,
+        // and "._" before them for companion files), counted in bytes.
+        linkmax: 1,
+        name_max: 3 * 255 + 2,
         no_trunc: true,
         chown_restricted: true,
         case_insensitive: false,
@@ -903,7 +946,8 @@ pub async fn nfsproc3_readdirplus(
         return Ok(());
     }*/
     // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.maxcount as usize - 128;
+    // LockTight: a client may allow less than that.
+    let max_bytes_allowed = (args.maxcount as usize).saturating_sub(128);
     // args.dircount is bytes of just fileid, name, cookie.
     // This is hard to ballpark, so we just divide it by 16
     let estimated_max_results = args.dircount / 16;
@@ -921,7 +965,9 @@ pub async fn nfsproc3_readdirplus(
 
             // this is a wrapper around a writer that also just counts the number of bytes
             // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
+            // LockTight: into a buffer first, as it can turn out that not even one entry fits.
+            let mut reply: Vec<u8> = Vec::new();
+            let mut counting_output = crate::write_counter::WriteCounter::new(&mut reply);
 
             make_success_reply(xid).serialize(&mut counting_output)?;
             nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
@@ -985,6 +1031,15 @@ pub async fn nfsproc3_readdirplus(
                 "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
                 dirid, has_version, args.cookie, ctr, all_entries_written
             );
+            // LockTight: an answer without an entry that is not the end either would make the
+            // client ask the same again for ever.
+            if ctr == 0 && !all_entries_written {
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+                dir_attr.serialize(output)?;
+            } else {
+                output.write_all(&reply)?;
+            }
         }
         Err(stat) => {
             error!("readdir error {:?} --> {:?} ", xid, stat);
@@ -1032,14 +1087,15 @@ pub async fn nfsproc3_readdir(
     debug!(" -- Dir version {:?}", dirversion);
     let has_version = args.cookieverf != nfs::cookieverf3::default();
     // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.dircount as usize - 128;
+    // LockTight: a client may allow less than that.
+    let max_bytes_allowed = (args.dircount as usize).saturating_sub(128);
     // args.dircount is bytes of just fileid, name, cookie.
     // This is hard to ballpark, so we just divide it by 16
     let estimated_max_results = args.dircount / 16;
     let mut ctr = 0;
     match context
         .vfs
-        .readdir_simple(dirid, estimated_max_results as usize)
+        .readdir_simple(dirid, args.cookie, estimated_max_results as usize)
         .await
     {
         Ok(result) => {
@@ -1049,7 +1105,9 @@ pub async fn nfsproc3_readdir(
 
             // this is a wrapper around a writer that also just counts the number of bytes
             // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
+            // LockTight: into a buffer first, as it can turn out that not even one entry fits.
+            let mut reply: Vec<u8> = Vec::new();
+            let mut counting_output = crate::write_counter::WriteCounter::new(&mut reply);
 
             make_success_reply(xid).serialize(&mut counting_output)?;
             nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
@@ -1105,6 +1163,15 @@ pub async fn nfsproc3_readdir(
                 "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
                 dirid, has_version, args.cookie, ctr, all_entries_written
             );
+            // LockTight: an answer without an entry that is not the end either would make the
+            // client ask the same again for ever.
+            if ctr == 0 && !all_entries_written {
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+                dir_attr.serialize(output)?;
+            } else {
+                output.write_all(&reply)?;
+            }
         }
         Err(stat) => {
             error!("readdir error {:?} --> {:?} ", xid, stat);
@@ -1587,6 +1654,7 @@ pub async fn nfsproc3_setattr(
     if let Err(stat) = id {
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?; // LockTight: upstream left it out
         return Ok(());
     }
     let id = id.unwrap();
@@ -1618,6 +1686,7 @@ pub async fn nfsproc3_setattr(
                 make_success_reply(xid).serialize(output)?;
                 nfs::nfsstat3::NFS3ERR_NOT_SYNC.serialize(output)?;
                 nfs::wcc_data::default().serialize(output)?;
+                return Ok(()); // LockTight: upstream made the change all the same
             }
         }
     }
@@ -1789,6 +1858,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         nfs::nfsstat3::NFS3ERR_ROFS.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?; // LockTight: one for each folder
         return Ok(());
     }
 
@@ -1809,6 +1879,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         error!("Directory does not exist");
         return Ok(());
     }
@@ -1819,6 +1890,7 @@ pub async fn nfsproc3_rename(
         // directory does not exist
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
         error!("Directory does not exist");
         return Ok(());
@@ -1843,6 +1915,7 @@ pub async fn nfsproc3_rename(
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
             nfs::wcc_data::default().serialize(output)?;
+            nfs::wcc_data::default().serialize(output)?;
             return Ok(());
         }
     };
@@ -1861,6 +1934,7 @@ pub async fn nfsproc3_rename(
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
+            nfs::wcc_data::default().serialize(output)?;
             nfs::wcc_data::default().serialize(output)?;
             return Ok(());
         }
@@ -1999,7 +2073,11 @@ pub async fn nfsproc3_mkdir(
         }
     };
 
-    let res = context.vfs.mkdir(dirid, &args.dirops.name).await;
+    // LockTight: with the attributes. macOS does not send them again.
+    let res = context
+        .vfs
+        .mkdir(dirid, &args.dirops.name, &args.attributes)
+        .await;
 
     // Re-read dir attributes for post op attr
     let post_dir_attr = match context.vfs.getattr(dirid).await {
@@ -2207,6 +2285,7 @@ pub async fn nfsproc3_readlink(
     if let Err(stat) = id {
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
+        nfs::post_op_attr::Void.serialize(output)?; // LockTight: upstream left it out
         return Ok(());
     }
     let id = id.unwrap();

@@ -302,6 +302,52 @@ async fn companion_files_follow_the_vault_unless_changed_here() {
     assert_eq!(prep(&fs).changes.attrs_changed, ["/docs/b.txt"]);
 }
 
+/// `é` can be one letter, or `e` and an accent. macOS asks for the companion file in one of the two
+/// forms, whatever the file's own name has.
+#[tokio::test]
+async fn tags_of_a_name_in_another_spelling() {
+    let (one, two) = ("caf\u{e9}.txt", "cafe\u{301}.txt");
+    for (stored, asked) in [(one, two), (two, one)] {
+        let mut fx = Fx::new().await;
+        let at = format!("/docs/{stored}");
+        let companion = |name: &str| format!("/docs/._{name}");
+        let fs = fx.mount().await;
+        write(&fs, &at, b"x").await;
+        fx.commit(&fs, None).await.unwrap();
+        write(&fs, &companion(asked), &tag("red").to_apple_double()).await;
+        let p = prep(&fs);
+        assert_eq!(p.changes.attrs_changed, std::slice::from_ref(&at));
+        fx.commit(&fs, Some(p.token)).await.unwrap();
+        assert_eq!(fx.saved(&at), tag("red"));
+        drop(fs);
+
+        // LockTight makes the companion file for whatever name macOS asks first.
+        let fs = fx.mount().await;
+        for name in [asked, stored] {
+            assert_eq!(seen(&fs, "/docs", name).await, Some(tag("red")));
+        }
+        assert!(prep(&fs).is_empty());
+        let one_file = ino(&fs, &companion(asked)).await.unwrap();
+        assert_eq!(ino(&fs, &companion(stored)).await.unwrap(), one_file);
+        write(&fs, &companion(stored), &tag("blue").to_apple_double()).await;
+        assert_eq!(seen(&fs, "/docs", asked).await, Some(tag("blue")));
+
+        // It goes along when the file gets another name, and when the last tag is removed.
+        rename(&fs, "/docs", asked, "plain.txt").await;
+        rename(&fs, "/docs", &format!("._{asked}"), "._plain.txt").await;
+        rename(&fs, "/docs", "plain.txt", asked).await;
+        rename(&fs, "/docs", "._plain.txt", &format!("._{asked}")).await;
+        fx.commit(&fs, None).await.unwrap();
+        assert_eq!(fx.saved(&at), tag("blue"));
+        remove(&fs, &companion(stored)).await;
+        assert_eq!(seen(&fs, "/docs", asked).await, None);
+        fx.commit(&fs, None).await.unwrap();
+        assert_eq!(fx.saved(&at), Attrs::default());
+        let docs = fx.v.catalog().resolve("/docs").unwrap().unwrap().node_id;
+        assert_eq!(fx.v.catalog().children(docs, false).unwrap().len(), 4);
+    }
+}
+
 #[tokio::test]
 async fn removing_the_last_tag_is_a_change_too() {
     let mut fx = Fx::new().await;

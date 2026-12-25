@@ -15,7 +15,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use crate::backend::{ObjectInfo, ObjectKind, retry};
+use crate::backend::{ObjectInfo, ObjectKind, list_whole, retry};
 use crate::backup::key::local_date;
 use crate::consts::SMALL_OBJECT_SIZE;
 use crate::crypto::{RecoverySeed, sha512};
@@ -255,11 +255,9 @@ impl Vault {
 
     /// The same as [`Vault::kit_state`], for a locked vault on this Mac.
     pub fn kit_state_in(vault_dir: &Path) -> KitState {
-        fn read<T: serde::de::DeserializeOwned>(p: std::path::PathBuf) -> Option<T> {
-            serde_json::from_slice(&std::fs::read(p).ok()?).ok()
-        }
-        let state = read(vault_dir.join("state.json")).unwrap_or_default();
-        read(vault_dir.join("vault.json")).map_or(KitState::Unknown, |c| state_of(&state, &c))
+        let state = LocalState::load(vault_dir);
+        crate::home::load(&vault_dir.join("vault.json"))
+            .map_or(KitState::Unknown, |c| state_of(&state, &c))
     }
 
     /// Someone shows that they have the recovery words, and the words are proven to open the
@@ -296,10 +294,7 @@ impl Vault {
             let other = config_name(&self.config.recovery_public);
             self.state.old_configs.push(other);
             self.save_state()?;
-            crate::home::write_atomic(
-                &self.dir.join("vault.json"),
-                &serde_json::to_vec_pretty(&config)?,
-            )?;
+            crate::home::save(&self.dir.join("vault.json"), &config)?;
             self.config = config;
         }
         self.state.config_sha512 = Some(sum);
@@ -359,10 +354,7 @@ impl Vault {
             }
             self.add_copy(ObjectKind::VaultConfig, &name, sealed.clone())
                 .await?;
-            crate::home::write_atomic(
-                &self.dir.join("vault.json"),
-                &serde_json::to_vec_pretty(&config)?,
-            )?;
+            crate::home::save(&self.dir.join("vault.json"), &config)?;
             self.config = config;
             self.state.config_sha512 = Some(hex::encode(sha512(&sealed)));
             self.save_state()?;
@@ -451,8 +443,12 @@ impl Vault {
             Ok(names)
         };
         let mut names = earlier(self)?;
-        let mut there = retry(&policy, "list folder", || self.backend.list()).await?;
-        if there.iter().any(|o| names.contains(&o.name)) {
+        // A list that does not show the newest settings file yet may lack earlier ones as well.
+        let newest = |l: &[ObjectInfo]| l.iter().any(|o| o.name == current);
+        let mut there = list_whole(&self.backend, &policy, newest).await?;
+        // A Mac that only reads may not remove anything, and says so.
+        let some = there.iter().any(|o| names.contains(&o.name));
+        if some && !matches!(self.refuse_reader().await, Err(Error::ReadOnly(_))) {
             if let Err(e) = self.acquire_lease().await {
                 let _ = self.release().await;
                 return Err(e);
@@ -461,12 +457,11 @@ impl Vault {
                 // Another Mac may have become the writer, or have made a kit.
                 self.sync_down(false).await?;
                 match self.check_writer() {
-                    // This Mac may not remove anything, and says so.
                     Err(Error::ReadOnly(_)) => return Ok(()),
                     r => r?,
                 }
                 names = earlier(self)?;
-                there = retry(&policy, "list folder", || self.backend.list()).await?;
+                there = list_whole(&self.backend, &policy, newest).await?;
                 for o in there.iter().filter(|o| names.contains(&o.name)) {
                     retry(&policy, "move to trash", || self.backend.trash(&o.id)).await?;
                 }

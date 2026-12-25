@@ -335,14 +335,16 @@ async fn a_lease_that_ran_out_is_renewed_before_it_counts() {
     fx.sleepy.asleep.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(3100)).await;
     assert!(
-        current_holder(&fx.storage, &codec, &policy)
+        current_holder(&fx.storage, &codec, 2, &policy)
             .await
             .unwrap()
             .is_none()
     );
     fx.sleepy.asleep.store(false, Ordering::SeqCst);
     lease.confirm().await.unwrap();
-    let now = current_holder(&fx.storage, &codec, &policy).await.unwrap();
+    let now = current_holder(&fx.storage, &codec, 2, &policy)
+        .await
+        .unwrap();
     assert_eq!(now.map(|h| h.0).as_deref(), Some("mac-a"));
     let plan = fx.b.plan_takeover().await;
     let r = match plan {

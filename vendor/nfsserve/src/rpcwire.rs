@@ -174,6 +174,41 @@ pub async fn write_fragment(
 
 pub type SocketMessageType = Result<Vec<u8>, anyhow::Error>;
 
+/// LockTight: which call a message is.
+struct Head {
+    xid: u32,
+    program: u32,
+    procedure: u32,
+}
+
+impl Head {
+    /// A call begins with its number, a zero, the RPC version, the program, its version and the
+    /// procedure.
+    fn of(message: &[u8]) -> Head {
+        let word = |i: usize| {
+            let b = message.get(4 * i..4 * i + 4);
+            b.map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        Head {
+            xid: word(0),
+            program: word(3),
+            procedure: word(5),
+        }
+    }
+
+    /// The answer to a call that failed inside: an I/O error.
+    fn failed(&self, context: &RPCContext) -> Result<Option<Vec<u8>>, anyhow::Error> {
+        context
+            .transaction_tracker
+            .mark_processed(self.xid, &context.client_addr);
+        if self.program != nfs::PROGRAM {
+            return Err(anyhow!("a request failed inside"));
+        }
+        let stat = nfs::nfsstat3::NFS3ERR_IO;
+        Ok(Some(nfs_handlers::failure(self.xid, self.procedure, stat)?))
+    }
+}
+
 /// The Socket Message Handler reads from a TcpStream and spawns off
 /// subtasks to handle each message. replies are queued into the
 /// reply_send_channel.
@@ -216,21 +251,32 @@ impl SocketMessageHandler {
             let fragment = std::mem::take(&mut self.cur_fragment);
             let context = self.context.clone();
             let send = self.reply_send_channel.clone();
-            tokio::spawn(async move {
+            // LockTight: in a task of its own, so that a request that fails inside still gets an
+            // answer. Without one the client waits, and the program with it, for minutes.
+            let head = Head::of(&fragment);
+            let again = context.clone();
+            let work = tokio::spawn(async move {
                 let mut write_buf: Vec<u8> = Vec::new();
-                let mut write_cursor = Cursor::new(&mut write_buf);
-                let maybe_reply =
-                    handle_rpc(&mut Cursor::new(fragment), &mut write_cursor, context).await;
-                match maybe_reply {
+                let done = handle_rpc(&mut Cursor::new(fragment), &mut write_buf, context).await;
+                done.map(|reply| reply.then_some(write_buf))
+            });
+            tokio::spawn(async move {
+                let reply = match work.await {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        error!("a request failed inside: {e}");
+                        head.failed(&again)
+                    }
+                };
+                match reply {
                     Err(e) => {
                         error!("RPC Error: {:?}", e);
                         let _ = send.send(Err(e));
                     }
-                    Ok(true) => {
-                        let _ = std::io::Write::flush(&mut write_cursor);
-                        let _ = send.send(Ok(write_buf));
+                    Ok(Some(reply)) => {
+                        let _ = send.send(Ok(reply));
                     }
-                    Ok(false) => {
+                    Ok(None) => {
                         // do not reply
                     }
                 }

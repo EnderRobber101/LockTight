@@ -10,8 +10,12 @@
 //!   the owner may keep far more offline than the cache holds (only the Mac's free disk space
 //!   limits it, checked before pinning).
 
+use crate::data::PageId;
+use locktight_core::{Error, Result, checked_db, home};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,6 +159,10 @@ impl RamCache {
         false
     }
 
+    pub fn has_failed(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
     pub fn stats(&self) -> RamStats {
         let g = self.inner.lock().unwrap();
         RamStats {
@@ -189,9 +197,16 @@ pub struct PageStats {
 }
 
 /// Encrypted SSD page cache.
+///
+/// Everything in it can be downloaded again, so a damaged index starts anew from the page files.
+/// Only the list of what the person keeps offline is nowhere else: it is in the index and in a
+/// small file with a checksum.
 pub struct PageCache {
     dir: PathBuf,
     db: Mutex<Connection>,
+    pins: Mutex<Pins>,
+    /// That list was lost.
+    lost_pins: bool,
     cap: AtomicU64,
     /// Bytes of every cached page, pinned or not.
     used: AtomicU64,
@@ -201,37 +216,263 @@ pub struct PageCache {
     misses: AtomicU64,
 }
 
-impl PageCache {
-    pub fn open(dir: &Path, cap: u64) -> std::io::Result<PageCache> {
-        std::fs::create_dir_all(dir.join("pages"))?;
-        let db = Connection::open(dir.join("index.db")).map_err(std::io::Error::other)?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA checkpoint_fullfsync=1;
-             CREATE TABLE IF NOT EXISTS pages (
-                 blob BLOB NOT NULL, page INTEGER NOT NULL, bytes INTEGER NOT NULL,
-                 atime INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
-                 PRIMARY KEY (blob, page));
-             CREATE INDEX IF NOT EXISTS pages_lru ON pages(pinned, atime);
-             CREATE TABLE IF NOT EXISTS pins (path TEXT PRIMARY KEY);",
+/// Something that the person keeps offline, besides its path. Paths change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    /// The item's lasting number in the vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<i64>,
+    /// The file id of an item that the vault does not have yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<u64>,
+}
+
+/// What the person keeps offline, by the path that it was last seen at.
+pub type Offline = BTreeMap<String, Kept>;
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Pins {
+    /// Grows with every change. The index has it as its `user_version`.
+    rev: i64,
+    items: Offline,
+}
+
+const PINS: &str = "offline.json";
+
+fn index_at(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA checkpoint_fullfsync=1;
+         CREATE TABLE IF NOT EXISTS pages (
+             blob BLOB NOT NULL, page INTEGER NOT NULL, bytes INTEGER NOT NULL,
+             atime INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (blob, page));
+         CREATE INDEX IF NOT EXISTS pages_lru ON pages(pinned, atime);
+         CREATE TABLE IF NOT EXISTS pins (path TEXT PRIMARY KEY);",
+    )?;
+    checked_db::check_writable(&db)?;
+    let found: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if found != "ok" {
+        return Err(Error::Integrity(found));
+    }
+    // From a time when this Mac's clock was wrong. Those pages would be the last ones to go, and
+    // every new page the first.
+    let now = now_secs();
+    db.execute("UPDATE pages SET atime = ?1 WHERE atime > ?1", [now])?;
+    Ok(db)
+}
+
+/// The paths of what is kept offline, and the number of that list.
+fn pins_in(db: &Connection) -> Result<(BTreeSet<String>, i64)> {
+    let mut st = db.prepare("SELECT path FROM pins")?;
+    let l = st.query_map([], |r| r.get(0))?;
+    let paths = l.collect::<rusqlite::Result<_>>()?;
+    Ok((
+        paths,
+        db.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+    ))
+}
+
+fn has_pages(dir: &Path) -> bool {
+    let dirs = std::fs::read_dir(dir.join("pages")).into_iter().flatten();
+    dirs.flatten()
+        .any(|d| std::fs::read_dir(d.path()).is_ok_and(|mut l| l.next().is_some()))
+}
+
+/// The pages in one of the folders, with their sizes.
+fn files_in(dir: &Path) -> HashMap<PageId, u64> {
+    let mut there = HashMap::new();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(m) = f.metadata() else { continue };
+        let name = f.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if let Some(id) = page_of(name) {
+            there.insert(id, m.len());
+        } else if name.ends_with(".tmp") && m.mtime() < now_secs() - 60 {
+            // The program ended while it wrote this page.
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    there
+}
+
+/// Remove the entry of a page. Returns its size and whether it was pinned, once it is gone for
+/// good: SQLite hands them out before that, and on a full disk the entry can stay.
+fn forget(
+    db: &mut Connection,
+    blob: &[u8; 16],
+    page: u64,
+) -> rusqlite::Result<Option<(i64, bool)>> {
+    let change = db.transaction()?;
+    let old = change
+        .query_row(
+            "DELETE FROM pages WHERE blob = ?1 AND page = ?2 RETURNING bytes, pinned",
+            params![&blob[..], page as i64],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
         )
-        .map_err(std::io::Error::other)?;
-        let (used, pinned): (i64, i64) = db
-            .query_row(
-                "SELECT COALESCE(SUM(bytes), 0),
-                        COALESCE(SUM(CASE WHEN pinned = 1 THEN bytes ELSE 0 END), 0) FROM pages",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(std::io::Error::other)?;
-        Ok(PageCache {
+        .optional()?;
+    change.commit()?;
+    Ok(old)
+}
+
+/// The bytes of all pages, and of the pinned ones.
+fn sums(db: &Connection) -> Result<(u64, u64)> {
+    let (used, pinned): (i64, i64) = db.query_row(
+        "SELECT COALESCE(SUM(bytes), 0),
+                COALESCE(SUM(CASE WHEN pinned = 1 THEN bytes ELSE 0 END), 0) FROM pages",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((used as u64, pinned as u64))
+}
+
+impl PageCache {
+    pub fn open(dir: &Path, cap: u64) -> Result<PageCache> {
+        std::fs::create_dir_all(dir.join("pages"))?;
+        let path = dir.join("index.db");
+        let all = |db: Connection| Ok((pins_in(&db)?, sums(&db)?, db));
+        let mut damaged = false;
+        let index_at = |p: &Path| checked_db::opened(p, index_at(p));
+        let ((paths, rev), (used, pinned), db) = match index_at(&path).and_then(all) {
+            Err(e) if checked_db::is_damage(&e) => {
+                tracing::warn!("the cache's index is damaged ({e}); making a new one");
+                damaged = true;
+                checked_db::remove(&path);
+                index_at(&path).and_then(all)?
+            }
+            r => r?,
+        };
+        let kept = home::load::<Pins>(&dir.join(PINS));
+        // Without that file, a good index comes from an older version. An index without pages is
+        // new or an earlier state, if there are pages.
+        let begun_anew = damaged || used == 0 && has_pages(dir);
+        let lost_pins = begun_anew && kept.is_err();
+        let whole = kept.is_ok();
+        let kept = kept.unwrap_or_default();
+        // An index with a smaller number is an earlier state of itself. With the same number and
+        // other paths, an older version of LockTight changed it, which knows nothing of the file.
+        let items = match whole && begun_anew || rev < kept.rev {
+            true => kept.items.clone(),
+            false => (paths.iter())
+                .map(|p| (p.clone(), kept.items.get(p).cloned().unwrap_or_default()))
+                .collect(),
+        };
+        let same = whole && rev == kept.rev && items == kept.items && paths.len() == items.len();
+        let pins = Pins {
+            rev: rev.max(kept.rev) + !same as i64,
+            items,
+        };
+        let me = PageCache {
             dir: dir.to_path_buf(),
             db: Mutex::new(db),
+            pins: Mutex::new(pins.clone()),
+            lost_pins,
             cap: AtomicU64::new(cap),
-            used: AtomicU64::new(used as u64),
-            pinned: AtomicU64::new(pinned as u64),
+            used: AtomicU64::new(used),
+            pinned: AtomicU64::new(pinned),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
-        })
+        };
+        // Reading works without it, on a full disk for example.
+        if !same && let Err(e) = me.save_pins(&pins) {
+            tracing::warn!("no second copy of what is kept offline: {e}");
+        }
+        Ok(me)
+    }
+
+    /// The list of what is kept offline was lost, so the person has to choose again.
+    pub fn lost_pins(&self) -> bool {
+        self.lost_pins
+    }
+
+    /// Make the index say what is really there. After a crash or a power cut there can be files
+    /// that it does not know, which nothing would ever remove, and entries without a file. `keep`
+    /// are the pages of what is kept offline.
+    ///
+    /// The cache is in use meanwhile, so what seems different is looked at again under the lock.
+    pub fn compare_with_files(&self, keep: &HashSet<PageId>) -> Result<()> {
+        for first in 0..=u8::MAX {
+            let there = files_in(&self.dir.join("pages").join(hex::encode([first])));
+            let known = {
+                let db = self.db.lock().unwrap();
+                let mut st = db.prepare_cached(
+                    "SELECT blob, page, bytes FROM pages WHERE blob >= ?1 AND blob < ?2",
+                )?;
+                // Longer than any blob's number, so it comes after all that begin with `first`.
+                let end = first.checked_add(1).map_or(vec![u8::MAX; 17], |n| vec![n]);
+                let l = st.query_map(params![[first], end], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
+                let mut known: HashMap<PageId, u64> = HashMap::new();
+                for r in l {
+                    let (blob, page, bytes) = r?;
+                    if let Ok(blob) = blob.try_into() {
+                        known.insert((blob, page as u64), bytes as u64);
+                    }
+                }
+                known
+            };
+            let gone = known.iter().filter(|(k, n)| there.get(*k) != Some(*n));
+            let new = there.iter().filter(|(k, _)| !known.contains_key(*k));
+            let differ: Vec<&PageId> = gone.chain(new).map(|(k, _)| k).collect();
+            for part in differ.chunks(500) {
+                let mut db = self.db.lock().unwrap();
+                let all = db.transaction()?;
+                for id in part {
+                    self.compare_page(&all, id, keep.contains(*id))?;
+                }
+                all.commit()?;
+                self.recount(&db)?;
+            }
+        }
+        if self.cached_bytes() > self.cap() {
+            self.evict(None);
+        }
+        Ok(())
+    }
+
+    fn compare_page(&self, db: &Connection, (blob, page): &PageId, pin: bool) -> Result<()> {
+        let path = self.path(blob, *page);
+        let file = std::fs::metadata(&path).ok();
+        let entry: Option<i64> = db
+            .query_row(
+                "SELECT bytes FROM pages WHERE blob = ?1 AND page = ?2",
+                params![&blob[..], *page as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let (Some(f), None) = (&file, entry) {
+            db.execute(
+                "INSERT INTO pages (blob, page, bytes, atime, pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &blob[..],
+                    *page as i64,
+                    f.len() as i64,
+                    f.mtime(),
+                    pin as i64
+                ],
+            )?;
+        } else if entry != file.map(|f| f.len() as i64) {
+            db.execute(
+                "DELETE FROM pages WHERE blob = ?1 AND page = ?2",
+                params![&blob[..], *page as i64],
+            )?;
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// Count the bytes again. Every change of the numbers happens under the lock of the index.
+    fn recount(&self, db: &Connection) -> Result<()> {
+        let (used, pinned) = sums(db)?;
+        self.used.store(used, Ordering::Relaxed);
+        self.pinned.store(pinned, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Bytes of ordinary cached pages, the part the cap limits.
@@ -244,17 +485,6 @@ impl PageCache {
     /// Free space on the disk that holds the cache.
     pub fn disk_free(&self) -> Option<u64> {
         disk_free(&self.dir)
-    }
-
-    fn recount_pinned(&self, db: &Connection) {
-        let p: i64 = db
-            .query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM pages WHERE pinned = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        self.pinned.store(p as u64, Ordering::Relaxed);
     }
 
     fn path(&self, blob: &[u8; 16], page: u64) -> PathBuf {
@@ -330,41 +560,57 @@ impl PageCache {
             let _ = std::fs::create_dir_all(d);
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, ct).is_err() || std::fs::rename(&tmp, &path).is_err() {
+        if std::fs::write(&tmp, ct).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        let old: Option<(i64, bool)> =
-            {
-                let db = self.db.lock().unwrap();
-                let old = db
-                    .query_row(
-                        "SELECT bytes, pinned FROM pages WHERE blob = ?1 AND page = ?2",
-                        params![&blob[..], page as i64],
-                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten();
-                let _ = db.execute(
+        {
+            // The file and its entry change in one step for everyone else.
+            let db = self.db.lock().unwrap();
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            let old: Option<(i64, bool)> = db
+                .query_row(
+                    "SELECT bytes, pinned FROM pages WHERE blob = ?1 AND page = ?2",
+                    params![&blob[..], page as i64],
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let noted = db.execute(
                 "INSERT INTO pages (blob, page, bytes, atime, pinned) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(blob, page) DO UPDATE SET bytes = excluded.bytes,
                      atime = excluded.atime, pinned = MAX(pinned, excluded.pinned)",
-                params![&blob[..], page as i64, ct.len() as i64, now_secs(), pinned as i64],
+                params![
+                    &blob[..],
+                    page as i64,
+                    ct.len() as i64,
+                    now_secs(),
+                    pinned as i64
+                ],
             );
-                old
-            };
-        let new = ct.len() as u64;
-        self.used.fetch_add(new, Ordering::Relaxed);
-        let was_pinned = old.is_some_and(|o| o.1);
-        if let Some((o, _)) = old {
-            self.used.fetch_sub(o as u64, Ordering::Relaxed);
-            if was_pinned {
-                self.pinned.fetch_sub(o as u64, Ordering::Relaxed);
+            if noted.is_err() {
+                // On a full disk. Without an entry nothing would remove the file.
+                if old.is_none() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return;
             }
-        }
-        if pinned || was_pinned {
-            self.pinned.fetch_add(new, Ordering::Relaxed);
+            let new = ct.len() as u64;
+            self.used.fetch_add(new, Ordering::Relaxed);
+            let was_pinned = old.is_some_and(|o| o.1);
+            if let Some((o, _)) = old {
+                self.used.fetch_sub(o as u64, Ordering::Relaxed);
+                if was_pinned {
+                    self.pinned.fetch_sub(o as u64, Ordering::Relaxed);
+                }
+            }
+            if pinned || was_pinned {
+                self.pinned.fetch_add(new, Ordering::Relaxed);
+            }
         }
         if self.cached_bytes() > self.cap() {
             self.evict(None);
@@ -380,28 +626,16 @@ impl PageCache {
     }
 
     pub fn remove(&self, blob: &[u8; 16], page: u64) {
-        let db = self.db.lock().unwrap();
-        let old: Option<(i64, bool)> = db
-            .query_row(
-                "SELECT bytes, pinned FROM pages WHERE blob = ?1 AND page = ?2",
-                params![&blob[..], page as i64],
-                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let _ = db.execute(
-            "DELETE FROM pages WHERE blob = ?1 AND page = ?2",
-            params![&blob[..], page as i64],
-        );
-        drop(db);
-        if let Some((o, was_pinned)) = old {
+        let mut db = self.db.lock().unwrap();
+        // The file first: on a full disk that makes the room to note it. An entry without a file
+        // goes when somebody looks for the page.
+        let _ = std::fs::remove_file(self.path(blob, page));
+        if let Ok(Some((o, was_pinned))) = forget(&mut db, blob, page) {
             self.used.fetch_sub(o as u64, Ordering::Relaxed);
             if was_pinned {
                 self.pinned.fetch_sub(o as u64, Ordering::Relaxed);
             }
         }
-        let _ = std::fs::remove_file(self.path(blob, page));
     }
 
     /// Evict unpinned pages, least recently used first, until the unpinned pages fit the cap;
@@ -469,74 +703,84 @@ impl PageCache {
 
     /// Mark exactly `pages` as pinned (everything else becomes evictable). Returns the pages
     /// that are not cached yet, which the caller downloads with `pinned = true`.
-    pub fn set_pinned(&self, pages: &HashSet<([u8; 16], u64)>) -> Vec<([u8; 16], u64)> {
+    pub fn set_pinned(&self, pages: &HashSet<PageId>) -> Result<Vec<PageId>> {
         let mut missing = Vec::new();
         {
-            let db = self.db.lock().unwrap();
-            let _ = db.execute_batch("BEGIN");
-            let _ = db.execute("UPDATE pages SET pinned = 0 WHERE pinned = 1", []);
+            let mut db = self.db.lock().unwrap();
+            let all = db.transaction()?;
+            all.execute("UPDATE pages SET pinned = 0 WHERE pinned = 1", [])?;
             for (b, p) in pages {
-                let n = db
-                    .execute(
-                        "UPDATE pages SET pinned = 1 WHERE blob = ?1 AND page = ?2",
-                        params![&b[..], *p as i64],
-                    )
-                    .unwrap_or(0);
+                let n = all.execute(
+                    "UPDATE pages SET pinned = 1 WHERE blob = ?1 AND page = ?2",
+                    params![&b[..], *p as i64],
+                )?;
                 if n == 0 {
                     missing.push((*b, *p));
                 }
             }
-            let _ = db.execute_batch("COMMIT");
-            self.recount_pinned(&db);
+            all.commit()?;
+            self.recount(&db)?;
         }
         // Pages no longer pinned are ordinary cache again, limited by the cap.
         if self.cached_bytes() > self.cap() {
             self.evict(None);
         }
         missing.sort();
-        missing
+        Ok(missing)
     }
 
     /// Mark already-cached pages as pinned.
-    pub fn mark_pinned(&self, blob: &[u8; 16], pages: &[u64]) {
-        let db = self.db.lock().unwrap();
+    pub fn mark_pinned(&self, blob: &[u8; 16], pages: &[u64]) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let all = db.transaction()?;
         for p in pages {
-            let _ = db.execute(
+            all.execute(
                 "UPDATE pages SET pinned = 1 WHERE blob = ?1 AND page = ?2",
                 params![&blob[..], *p as i64],
-            );
+            )?;
         }
-        self.recount_pinned(&db);
+        all.commit()?;
+        self.recount(&db)
     }
 
-    pub fn pins(&self) -> Vec<String> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT path FROM pins ORDER BY path").unwrap();
-        st.query_map([], |r| r.get(0))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
+    pub fn pins(&self) -> Offline {
+        self.pins.lock().unwrap().items.clone()
     }
 
-    pub fn add_pin(&self, path: &str) {
-        let db = self.db.lock().unwrap();
-        let _ = db.execute(
-            "INSERT OR IGNORE INTO pins (path) VALUES (?1)",
-            params![path],
-        );
+    pub fn change_pins(&self, change: impl FnOnce(&mut Offline)) -> Result<()> {
+        let mut pins = self.pins.lock().unwrap();
+        let mut new = pins.clone();
+        change(&mut new.items);
+        if new.items != pins.items {
+            new.rev += 1;
+            self.save_pins(&new)?;
+            *pins = new;
+        }
+        Ok(())
     }
 
-    pub fn remove_pin(&self, path: &str) -> bool {
-        let db = self.db.lock().unwrap();
-        db.execute("DELETE FROM pins WHERE path = ?1", params![path])
-            .unwrap_or(0)
-            > 0
+    /// The paths in the index, and then all of it in a file with a checksum.
+    fn save_pins(&self, new: &Pins) -> Result<()> {
+        {
+            let mut db = self.db.lock().unwrap();
+            let all = db.transaction()?;
+            all.execute("DELETE FROM pins", [])?;
+            for p in new.items.keys() {
+                all.execute("INSERT INTO pins (path) VALUES (?1)", [p])?;
+            }
+            all.pragma_update(None, "user_version", new.rev)?;
+            all.commit()?;
+        }
+        home::save(&self.dir.join(PINS), new)
     }
 
     /// Forget cached pages of blobs that no longer exist (deleted by `gc` or `defrag`).
     pub fn retain_blobs(&self, live: &HashSet<[u8; 16]>) -> u64 {
         let stale: Vec<(Vec<u8>, i64)> = {
             let db = self.db.lock().unwrap();
-            let mut st = db.prepare("SELECT blob, page FROM pages").unwrap();
+            let Ok(mut st) = db.prepare("SELECT blob, page FROM pages") else {
+                return 0;
+            };
             st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
                 .map(|rows| {
                     rows.flatten()
@@ -556,6 +800,10 @@ impl PageCache {
             }
         }
         n
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.db.is_poisoned() || self.pins.is_poisoned()
     }
 
     pub fn stats(&self) -> PageStats {
@@ -583,6 +831,12 @@ impl PageCache {
 
 pub use locktight_core::safe_write::disk_free;
 
+/// The blob and the page number in the name of a page's file.
+fn page_of(name: &str) -> Option<PageId> {
+    let (blob, page) = name.split_once('-')?;
+    Some((hex::decode(blob).ok()?.try_into().ok()?, page.parse().ok()?))
+}
+
 /// Newest pages the cache keeps on a nearly full disk, so reading still works.
 const KEEP_WHEN_LOW: u64 = 64 * 1024 * 1024;
 
@@ -609,6 +863,94 @@ mod tests {
         assert_eq!(c.stats().bytes, 0);
     }
 
+    /// This Mac's clock was years ahead for a while. The pages from then are not the newest ones
+    /// for years: with that, every page read since would be the first to go.
+    #[test]
+    fn pages_from_a_wrong_clock_make_room_for_new_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let old = PageCache::open(d.path(), 100).unwrap();
+        for i in 1..=3u8 {
+            old.put(&[i; 16], 0, &[i; 40], false);
+        }
+        let later = now_secs() + 100_000_000;
+        old.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE pages SET atime = ?1", [later])
+            .unwrap();
+        drop(old);
+        let c = PageCache::open(d.path(), 100).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        c.put(&[9; 16], 0, &[9; 40], false);
+        c.evict(None);
+        assert!(c.get(&[9; 16], 0).is_some(), "the newest page went first");
+        assert!(c.cached_bytes() <= 100);
+    }
+
+    /// A wrong bit anywhere in the index. The cache goes on, and keeps offline what it kept.
+    #[test]
+    fn a_wrong_bit_anywhere_in_the_index_does_no_harm() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.db");
+        {
+            let c = PageCache::open(d.path(), 3000).unwrap();
+            c.put(&[1; 16], 0, &[1; 10], true);
+            c.put(&[2; 16], 0, &[2; 10], false);
+            c.change_pins(|p| {
+                p.insert("/kept".into(), Kept::default());
+            })
+            .unwrap();
+        }
+        let (file, list) = (
+            std::fs::read(&p).unwrap(),
+            std::fs::read(d.path().join(PINS)).unwrap(),
+        );
+        let all = std::env::var("EVERY_BIT").is_ok();
+        let one =
+            |at: usize, bit: u8| 1 << (at % 8) == bit && (file[at] != 0 || at.is_multiple_of(61));
+        let flips = (0..file.len() * 8)
+            .map(|i| (i / 8, 1u8 << (i % 8)))
+            .filter(|(at, bit)| all || *at < 128 || one(*at, *bit));
+        let (mut bad, mut n) = (Vec::new(), 0);
+        for (at, bit) in flips {
+            let mut b = file.clone();
+            b[at] ^= bit;
+            checked_db::remove(&p);
+            std::fs::write(&p, b).unwrap();
+            std::fs::write(d.path().join(PINS), &list).unwrap();
+            let _ = std::fs::remove_dir_all(d.path().join("pages"));
+            let goes_on = || -> Result<Option<&str>> {
+                let c = PageCache::open(d.path(), 3000)?;
+                if c.lost_pins() || c.pins().keys().ne(["/kept"]) {
+                    return Ok(Some("what is kept offline"));
+                }
+                c.compare_with_files(&HashSet::new())?;
+                c.put(&[3; 16], 0, &[3; 20], false);
+                c.put(&[4; 16], 7, &[4; 30], true);
+                if c.get(&[3; 16], 0).is_none() || !c.contains(&[4; 16], 7) {
+                    return Ok(Some("a page does not stay"));
+                }
+                if !c.set_pinned(&[([3; 16], 0)].into())?.is_empty() {
+                    return Ok(Some("a page cannot be kept"));
+                }
+                c.mark_pinned(&[3; 16], &[0])?;
+                c.clear_unpinned();
+                if (c.stats().pages, c.stats().pinned_pages) != (1, 1) {
+                    return Ok(Some("pages do not go"));
+                }
+                c.change_pins(|p| p.clear())?;
+                Ok((!PageCache::open(d.path(), 3000)?.pins().is_empty()).then_some("pins stay"))
+            };
+            match goes_on() {
+                Ok(None) => n += 1,
+                Ok(Some(e)) => bad.push(format!("byte {at} ^ {bit}: {e}")),
+                Err(e) => bad.push(format!("byte {at} ^ {bit}: {e}")),
+            }
+        }
+        println!("{n} fine, {} bad", bad.len());
+        assert!(bad.is_empty(), "{:#?}", &bad[..bad.len().min(40)]);
+    }
+
     #[test]
     fn page_cache_evicts_lru_but_keeps_pinned_pages() {
         let d = tempfile::tempdir().unwrap();
@@ -627,7 +969,7 @@ mod tests {
         assert_eq!(c.get(&[2; 16], 0).unwrap(), vec![4; 1000]);
         // Re-pinning: page 1 unpinned, page 2/0 pinned; a missing page is reported.
         let want: HashSet<_> = [([2u8; 16], 0u64), ([9u8; 16], 5u64)].into_iter().collect();
-        assert_eq!(c.set_pinned(&want), vec![([9u8; 16], 5u64)]);
+        assert_eq!(c.set_pinned(&want).unwrap(), vec![([9u8; 16], 5u64)]);
         assert_eq!(c.stats().pinned_pages, 1);
         // Reopen: the index survives.
         drop(c);
@@ -667,10 +1009,10 @@ mod tests {
         }
         // Pinning a cached page moves it out of the cache's share; unpinning moves it back
         // and the cap applies again.
-        c.mark_pinned(&[1; 16], &[2]);
+        c.mark_pinned(&[1; 16], &[2]).unwrap();
         assert_eq!((c.stats().bytes, c.stats().pinned_bytes), (1000, 11_000));
         let keep: HashSet<_> = (0..3u64).map(|p| ([7u8; 16], p)).collect();
-        assert!(c.set_pinned(&keep).is_empty());
+        assert!(c.set_pinned(&keep).unwrap().is_empty());
         let s = c.stats();
         assert_eq!(s.pinned_bytes, 3000);
         assert!(
@@ -684,5 +1026,96 @@ mod tests {
         assert_eq!(c.stats().pinned_bytes, 3000);
         assert!(c.stats().bytes <= 2000);
         assert!(c.stats().disk_free.is_some());
+    }
+
+    /// Which of the two lists of offline files is the right one.
+    #[test]
+    fn the_newer_list_of_offline_files_wins() {
+        let d = tempfile::tempdir().unwrap();
+        let (index, wal) = (d.path().join("index.db"), d.path().join("index.db-wal"));
+        let paths = |c: &PageCache| c.pins().into_keys().collect::<Vec<_>>();
+        let kept = |uid| Kept {
+            uid: Some(uid),
+            new: None,
+        };
+        let c = PageCache::open(d.path(), 1 << 20).unwrap();
+        c.put(&[1; 16], 0, b"page", false);
+        let keep = |c: &PageCache, path: &str, uid| {
+            c.change_pins(|p| {
+                p.insert(path.into(), kept(uid));
+            })
+            .unwrap();
+        };
+        keep(&c, "/one", 1);
+        drop(c);
+        let earlier = std::fs::read(&index).unwrap();
+        let c = PageCache::open(d.path(), 1 << 20).unwrap();
+        assert_eq!(c.pins()["/one"], kept(1));
+        keep(&c, "/two", 2);
+        drop(c);
+        // The index is an earlier state of itself.
+        std::fs::write(&index, earlier).unwrap();
+        let _ = std::fs::remove_file(&wal);
+        let c = PageCache::open(d.path(), 1 << 20).unwrap();
+        assert_eq!(paths(&c), ["/one", "/two"]);
+        assert!(!c.lost_pins());
+        drop(c);
+        // An older version of LockTight changed the index and knows nothing of the file.
+        let db = Connection::open(&index).unwrap();
+        db.execute_batch(
+            "DELETE FROM pins WHERE path = '/one'; INSERT INTO pins VALUES ('/three');",
+        )
+        .unwrap();
+        drop(db);
+        let c = PageCache::open(d.path(), 1 << 20).unwrap();
+        assert_eq!(paths(&c), ["/three", "/two"]);
+        assert_eq!(c.pins()["/two"], kept(2));
+        drop(c);
+        // And both say the same now.
+        std::fs::remove_file(&index).unwrap();
+        let c = PageCache::open(d.path(), 1 << 20).unwrap();
+        assert_eq!(paths(&c), ["/three", "/two"]);
+        c.compare_with_files(&HashSet::new()).unwrap();
+        drop(c);
+        // From an older version, there is no file at all.
+        std::fs::remove_file(d.path().join(PINS)).unwrap();
+        let c = PageCache::open(d.path(), 1 << 20).unwrap();
+        assert_eq!(paths(&c), ["/three", "/two"]);
+        assert!(!c.lost_pins());
+    }
+
+    /// Readers, the cleanup and the comparison at the same time: the index and the files agree.
+    #[test]
+    fn the_index_and_the_files_agree_whatever_happens_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let c = PageCache::open(d.path(), 40_000).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        std::thread::scope(|s| {
+            for t in 0..6u64 {
+                let c = &c;
+                s.spawn(move || {
+                    let mut x = t + 1;
+                    while std::time::Instant::now() < end {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(t);
+                        let (blob, page) = ([(x >> 60) as u8; 16], (x >> 50) % 8);
+                        match t {
+                            0 => c.compare_with_files(&HashSet::new()).unwrap(),
+                            1 => c.remove(&blob, page),
+                            2 => drop(c.get(&blob, page)),
+                            _ => c.put(&blob, page, &vec![1; 1000], x % 7 == 0),
+                        }
+                    }
+                });
+            }
+        });
+        let on_disk: u64 = (0..=u8::MAX)
+            .map(|b| files_in(&c.dir.join("pages").join(hex::encode([b]))))
+            .map(|l| l.values().sum::<u64>())
+            .sum();
+        let (used, pinned) = sums(&c.db.lock().unwrap()).unwrap();
+        assert!(used > 0);
+        assert_eq!(on_disk, used);
+        let s = c.stats();
+        assert_eq!((s.bytes + s.pinned_bytes, s.pinned_bytes), (used, pinned));
     }
 }

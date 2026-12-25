@@ -5,8 +5,11 @@
 
 use crate::attrs::Attrs;
 use crate::error::{Error, Result};
+use crate::spelling::{fold, is_odd, usual_forms};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 
 pub const ROOT_ID: i64 = 1;
@@ -14,8 +17,8 @@ pub const ROOT_ID: i64 = 1;
 /// One catalog-only change for [`Catalog::apply_ops`] / `Vault::apply_catalog_ops`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogOp {
-    /// Create a folder and any missing parents.
-    Mkdir { path: String, mtime: i64 },
+    /// Create a folder with these permission bits, and any missing parents.
+    Mkdir { path: String, mode: u32, mtime: i64 },
     /// Park a node under a temporary name at the root (so later steps can reuse its name).
     Detach { node: i64 },
     /// Soft-delete a node and everything below it (recoverable with `undelete` until `gc`).
@@ -256,6 +259,39 @@ impl NodeRow {
 
 const NODE_COLS: &str = "node_id, parent_id, name, node_type, size_bytes, mtime, mode, sha512, deleted_at, pinned_offline, symlink_target";
 
+/// Everything that a file list says, in an order that two copies of one version share: columns,
+/// table and order. What a Mac notes in its own copy after a version was signed is left out: the
+/// signature, the file's id on storage, and removals that are done.
+const CONTENTS: [(&str, &str); 11] = [
+    // What the tables and indexes are: every Mac gets them with the list.
+    (
+        "type, name, tbl_name, rootpage > 0, sql",
+        "sqlite_master ORDER BY type, name",
+    ),
+    ("key, value", "meta ORDER BY key"),
+    (
+        "version, created_at, parent_version",
+        "snapshots ORDER BY version",
+    ),
+    (
+        BLOB_COLS,
+        "blobs WHERE state != 'PENDING_GC' ORDER BY blob_id",
+    ),
+    (NODE_COLS, "nodes ORDER BY node_id"),
+    ("node_id, data", "node_attrs ORDER BY node_id"),
+    ("node_id, uid", "node_uid ORDER BY node_id"),
+    (EXTENT_COLS, "extents ORDER BY node_id, extent_index"),
+    (
+        "stripe_id, k, m, open, created_at",
+        "stripes ORDER BY stripe_id",
+    ),
+    ("blob_id, stripe_id, pos", "stripe_members ORDER BY blob_id"),
+    (
+        "stripe_id, idx, object_id, drive_file_id, sha512",
+        "parity ORDER BY stripe_id, idx",
+    ),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtentRow {
     pub node_id: i64,
@@ -353,6 +389,16 @@ impl ParityRow {
 
 pub struct Catalog {
     conn: Connection,
+    odd: RefCell<OddNames>,
+}
+
+/// For each folder that was searched for another spelling of a name: the names in there that are
+/// in neither of the two usual forms, folded and as stored. An item may be gone by now.
+#[derive(Default)]
+struct OddNames {
+    /// Changes when another program or connection has changed the file.
+    data_version: i64,
+    in_folder: HashMap<i64, Vec<(String, String)>>,
 }
 
 pub fn now_unix() -> i64 {
@@ -389,8 +435,8 @@ pub fn join_path(parent: &str, name: &str) -> String {
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        let open = || Self::init(Connection::open(path)?);
+        crate::checked_db::opened(path, open())
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -398,14 +444,18 @@ impl Catalog {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        // Another program can be trying out a clean-up of many files in it.
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(
             // On a Mac only a full flush reaches the disk itself. At a checkpoint it keeps a power
             // cut from damaging the file; without it at each commit the last changes can be lost.
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA checkpoint_fullfsync=1; PRAGMA foreign_keys=OFF;",
         )?;
         Self::check_schema(&conn)?;
+        crate::checked_db::check_writable(&conn)?;
         conn.execute_batch(SCHEMA)?;
-        let c = Catalog { conn };
+        let odd = Default::default();
+        let c = Catalog { conn, odd };
         if c.meta_get("schema_version")?.is_none() {
             c.meta_set("schema_version", &SCHEMA_VERSION.to_string())?;
         }
@@ -431,7 +481,7 @@ impl Catalog {
     /// changed the catalog in between may have given a removed item's number to a new item and
     /// left the old identity in place. It does not know [`UIDS_THROUGH`], which tells: then no
     /// identity counts any more, and all are made again.
-    fn complete_uids(&self) -> Result<()> {
+    pub(crate) fn complete_uids(&self) -> Result<()> {
         let version = self.meta_get("snapshot_version")?.unwrap_or("0".into());
         let through = self.meta_get(UIDS_THROUGH)?;
         if through.as_ref() == Some(&version) {
@@ -537,15 +587,53 @@ impl Catalog {
         &self.conn
     }
 
-    /// Serialize the whole database to bytes (for snapshot upload).
+    /// Serialize the whole database to bytes (for snapshot upload). SQLite reads what is still in
+    /// its journal from there, so this works on a full disk, where emptying the journal does not.
     pub fn serialize(&mut self) -> Result<Vec<u8>> {
-        self.conn.execute_batch("PRAGMA wal_checkpoint(FULL);")?;
+        // Not FULL, which waits for everybody who is reading.
+        let emptied = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        if let Err(e) = emptied {
+            tracing::debug!("the file list's journal stays for now: {e}");
+        }
         let data = self.conn.serialize(rusqlite::MAIN_DB)?;
         Ok(data.to_vec())
     }
 
     pub fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
         Ok(self.conn.unchecked_transaction()?)
+    }
+
+    /// For as long as the answer lives, everything that is read comes from one state of the list,
+    /// whatever another program changes in it meanwhile. Only for reading: changes would be undone.
+    pub fn one_moment(&self) -> Result<Option<rusqlite::Transaction<'_>>> {
+        Ok(match self.conn.is_autocommit() {
+            true => Some(self.begin()?),
+            false => None, // in a transaction already
+        })
+    }
+
+    /// The files in storage that the list knows.
+    pub(crate) fn in_use(&self) -> Result<crate::backend::InUse> {
+        let _one_moment = self.one_moment()?;
+        let mut out = crate::backend::InUse::default();
+        for b in self.blobs()? {
+            match b.state {
+                BlobState::PendingGc => out.queued.insert(b.drive_file_id),
+                _ => out.used.insert(b.drive_file_id),
+            };
+        }
+        let parity = self.all_parity()?.into_iter().map(|p| p.drive_file_id);
+        out.used.extend(parity);
+        out.queued.extend(self.pending_deletes()?);
+        Ok(out)
+    }
+
+    /// Try changes out and look at the result. They are undone when the answer is dropped.
+    pub fn trial(&self) -> Result<rusqlite::Transaction<'_>> {
+        // The lock for writing first. If another program changed the list after something was read
+        // here, no change would be possible any more.
+        let now = rusqlite::TransactionBehavior::Immediate;
+        Ok(rusqlite::Transaction::new_unchecked(&self.conn, now)?)
     }
 
     // ---------------------------------------------------------------- meta
@@ -581,33 +669,29 @@ impl Catalog {
     /// Load a serialized catalog into a private in-memory database (a read-only working copy,
     /// e.g. for the Finder mount's metadata lookups).
     pub fn from_serialized(sqlite: &[u8]) -> Result<Catalog> {
+        let conn = Self::load(sqlite, false)?;
+        Self::check_schema(&conn)?;
+        conn.execute_batch(SCHEMA)?; // tables an older version did not have
+        let odd = Default::default();
+        Ok(Catalog { conn, odd })
+    }
+
+    fn load(sqlite: &[u8], read_only: bool) -> Result<Connection> {
         if sqlite.len() < 100 {
             return Err(Error::Integrity("serialized catalog is truncated".into()));
         }
-        let mut data = sqlite.to_vec();
-        data[18] = 1;
-        data[19] = 1;
+        // The live catalog runs in WAL mode; the in-memory VFS cannot, so the copy is marked as a
+        // rollback-journal database (header bytes 18/19).
+        let data = std::io::Read::chain(&sqlite[..18], &[1u8, 1][..]);
+        let data = std::io::Read::chain(data, &sqlite[20..]);
         let mut conn = Connection::open_in_memory()?;
-        let len = data.len();
-        conn.deserialize_read_exact(rusqlite::MAIN_DB, &data[..], len, false)?;
-        Self::check_schema(&conn)?;
-        conn.execute_batch(SCHEMA)?; // tables an older version did not have
-        Ok(Catalog { conn })
+        conn.deserialize_read_exact(rusqlite::MAIN_DB, data, sqlite.len(), read_only)?;
+        Ok(conn)
     }
 
     /// Read one meta value from a serialized catalog without touching the live database.
     pub fn meta_from_bytes(sqlite: &[u8], key: &str) -> Result<Option<String>> {
-        if sqlite.len() < 100 {
-            return Err(Error::Integrity("serialized catalog is truncated".into()));
-        }
-        let mut data = sqlite.to_vec();
-        // The live catalog runs in WAL mode; the in-memory VFS cannot, so mark the copy as a
-        // rollback-journal database (header bytes 18/19) before loading it.
-        data[18] = 1;
-        data[19] = 1;
-        let mut conn = Connection::open_in_memory()?;
-        let len = data.len();
-        conn.deserialize_read_exact(rusqlite::MAIN_DB, &data[..], len, true)?;
+        let conn = Self::load(sqlite, true)?;
         Ok(conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?)
@@ -620,6 +704,49 @@ impl Catalog {
             return Err(Error::NewerVersion("this vault's file list".into()));
         }
         Ok(())
+    }
+
+    /// Whether `other` says the same as this file list, row for row.
+    pub fn same_contents(&self, other: &Catalog) -> Result<bool> {
+        for (columns, rest) in CONTENTS {
+            let sql = format!("SELECT {columns} FROM {rest}");
+            let (mut a, mut b) = (self.conn.prepare(&sql)?, other.conn.prepare(&sql)?);
+            let width = a.column_count();
+            let (mut a, mut b) = (a.query([])?, b.query([])?);
+            loop {
+                match (a.next()?, b.next()?) {
+                    (None, None) => break,
+                    (Some(x), Some(y)) => {
+                        for i in 0..width {
+                            if x.get_ref(i)? != y.get_ref(i)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// What is wrong with this file list in itself, if anything. It finds broken pages, indexes
+    /// that do not fit their tables, and a version number that no commit made. It cannot see that
+    /// a name or a number says something else than it did. An error is not about the list: the disk
+    /// is full, say, or it is in use.
+    pub fn damage(&self) -> Result<Option<String>> {
+        let found = || -> Result<Option<String>> {
+            let says: String = self
+                .conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if says != "ok" {
+                return Ok(Some(says));
+            }
+            let version = self.meta_u64("snapshot_version")?;
+            Ok((self.newest_commit()? != version)
+                .then(|| format!("no commit made version {version}")))
+        };
+        crate::checked_db::or_damage(found())
     }
 
     // ---------------------------------------------------------------- nodes
@@ -646,7 +773,93 @@ impl Catalog {
             .optional()?)
     }
 
-    /// Resolve a live path. "/" is the root.
+    /// The live item `name` in a folder, however its name is spelled. One with exactly this name
+    /// comes first.
+    pub fn child_alike(&self, parent: i64, name: &str) -> Result<Option<NodeRow>> {
+        match self.child(parent, name)? {
+            None if !name.is_ascii() => Ok(self.alike(parent, name)?.into_iter().next()),
+            found => Ok(found),
+        }
+    }
+
+    /// Every live item in a folder that has some spelling of `name`, one with exactly this name
+    /// first. A vault can have two that a Mac's disk could not have side by side.
+    pub fn alike(&self, parent: i64, name: &str) -> Result<Vec<NodeRow>> {
+        let mut out = Vec::from_iter(self.child(parent, name)?);
+        if name.is_ascii() {
+            return Ok(out);
+        }
+        for other in usual_forms(name) {
+            out.extend(self.child(parent, &other)?);
+        }
+        for stored in self.odd_names(parent, &fold(name))? {
+            if stored != name {
+                out.extend(self.child(parent, &stored)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The names in a folder that are spellings of the folded name `folded` in neither of the two
+    /// usual forms. Each folder is searched once.
+    fn odd_names(&self, parent: i64, folded: &str) -> Result<Vec<String>> {
+        let version = "PRAGMA data_version";
+        let version: i64 = self
+            .conn
+            .prepare_cached(version)?
+            .query_row([], |r| r.get(0))?;
+        let mut odd = self.odd.borrow_mut();
+        if odd.data_version != version {
+            odd.in_folder.clear();
+            odd.data_version = version;
+        }
+        if let Entry::Vacant(e) = odd.in_folder.entry(parent) {
+            let mut st = self.conn.prepare_cached(
+                "SELECT name FROM nodes WHERE parent_id = ?1 AND deleted_at IS NULL",
+            )?;
+            let mut rows = st.query([parent])?;
+            let mut found = Vec::new();
+            while let Some(r) = rows.next()? {
+                let name = r.get_ref(0)?.as_str().unwrap_or_default();
+                if is_odd(name) {
+                    found.push((fold(name), name.to_string()));
+                }
+            }
+            e.insert(found);
+        }
+        let all = odd.in_folder[&parent].iter();
+        Ok(all
+            .filter(|(f, _)| f == folded)
+            .map(|(_, stored)| stored.clone())
+            .collect())
+    }
+
+    /// An item gets this name in folder `parent`.
+    fn note_name(&self, parent: i64, name: &str) {
+        if is_odd(name) {
+            self.odd.borrow_mut().in_folder.remove(&parent);
+        }
+    }
+
+    /// `path` as the vault spells it, as far as it has it.
+    pub fn spelled(&self, path: &str) -> Result<String> {
+        let mut at = self.node(ROOT_ID)?;
+        let mut out = String::new();
+        for name in split_path(path)? {
+            at = match at.filter(NodeRow::is_dir) {
+                Some(d) => self.child_alike(d.node_id, &name)?,
+                None => None,
+            };
+            out.push('/');
+            out.push_str(at.as_ref().map_or(&name, |n| &n.name));
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        Ok(out)
+    }
+
+    /// Resolve a live path, however its names are spelled. "/" is the root.
     pub fn resolve(&self, path: &str) -> Result<Option<NodeRow>> {
         let mut cur = self
             .node(ROOT_ID)?
@@ -655,7 +868,7 @@ impl Catalog {
             if !cur.is_dir() {
                 return Ok(None);
             }
-            match self.child(cur.node_id, &comp)? {
+            match self.child_alike(cur.node_id, &comp)? {
                 Some(n) => cur = n,
                 None => return Ok(None),
             }
@@ -745,6 +958,7 @@ impl Catalog {
             params![parent, name, node_type.as_str(), size as i64, mtime, mode as i64, sha512, symlink_target],
         )?;
         let id = self.conn.last_insert_rowid();
+        self.note_name(parent, name);
         // An older version that removed a node with this number left its attributes behind.
         self.set_attrs(id, &Attrs::default())?;
         let uid = i64::from_le_bytes(crate::crypto::random_array::<8>());
@@ -807,7 +1021,7 @@ impl Catalog {
     pub fn mkdirs(&self, path: &str, mtime: i64) -> Result<i64> {
         let mut cur = ROOT_ID;
         for comp in split_path(path)? {
-            cur = match self.child(cur, &comp)? {
+            cur = match self.child_alike(cur, &comp)? {
                 Some(n) if n.is_dir() => n.node_id,
                 Some(_) => {
                     return Err(Error::Exists(format!(
@@ -832,8 +1046,12 @@ impl Catalog {
         };
         for op in ops {
             match op {
-                CatalogOp::Mkdir { path, mtime } => {
-                    self.mkdirs(path, *mtime)?;
+                CatalogOp::Mkdir { path, mode, mtime } => {
+                    let is_new = self.resolve(path)?.is_none();
+                    let node = self.mkdirs(path, *mtime)?;
+                    if is_new {
+                        self.set_meta(node, Some(*mode), None)?;
+                    }
                 }
                 CatalogOp::Detach { node } => {
                     let n = live(*node)?;
@@ -910,13 +1128,24 @@ impl Catalog {
         Ok(())
     }
 
-    /// A deletion timestamp unique to this batch. Deletions made in the same second still get
-    /// distinct stamps, so `undelete` restores exactly the items removed together.
+    /// A deletion timestamp unique to this batch: the first second from now on that no other one
+    /// has. Deletions made in the same second still get distinct stamps, so `undelete` restores
+    /// exactly the items removed together.
+    ///
+    /// Not simply the one after the newest. If this Mac's clock was years ahead once, all later
+    /// deletions would count as made then, and would never be old enough for Clean Up.
     pub fn next_deletion_stamp(&self) -> Result<i64> {
-        let max: Option<i64> =
-            self.conn
-                .query_row("SELECT MAX(deleted_at) FROM nodes", [], |r| r.get(0))?;
-        Ok(now_unix().max(max.map_or(i64::MIN, |m| m + 1)))
+        let mut stamp = now_unix();
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT deleted_at FROM nodes WHERE deleted_at >= ?1 ORDER BY deleted_at",
+        )?;
+        for taken in st.query_map([stamp], |r| r.get::<_, i64>(0))? {
+            if taken? != stamp {
+                break;
+            }
+            stamp += 1;
+        }
+        Ok(stamp)
     }
 
     pub fn undelete(&self, node_id: i64) -> Result<()> {
@@ -924,6 +1153,9 @@ impl Catalog {
             "UPDATE nodes SET deleted_at = NULL WHERE node_id = ?1",
             [node_id],
         )?;
+        if let Some(n) = self.node(node_id)? {
+            self.note_name(n.parent_id.unwrap_or(ROOT_ID), &n.name);
+        }
         Ok(())
     }
 
@@ -954,6 +1186,7 @@ impl Catalog {
             "UPDATE nodes SET parent_id = ?2, name = ?3 WHERE node_id = ?1",
             params![node_id, new_parent, new_name],
         )?;
+        self.note_name(new_parent, new_name);
         Ok(())
     }
 
@@ -1404,6 +1637,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// The newest version that a commit made.
+    pub(crate) fn newest_commit(&self) -> Result<u64> {
+        let v: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(version) FROM snapshots", [], |r| r.get(0))?;
+        Ok(v.unwrap_or(0) as u64)
+    }
+
     /// When catalog `version` was committed (Unix seconds), if this catalog records it.
     pub fn snapshot_created_at(&self, version: u64) -> Result<Option<i64>> {
         Ok(self
@@ -1435,6 +1676,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_spelling_finds_the_item() {
+        use unicode_normalization::UnicodeNormalization;
+        let c = Catalog::open_in_memory().unwrap();
+        // Composed, decomposed, one of each in one name, and a letter that both forms replace.
+        let names = [
+            "caf\u{e9}",
+            "cafe\u{301} 2",
+            "\u{d55c} e\u{301}",
+            "\u{f90a}\u{d55c}",
+        ];
+        let kids = |c: &Catalog| c.children(ROOT_ID, false).unwrap().len();
+        for (i, n) in names.iter().enumerate() {
+            assert!(c.child_alike(ROOT_ID, n).unwrap().is_none());
+            let id = c.mkdirs(&format!("/{n}/in"), 1).unwrap();
+            // Macs write some letters as they are, and take the others apart.
+            let mac = n.replace('\u{d55c}', "\u{1112}\u{1161}\u{11ab}");
+            for ask in [n.to_string(), n.nfc().collect(), n.nfd().collect(), mac] {
+                let got = c.child_alike(ROOT_ID, &ask).unwrap().unwrap();
+                assert_eq!(got.name, *n, "{ask:?}");
+                assert_eq!(c.alike(ROOT_ID, &ask).unwrap().len(), 1);
+                let there = c.resolve(&format!("/{ask}/in")).unwrap().unwrap();
+                assert_eq!(there.node_id, id);
+                let spelled = c.spelled(&format!("/{ask}/in/{ask}")).unwrap();
+                assert_eq!(spelled, format!("/{n}/in/{ask}"));
+                // Nothing is made a second time.
+                assert_eq!(c.mkdirs(&format!("/{ask}/in"), 1).unwrap(), id);
+                assert_eq!(kids(&c), i + 1);
+            }
+        }
+        assert_eq!(c.spelled("/").unwrap(), "/");
+        assert!(c.child_alike(ROOT_ID, "caf\u{e8}").unwrap().is_none());
+        // Moved, deleted and brought back.
+        let odd = c.child(ROOT_ID, names[2]).unwrap().unwrap().node_id;
+        let whole: String = names[2].nfc().collect();
+        let to = c.mkdirs("/to", 1).unwrap();
+        assert!(c.child_alike(to, &whole).unwrap().is_none());
+        c.rename(odd, to, names[2]).unwrap();
+        assert!(c.child_alike(ROOT_ID, &whole).unwrap().is_none());
+        assert_eq!(c.child_alike(to, &whole).unwrap().unwrap().node_id, odd);
+        c.soft_delete(odd, 5).unwrap();
+        assert!(c.child_alike(to, &whole).unwrap().is_none());
+        c.undelete(odd).unwrap();
+        assert_eq!(c.child_alike(to, &whole).unwrap().unwrap().node_id, odd);
+        // Two that the vault has side by side stay two, and each is found by its own name.
+        let dir = |n: &str| {
+            c.insert_node(ROOT_ID, n, NodeType::Dir, 0, 1, 0o755, None, None)
+                .unwrap()
+        };
+        let (a, b) = (dir("x\u{e9}"), dir("xe\u{301}"));
+        let found = |n: &str| c.child_alike(ROOT_ID, n).unwrap().unwrap().node_id;
+        assert_eq!((found("x\u{e9}"), found("xe\u{301}")), (a, b));
+        assert_eq!(c.alike(ROOT_ID, "xe\u{301}").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn names_that_another_program_adds_are_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let (one, two) = (d.path().join("c.db"), d.path().join("c.db"));
+        let (one, two) = (Catalog::open(&one).unwrap(), Catalog::open(&two).unwrap());
+        let odd = "\u{e9}e\u{301}";
+        let ask = "\u{e9}\u{e9}";
+        assert!(one.child_alike(ROOT_ID, ask).unwrap().is_none());
+        two.mkdirs(&format!("/{odd}"), 1).unwrap();
+        assert_eq!(one.child_alike(ROOT_ID, ask).unwrap().unwrap().name, odd);
+    }
+
+    /// Looking for names that are not there must not read the folder each time.
+    #[test]
+    fn many_new_names_in_one_folder() {
+        let c = Catalog::open_in_memory().unwrap();
+        let t = std::time::Instant::now();
+        for i in 0..20_000 {
+            c.mkdirs(&format!("/\u{d55c}{i}"), 1).unwrap();
+        }
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    }
+
+    #[test]
     fn tree_ops() {
         let c = Catalog::open_in_memory().unwrap();
         let d = c.mkdirs("/a/b", 1).unwrap();
@@ -1454,6 +1773,96 @@ mod tests {
             .unwrap();
         assert_eq!(c.subtree(ROOT_ID, true).unwrap().len(), 5);
         assert!(split_path("/a/../b").is_err());
+    }
+
+    /// A wrong bit anywhere in this Mac's working copy. Either it is noticed, or everything goes on
+    /// as before, and the next version is right.
+    #[test]
+    fn a_wrong_bit_anywhere_is_noticed_or_harmless() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("catalog.db");
+        let blob = BlobRow {
+            blob_id: [7; 16],
+            drive_file_id: "one".into(),
+            state: BlobState::Sealed,
+            seq: 1,
+            total_bytes: 1000,
+            live_bytes: 900,
+            dead_bytes: 0,
+            padding_bytes: 100,
+            created_at: 1,
+        };
+        {
+            let c = Catalog::open(&p).unwrap();
+            c.meta_set("snapshot_version", "0").unwrap();
+            let d = c.mkdirs("/a/b", 1).unwrap();
+            c.insert_blob(&blob).unwrap();
+            c.insert_node(d, "f.txt", NodeType::File, 3, 1, 0o644, None, None)
+                .unwrap();
+            c.queue_delete("old", "replaced parity").unwrap();
+            c.conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+        }
+        let file = std::fs::read(&p).unwrap();
+        let signed = Catalog::open(&p).unwrap().serialize().unwrap();
+        let signed = Catalog::from_serialized(&signed).unwrap();
+
+        let names = |c: &Catalog| -> Result<Vec<String>> {
+            let mut l = c.subtree(ROOT_ID, true)?;
+            l.sort_by_key(|(_, n)| n.node_id);
+            Ok(l.into_iter().map(|(_, n)| n.name).collect())
+        };
+        // What an upload and Clean Up do to it, and then it is signed and goes to the other Macs.
+        let goes_on = |mut c: Catalog| -> Result<()> {
+            c.conn.execute_batch("PRAGMA synchronous=OFF")?;
+            let tx = c.begin()?;
+            let d = c.mkdirs("/a/new", 5)?;
+            c.insert_node(d, "g.txt", NodeType::File, 3, 1, 0o644, None, None)?;
+            let f = c.resolve("/a/b/f.txt")?.unwrap().node_id;
+            c.soft_delete(f, 6)?;
+            c.set_blob_state(&blob.blob_id, BlobState::PendingGc)?;
+            c.insert_blob(&BlobRow {
+                blob_id: [8; 16],
+                ..blob.clone()
+            })?;
+            c.queue_delete("new", "replaced parity")?;
+            tx.commit()?;
+            c.delete_blob_row(&blob.blob_id)?;
+            c.clear_pending_delete("old")?;
+            let other = Catalog::from_serialized(&c.serialize()?)?;
+            for c in [&c, &other] {
+                assert_eq!(names(c)?, ["", "a", "b", "f.txt", "new", "g.txt"]);
+                assert_eq!(c.pending_deletes()?, ["new"]);
+                assert_eq!(c.blobs()?.len(), 1);
+                assert_eq!(c.damage()?, None);
+            }
+            Ok(())
+        };
+        let (mut bad, mut noticed, mut fine) = (Vec::new(), 0, 0);
+        for (at, bit) in crate::checked_db::tests::flips(&file) {
+            let mut b = file.clone();
+            b[at] ^= bit;
+            crate::checked_db::remove(&p);
+            std::fs::write(&p, b).unwrap();
+            let looked = || -> Result<Option<Catalog>> {
+                let c = Catalog::open(&p)?;
+                Ok((c.same_contents(&signed)? && c.damage()?.is_none()).then_some(c))
+            };
+            match looked() {
+                Ok(None) => noticed += 1,
+                Err(e) if e.is_catalog_damage() || matches!(e, Error::NewerVersion(_)) => {
+                    noticed += 1
+                }
+                Err(e) => bad.push(format!("byte {at} ^ {bit}: {e}")),
+                Ok(Some(c)) => match goes_on(c) {
+                    Ok(()) => fine += 1,
+                    Err(e) => bad.push(format!("byte {at} ^ {bit}, later: {e}")),
+                },
+            }
+        }
+        println!("{noticed} noticed, {fine} fine, {} bad", bad.len());
+        assert!(bad.is_empty(), "{:#?}", &bad[..bad.len().min(40)]);
     }
 
     /// Version `version` of a file list with three items, as a LockTight without identities left it.

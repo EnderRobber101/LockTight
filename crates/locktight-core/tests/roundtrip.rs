@@ -306,7 +306,7 @@ fn regular_files(dir: &Path) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// `locktight destroy` moves exactly one vault's files to the trash (`LockTight/.trash` here),
+/// `locktight destroy` moves exactly one vault's files to the trash (`LockTight/Trash` here),
 /// forgets it on this Mac, leaves the other vault and stray files alone, and is undone by
 /// restoring the trash and running `recover` with the recovery kit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -353,7 +353,7 @@ async fn destroy_trashes_one_vault_and_can_be_undone() {
     let r = a.destroy(&home, &plan).await.unwrap();
     assert_eq!(r.files as usize, a_files.len());
     assert_eq!(
-        regular_files(&lt.join(".trash")),
+        regular_files(&lt.join("Trash")),
         a_files,
         "exactly A's files are in the trash"
     );
@@ -392,7 +392,7 @@ async fn destroy_trashes_one_vault_and_can_be_undone() {
     assert!(gone.is_err(), "a trashed vault must not be found");
     // ... and everything is back after restoring it from the trash.
     for name in &a_files {
-        std::fs::rename(lt.join(".trash").join(name), lt.join(name)).unwrap();
+        std::fs::rename(lt.join("Trash").join(name), lt.join(name)).unwrap();
     }
     let mut a2 = Vault::recover(
         &Home::new(tmp.path().join("home3")).unwrap(),
@@ -566,7 +566,7 @@ async fn damaged_settings_and_catalog_are_detected_and_reuploaded() {
         drop(v2);
     }
     // Damaged copies went to the trash, not deleted.
-    assert!(std::fs::read_dir(lt.join(".trash")).unwrap().count() >= 2);
+    assert!(std::fs::read_dir(lt.join("Trash")).unwrap().count() >= 2);
 }
 
 /// "Recently Deleted" in the app: each deleted file or folder appears once (not everything inside

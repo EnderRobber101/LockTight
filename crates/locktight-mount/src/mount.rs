@@ -6,14 +6,15 @@ use crate::approval::{Preview, token};
 use crate::commit::{self, Prepared};
 use crate::control::{self, MountInfo, Request, Response};
 use crate::data::Store;
-use crate::fs::{MountFs, NfsFs, State};
-use crate::stage::Overlay;
+use crate::fs::{MountFs, NfsFs, State, Unnoted};
+use crate::stage::{InVault, Overlay};
 use locktight_core::consts::APP_NAME;
 use locktight_core::maintenance::{DefragPlan, GcPlan};
+use locktight_core::own_places::{Mounted, mounts};
 use locktight_core::preflight::{ChangeSet, LeftOut};
 use locktight_core::progress::Progress;
 use locktight_core::repair::RepairPlan;
-use locktight_core::vault::{DeletedId, PutPlan, SyncOutcome, Vault};
+use locktight_core::vault::{DeletedId, Follower, PutPlan, SyncOutcome, Vault};
 use locktight_core::{Error, Result};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use serde::Serialize;
@@ -86,6 +87,9 @@ pub struct Status {
     /// Room on this Mac for changes that are not uploaded yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<crate::fs::DiskRoom>,
+    /// Why what is kept offline is not all on this Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -145,12 +149,18 @@ async fn plan_cleanup(
     older_than_days: Option<u64>,
     repack: bool,
 ) -> Result<(GcPlan, Option<DefragPlan>, u64)> {
-    let gc = v
-        .plan_gc_with(older_than_days.map(|d| d as i64 * 86_400), false)
-        .await?;
-    let defrag = match repack {
-        true => Some(v.plan_defrag_after(&gc, DEFRAG_THRESHOLD, None)?),
-        false => None,
+    let (gc, defrag) = loop {
+        let gc = v
+            .plan_gc_with(older_than_days.map(|d| d as i64 * 86_400), false)
+            .await?;
+        if !repack {
+            break (gc, None);
+        }
+        match v.plan_defrag_after(&gc, DEFRAG_THRESHOLD, None) {
+            // Another program has changed the vault between the two.
+            Err(_) if v.version() != gc.version => continue,
+            r => break (gc, Some(r?)),
+        }
     };
     // Every piece that is moved, and what it costs.
     let work = defrag
@@ -329,67 +339,11 @@ fn resolved(p: &Path) -> PathBuf {
     }
 }
 
-/// What is mounted at `p`, from the kernel's mount table. Reads no file on the mount, so a dead
-/// server cannot make it hang. An error means that nobody knows, not that nothing is there.
+/// What is mounted at `p`.
 fn mounted_at(p: &Path) -> std::io::Result<Option<Mounted>> {
-    use std::ffi::CStr;
     let want = resolved(p);
-    let mut buf: Vec<libc::statfs> = Vec::new();
-    loop {
-        // SAFETY: getfsstat with a null buffer returns the count; the second call fills at most
-        // as many entries as the buffer has room for. MNT_NOWAIT never blocks on a filesystem.
-        let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-        if n <= 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        buf.reserve(n as usize + 8);
-        let size = (buf.capacity() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
-        let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-        if got <= 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if (got as usize) < buf.capacity() {
-            // SAFETY: the kernel filled that many.
-            unsafe { buf.set_len(got as usize) };
-            break;
-        }
-        // Full: more may have been mounted in between.
-        buf = Vec::with_capacity(buf.capacity() * 2);
-    }
     // The last one: a mount on top of another hides it.
-    Ok(buf.iter().rev().find_map(|f| {
-        let on = unsafe { CStr::from_ptr(f.f_mntonname.as_ptr()) }.to_string_lossy();
-        (Path::new(on.as_ref()) == want).then(|| {
-            let ty = unsafe { CStr::from_ptr(f.f_fstypename.as_ptr()) };
-            let from = unsafe { CStr::from_ptr(f.f_mntfromname.as_ptr()) };
-            Mounted {
-                ty: ty.to_string_lossy().into_owned(),
-                from: from.to_string_lossy().into_owned(),
-                // SAFETY: `fsid_t` is two 32-bit integers, without padding.
-                fsid: unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(f.f_fsid) },
-            }
-        })
-    }))
-}
-
-/// An entry of the mount table: filesystem type, source and id.
-struct Mounted {
-    ty: String,
-    from: String,
-    fsid: [i32; 2],
-}
-
-/// A LockTight mount: NFS mounted from `LockTight:/…` (the named mount), or from 127.0.0.1
-/// with a 64-hex-digit export (the `mount_nfs` fallback and older versions).
-fn is_locktight_mount(ty: &str, from: &str) -> bool {
-    ty == "nfs"
-        && (from
-            .strip_prefix(APP_NAME)
-            .and_then(|r| r.strip_prefix(":/"))
-            .is_some_and(|v| !v.is_empty())
-            || from
-                .strip_prefix("127.0.0.1:/")
-                .is_some_and(|e| e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit())))
+    Ok(mounts()?.into_iter().rev().find(|m| m.on == want))
 }
 
 /// A running mount of another vault (a neighbour of `vault_dir`) at `at`.
@@ -477,9 +431,12 @@ async fn unmount_path(
         }
         let mut args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
         args.push(p.as_os_str());
-        match run_within(prog, &args, left.min(each)).await {
-            Ok(()) => tracing::debug!("unmounted {} with {prog}", p.display()),
-            Err(e) => last = e,
+        let from = std::time::Instant::now();
+        let r = run_within(prog, &args, left.min(each)).await;
+        let said = r.as_ref().err().map_or("done", String::as_str);
+        tracing::debug!("{prog} {args:?}: {said} ({:.1?})", from.elapsed());
+        if let Err(e) = r {
+            last = e;
         }
     }
     // What counts is the mount table, not what a program said.
@@ -511,8 +468,8 @@ impl Mount {
                 mp.display()
             ))
         })?;
-        if let Some(Mounted { ty, from, fsid }) = there {
-            if is_locktight_mount(&ty, &from) {
+        if let Some(m) = there {
+            if m.is_ours() {
                 // No process holds the folder, so this was left behind by one that crashed. A
                 // LockTight from before that lock says in its vault's folder where it is mounted.
                 if let Some(i) = other_mount_at(&vault_dir, &mp) {
@@ -525,7 +482,7 @@ impl Mount {
                 }
                 tracing::warn!("removing a leftover LockTight mount at {}", mp.display());
                 let until = std::time::Instant::now() + LEFTOVER_LIMIT;
-                let r = unmount_path(&mp, fsid, Unmount::Forced, LEFTOVER_LIMIT, until).await;
+                let r = unmount_path(&mp, m.fsid, Unmount::Forced, LEFTOVER_LIMIT, until).await;
                 r.map_err(|e| {
                     Error::Invalid(format!(
                         "a leftover LockTight mount at {} could not be removed ({e}); \
@@ -536,7 +493,9 @@ impl Mount {
                 })?;
             } else {
                 return Err(Error::Invalid(format!(
-                    "something else ({ty} from {from}) is already mounted at {}",
+                    "something else ({} from {}) is already mounted at {}",
+                    m.ty,
+                    m.from,
                     mp.display()
                 )));
             }
@@ -563,6 +522,7 @@ impl Mount {
         }
 
         let fs = build_fs(&mut vault, &opts).await?;
+        vault.follower = Some(follower(&fs));
         let (uid, _) = uid_gid();
 
         let export = hex::encode(locktight_core::crypto::random_array::<32>());
@@ -741,8 +701,32 @@ impl Mount {
     /// The id of the LockTight volume at our folder. While we hold the folder's lock it is ours.
     fn our_volume(&self) -> std::io::Result<Option<[i32; 2]>> {
         let m = mounted_at(&self.mountpoint)?;
-        Ok(m.filter(|m| is_locktight_mount(&m.ty, &m.from))
-            .map(|m| m.fsid))
+        Ok(m.filter(|m| m.is_ours()).map(|m| m.fsid))
+    }
+
+    /// Completes if this process failed inside: a request or a job ended half-way through a change
+    /// of what it has in memory, so nothing in there can be trusted, and most requests get no
+    /// further. What counts is on the disk, and is made to be found by the next start. So the
+    /// process has to end, after [`Mount::abandon`].
+    pub async fn broken(&self) {
+        while !self.vault.has_stopped() && !self.fs.has_failed() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Take the volume away without touching anything else. Without a server, macOS and every
+    /// program that uses the folder would wait for it for minutes.
+    pub async fn abandon(&self) {
+        let id = *self.fsid.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = id {
+            let until = std::time::Instant::now() + UNMOUNT_LIMIT;
+            let how = Unmount::Forced;
+            if let Err(e) = unmount_path(&self.mountpoint, id, how, UNMOUNT_LIMIT, until).await {
+                tracing::warn!("unmounting after an internal error: {e}");
+            }
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(control::info_path(&self.vault_dir));
     }
 
     /// Unmount within a set time (the NFS server keeps running until the kernel lets go).
@@ -825,15 +809,33 @@ impl Mount {
         if let Err(e) = self.fs.settle_all() {
             tracing::warn!("saving staged changes: {e}");
         }
+        self.fs.keep_copy(true);
         self.place.lock().unwrap().take();
         Ok(left)
     }
 
     fn start_background(self: &Arc<Self>) {
+        self.fs.newer_lists_are_looked_for();
+        let me = self.clone();
+        let lists = tokio::spawn(async move {
+            loop {
+                me.fs.newer_list_wanted().await;
+                me.look_for_newer_list().await;
+                me.fs.looked_for_newer_list();
+            }
+        });
+        let me = self.clone();
+        let cache = tokio::spawn(async move {
+            let fs = me.fs.clone();
+            let _ = tokio::task::spawn_blocking(move || fs.check_cache()).await;
+            me.fs.vault_changed();
+        });
         let me = self.clone();
         let flush = tokio::spawn(async move {
             let mut last = std::collections::HashMap::new();
             let mut asked = (Vec::new(), 0u32);
+            // How many rounds nothing has changed.
+            let mut quiet = (0u64, 0u32);
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let fs = me.fs.clone();
@@ -849,18 +851,24 @@ impl Mount {
                     }
                     asked = (open, asked.1.wrapping_add(1));
                     let durable = fs.st.lock().unwrap().ov.make_durable();
+                    fs.keep_copy(false);
+                    let now = fs.st.lock().unwrap().ov.generation();
+                    quiet = (now, if now == quiet.0 { quiet.1 + 1 } else { 0 });
+                    if quiet.1 == 5 {
+                        fs.settle_pins();
+                    }
                     let all = flushed.and(settled).and(closed).and(durable);
-                    ((last, asked), all)
+                    ((last, asked, quiet), all)
                 })
                 .await;
                 match r {
                     Ok((l, r)) => {
-                        (last, asked) = l;
+                        (last, asked, quiet) = l;
                         if let Err(e) = r {
                             tracing::warn!("saving staged changes: {e}");
                         }
                     }
-                    Err(_) => (last, asked) = Default::default(),
+                    Err(_) => (last, asked, quiet) = Default::default(),
                 }
             }
         });
@@ -877,15 +885,22 @@ impl Mount {
                 let pc = store.pages.clone();
                 let idle = (!store.is_slow()).then_some(SSD_IDLE);
                 let _ = tokio::task::spawn_blocking(move || pc.evict(idle)).await;
+                me.note_last_upload().await;
                 if since_sync >= AUTO_SYNC && !me.committing.load(Ordering::SeqCst) {
                     since_sync = Duration::ZERO;
                     if let Err(e) = me.sync().await {
                         tracing::warn!("background sync: {e}");
+                    } else if me.fs.offline_problem().is_some() {
+                        // There is a connection now, or room.
+                        me.fs.repin_background();
                     }
                 }
             }
         });
-        self.tasks.lock().unwrap().extend([flush, maint]);
+        self.tasks
+            .lock()
+            .unwrap()
+            .extend([flush, maint, cache, lists]);
     }
 
     pub fn status(&self) -> Status {
@@ -933,6 +948,7 @@ impl Mount {
             kit,
             signed_out_since: locktight_core::backend::signed_out_since(),
             disk,
+            offline_problem: self.fs.offline_problem(),
         }
     }
 
@@ -943,56 +959,86 @@ impl Mount {
             .run(|v| {
                 Box::pin(async move {
                     let writes = v.writer_status()?.this_mac_writes;
-                    Ok((v.pending_work()?, writes, v.kit_state()))
+                    let info = (v.pending_work()?, writes, v.kit_state());
+                    Ok((info, v.take_notes()))
                 })
             })
             .await;
-        if let Ok(i) = r {
+        if let Ok((i, notes)) = r {
             *self.info.lock().unwrap() = i;
+            for n in notes {
+                if let Err(e) = self.fs.st.lock().unwrap().ov.add_note(n) {
+                    tracing::warn!("keeping a note: {e}");
+                }
+            }
         }
     }
 
     /// Pull changes other Macs committed.
     pub async fn sync(&self) -> Result<serde_json::Value> {
         if self.committing.load(Ordering::SeqCst) {
-            return Err(Error::Invalid(
-                "a commit is running; try again when it is done".into(),
-            ));
+            return Err(self.busy());
         }
         let fs = self.fs.clone();
-        let (out, notes) = self
+        // A sync runs every 10 minutes anyway, so it does not wait for a lost connection: it would
+        // hold up the jobs queued behind it.
+        let (out, notes, changed) = self
             .vault
             .run(move |v| {
-                Box::pin(async move {
-                    // A sync runs every 10 minutes anyway, so it does not wait for a lost
-                    // connection: it would hold up the jobs queued behind it.
-                    let saved = v.settings.retry;
-                    v.settings.retry = saved.interactive();
-                    let r = async {
-                        // Read-only: an unfinished upload of this Mac's waits for Resume Upload.
-                        let out = v.sync_down(false).await?;
-                        let notes = match out {
-                            SyncOutcome::Downloaded(_) => refresh(v, &fs, true).await?,
-                            _ => Vec::new(),
-                        };
-                        Ok((format!("{out:?}"), notes))
-                    }
-                    .await;
-                    v.settings.retry = saved;
-                    r
-                })
+                Box::pin(async move { without_patience(v, async |v| take_in(v, &fs).await).await })
             })
             .await?;
-        if out.starts_with("Downloaded") {
-            self.repin_background();
+        if changed {
+            self.fs.vault_changed();
         }
         self.refresh_info().await;
         Ok(serde_json::json!({ "outcome": out, "notes": notes }))
     }
 
+    /// The data of a file is gone from storage. Another Mac may have moved it since the last sync.
+    async fn look_for_newer_list(&self) {
+        let wanted = &self.progress.newer_list_wanted;
+        let checks = || matches!(&*self.job.lock().unwrap(), Some((job, _)) if job == "check");
+        wanted.store(true, Ordering::SeqCst);
+        // A check has the vault for hours. It looks for the list itself.
+        while checks() && wanted.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !wanted.swap(false, Ordering::SeqCst) || self.committing.load(Ordering::SeqCst) {
+            return;
+        }
+        let looked = self
+            .vault
+            .run(|v| Box::pin(without_patience(v, async |v| v.look_for_newer_list().await)));
+        if let Err(e) = looked.await {
+            tracing::info!("looking for a newer file list: {e}");
+        }
+        self.refresh_info().await;
+    }
+
     /// The Pre-Flight Diff of everything staged.
     pub async fn changes(&self, scheduled: bool) -> Result<Prepared> {
+        self.note_last_upload().await;
         preview_for(&self.fs, scheduled)
+    }
+
+    /// If an upload ended while this Mac's disk had no room to note that, the folder still shows
+    /// the state before it. Try again.
+    async fn note_last_upload(&self) {
+        let waits = self.fs.st.lock().unwrap().unnoted.is_some();
+        if !waits || self.committing.load(Ordering::SeqCst) {
+            return;
+        }
+        let fs = self.fs.clone();
+        let done = self.vault.run(move |v| {
+            Box::pin(async move {
+                show_newer_vault(v, &fs, false).await;
+                Ok(())
+            })
+        });
+        if done.await.is_ok() {
+            self.fs.vault_changed();
+        }
     }
 
     /// The person has seen the status's notes.
@@ -1017,7 +1063,7 @@ impl Mount {
             .unwrap_or_default();
         self.end_job("commit", &r, data);
         if r.is_ok() {
-            self.repin_background();
+            self.fs.vault_changed();
         }
         self.refresh_info().await;
         r
@@ -1025,18 +1071,26 @@ impl Mount {
 
     // ---- vault jobs: one at a time, shown in `Status` with live progress -------------------
 
+    /// The job that runs, in words.
+    fn what_runs(&self) -> &'static str {
+        let job = self.job.lock().unwrap();
+        match job.as_ref().map(|(kind, _)| kind.as_str()) {
+            Some("upload" | "commit" | "resume") => "an upload",
+            Some("cleanup") => "a cleanup",
+            Some("check") => "a check",
+            Some("repair") => "a repair",
+            _ => "another job",
+        }
+    }
+
+    fn busy(&self) -> Error {
+        let what = self.what_runs();
+        Error::Invalid(format!("{what} is running; try again when it is done"))
+    }
+
     fn begin_job(&self, kind: &str) -> Result<()> {
         if self.committing.swap(true, Ordering::SeqCst) {
-            let running = self
-                .job
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(k, _)| k.clone())
-                .unwrap_or_else(|| "another job".into());
-            return Err(Error::Invalid(format!(
-                "a {running} is running; try again when it is done"
-            )));
+            return Err(self.busy());
         }
         self.progress.reset();
         self.progress.set_phase(kind);
@@ -1044,8 +1098,6 @@ impl Mount {
             self.progress.control.open();
         }
         *self.job.lock().unwrap() = Some((kind.to_string(), crate::fs::now().0));
-        let moves = matches!(kind, "cleanup" | "repair");
-        self.fs.moving_data.store(moves, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1070,7 +1122,6 @@ impl Mount {
             data,
         });
         *self.job.lock().unwrap() = None;
-        self.fs.moving_data.store(false, Ordering::SeqCst);
         self.committing.store(false, Ordering::SeqCst);
     }
 
@@ -1130,8 +1181,9 @@ impl Mount {
                 Ok(data) => me.end_job(kind, &r, data.clone()),
                 Err(_) => me.end_job(kind, &r, serde_json::Value::Null),
             }
-            if r.is_ok() && kind != "check" {
-                me.repin_background();
+            // Also a job that failed may have made a new version.
+            if kind != "check" {
+                me.fs.vault_changed();
             }
             me.refresh_info().await;
         });
@@ -1323,9 +1375,7 @@ impl Mount {
         restart: bool,
     ) -> Result<serde_json::Value> {
         if self.committing.load(Ordering::SeqCst) {
-            return Err(Error::Invalid(
-                "a job is running; try again when it is done".into(),
-            ));
+            return Err(self.busy());
         }
         let opts = locktight_core::check::CheckOptions {
             sample,
@@ -1343,6 +1393,7 @@ impl Mount {
                         "objects_remaining": p.objects_remaining,
                         "bytes_remaining": p.bytes_remaining,
                         "est_secs": p.est_secs,
+                        "discards": p.discards,
                     }))
                 })
             })
@@ -1396,9 +1447,7 @@ impl Mount {
 
     fn refuse_if_busy(&self) -> Result<()> {
         if self.committing.load(Ordering::SeqCst) {
-            return Err(Error::Invalid(
-                "a job is running; try again when it is done".into(),
-            ));
+            return Err(self.busy());
         }
         Ok(())
     }
@@ -1568,9 +1617,7 @@ impl Mount {
     /// The storage overview, counting the changes waiting to upload.
     pub async fn storage(&self) -> Result<serde_json::Value> {
         if self.committing.load(Ordering::SeqCst) {
-            return Err(Error::Invalid(
-                "a job is running; try again when it is done".into(),
-            ));
+            return Err(self.busy());
         }
         let pending = self.fs.st.lock().unwrap().ov.staged_bytes();
         self.vault
@@ -1582,9 +1629,7 @@ impl Mount {
 
     pub async fn repair_plan(&self) -> Result<serde_json::Value> {
         if self.committing.load(Ordering::SeqCst) {
-            return Err(Error::Invalid(
-                "a job is running; try again when it is done".into(),
-            ));
+            return Err(self.busy());
         }
         self.vault
             .run(move |v| {
@@ -1653,10 +1698,6 @@ impl Mount {
 
     pub async fn unpin(&self, path: &str) -> Result<serde_json::Value> {
         self.fs.unpin(path).await
-    }
-
-    fn repin_background(&self) {
-        self.fs.repin_background();
     }
 
     fn start_control(self: &Arc<Self>) -> Result<()> {
@@ -1808,7 +1849,7 @@ impl Mount {
                 }
                 Request::Pin { path } => self.pin(&path).await?,
                 Request::Unpin { path } => self.unpin(&path).await?,
-                Request::Pins => serde_json::json!({ "pins": self.fs.store.pages.pins() }),
+                Request::Pins => serde_json::json!({ "pins": self.fs.pins() }),
                 Request::Mode { slow, mode } => {
                     use crate::speed::Speed;
                     let s = match (mode.as_deref(), slow) {
@@ -1863,10 +1904,10 @@ impl Mount {
                             // SAFETY: ends the process at once; nothing runs after it.
                             unsafe { libc::_exit(LOCKED_AT_ONCE_EXIT) }
                         });
-                    } else if let Some(j) = self.job_view() {
+                    } else if self.job_view().is_some() {
                         return Err(Error::Invalid(format!(
-                            "a {} is running; wait for it (or pause the check) before locking",
-                            j.kind
+                            "{} is running; wait for it (or pause the check) before locking",
+                            self.what_runs()
                         )));
                     }
                     self.unmount(now).await?;
@@ -1944,32 +1985,56 @@ pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<Moun
         opts.ram_cap,
     )?);
     store.set_speed(opts.speed);
-    let ov = Overlay::open(&vault_dir.join("stage"))?;
-    let mut st = State::new(vault.catalog_copy()?, ov);
-    st.hold_unproven()?;
+    let cat = vault.catalog_copy()?;
+    let has = |key| {
+        let n = cat.node(key as i64).ok().flatten()?;
+        Some(InVault {
+            name: n.name,
+            size: n.size_bytes,
+            sha512: n.sha512,
+        })
+    };
+    let ov = Overlay::open_for(&vault_dir.join("stage"), &has)?;
+    let mut st = State::new(cat, ov);
     let published = vault.is_published();
-    let left = st.leave_gone(published)?;
-    st.follow_tags(true)?;
-    let (same, other): (Vec<_>, Vec<_>) = st.twins(&st.cat)?.into_iter().partition(|t| t.is_same());
-    st.note_differs(&other);
-    if !same.is_empty() {
-        tracing::info!("{} file(s) had been uploaded already", same.len());
-        let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
-        commit::finish(&mut st, &done, vault.catalog_copy()?, published)?;
-    }
-    // Nobody is looking yet, so what happened is kept until someone does.
-    for n in st.reconcile(left)? {
-        st.ov.add_note(n)?;
-    }
-    if published {
-        st.ov.clear_attached()?;
-    }
+    // On a full disk this can end anywhere, and then it is as if nobody had opened it.
+    st.step(|st| {
+        st.hold_unproven()?;
+        let left = st.leave_gone(published)?;
+        st.follow_tags(true)?;
+        let twins = st.twins(&st.cat)?.into_iter();
+        let (same, other): (Vec<_>, Vec<_>) = twins.partition(|t| t.is_same());
+        st.note_differs(&other);
+        if !same.is_empty() {
+            tracing::info!("{} file(s) had been uploaded already", same.len());
+            let done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
+            commit::finish(st, &done, vault.catalog_copy()?, published)?;
+        }
+        // Nobody is looking yet, so what happened is kept until someone does.
+        let mut notes = vault.take_notes();
+        notes.extend(st.reconcile(left)?);
+        if store.pages.lost_pins() {
+            notes.push(
+                "This Mac's list of what you keep offline was damaged. If you keep files offline, \
+                 open Offline Files and choose them again."
+                    .into(),
+            );
+        }
+        for n in notes {
+            st.ov.add_note(n)?;
+        }
+        if published {
+            st.ov.clear_attached()?;
+        }
+        Ok(())
+    })?;
     st.forget_file_ids();
     let (uid, gid) = uid_gid();
     let fs = Arc::new(MountFs::new(st, store, uid, gid));
     fs.zip_folders.store(opts.zip_folders, Ordering::Relaxed);
     // Nobody writes yet. What got another number above has it for good from here on.
     fs.settle_all()?;
+    fs.keep_copy(true);
     Ok(fs)
 }
 
@@ -1990,6 +2055,14 @@ pub async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Ve
     let ctx = vault.read_ctx(None)?;
     let cat = vault.catalog_copy()?;
     fs.store.add_blobs(&ctx.blobs);
+    // The last upload may still have to be noted, if there was no room for that.
+    {
+        let _still = fs.hold_writes();
+        let mut st = fs.st.lock().unwrap();
+        if let Some(u) = st.unnoted.take() {
+            note_upload(&mut st, u)?;
+        }
+    }
     // Reading them takes a while, so nothing waits for it. Files whose upload was not published
     // yet may still be the only copies.
     let twins = match vault.is_published() {
@@ -2008,21 +2081,23 @@ pub async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Ve
         let _still = fs.hold_writes();
         let mut st = fs.st.lock().unwrap();
         let published = vault.is_published();
-        let left = st.follow_vault(cat, remote, published)?;
-        st.note_differs(&other);
-        // One that was written to meanwhile is a new version of the vault's file.
-        let mut done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
-        for c in &mut done {
-            c.0 = left.now.get(&c.0).copied().unwrap_or(c.0);
-        }
-        if !done.is_empty() {
-            commit::finish(&mut st, &done, vault.catalog_copy()?, true)?;
-        }
-        let notes = st.reconcile(left)?;
-        if published {
-            st.ov.clear_attached()?;
-        }
-        notes
+        st.step(|st| {
+            let left = st.follow_vault(cat, remote, published)?;
+            st.note_differs(&other);
+            // One that was written to meanwhile is a new version of the vault's file.
+            let mut done: Vec<commit::Covered> = same.iter().map(|t| t.covered()).collect();
+            for c in &mut done {
+                c.key = left.now.get(&c.key).copied().unwrap_or(c.key);
+            }
+            if !done.is_empty() {
+                commit::finish(st, &done, vault.catalog_copy()?, true)?;
+            }
+            let notes = st.reconcile(left)?;
+            if published {
+                st.ov.clear_attached()?;
+            }
+            Ok(notes)
+        })?
     };
     fs.store.set_blobs(ctx.blobs.clone());
     fs.drop_all_fds();
@@ -2039,6 +2114,63 @@ pub async fn refresh(vault: &mut Vault, fs: &MountFs, remote: bool) -> Result<Ve
     Ok(notes)
 }
 
+/// Note what an upload did, and show the version that it made. Returns keys whose staged files are
+/// gone. Without room for it on this Mac's disk nothing has changed here, and [`refresh`] does it
+/// before anything else, also if the vault has a newer version by then.
+fn note_upload(st: &mut State, u: Unnoted) -> Result<Vec<u64>> {
+    let mut cat = Some(u.cat);
+    let done = st.try_step(|st| match cat.take() {
+        Some(cat) => commit::finish(st, &u.covered, cat, u.published),
+        None => Ok(Vec::new()),
+    });
+    done.map_err(|(e, undone)| {
+        let of = |cat| Unnoted { cat, ..u };
+        st.unnoted = cat.or(undone.map(|c| *c)).map(of);
+        e
+    })
+}
+
+/// Do something for which nobody waits long when the connection is lost.
+async fn without_patience<R>(
+    v: &mut Vault,
+    f: impl AsyncFnOnce(&mut Vault) -> Result<R>,
+) -> Result<R> {
+    let saved = v.settings.retry;
+    v.settings.retry = saved.interactive();
+    let r = f(v).await;
+    v.settings.retry = saved;
+    r
+}
+
+/// Get what other Macs have uploaded and show it. Says what was found, what the person should
+/// know, and whether anything else is shown now.
+pub async fn take_in(v: &mut Vault, fs: &MountFs) -> Result<(String, Vec<String>, bool)> {
+    // Read-only: an unfinished upload of this Mac's waits for Resume Upload.
+    let out = format!("{:?}", v.sync_down(false).await?);
+    // Another job may have got the newer list before.
+    Ok(match is_shown(v, fs) {
+        true => (out, Vec::new(), false),
+        false => (out, refresh(v, fs, true).await?, true),
+    })
+}
+
+/// Shows the vault as it is now, if the folder shows something else.
+pub fn follower(fs: &Arc<MountFs>) -> Follower {
+    let fs = fs.clone();
+    let main = tokio::runtime::Handle::current();
+    Arc::new(move |v| {
+        let (fs, main) = (fs.clone(), main.clone());
+        Box::pin(async move {
+            if is_shown(v, &fs) {
+                return;
+            }
+            show_newer_vault(v, &fs, true).await;
+            let _main = main.enter();
+            fs.vault_changed();
+        })
+    })
+}
+
 /// A job failed after it had already made a new version (Clean Up works in steps): show that
 /// one, because the data of the version before may be gone.
 async fn show_what_was_done(vault: &mut Vault, fs: &MountFs) {
@@ -2048,8 +2180,7 @@ async fn show_what_was_done(vault: &mut Vault, fs: &MountFs) {
 /// Show the version that the vault has now, if it is another one. `remote`: another Mac may have
 /// made it, so what waits here from Finder is compared with it.
 async fn show_newer_vault(vault: &mut Vault, fs: &MountFs, remote: bool) {
-    let shown = fs.st.lock().unwrap().cat.meta_get("commit_id").ok();
-    if vault.commit_id().ok() == shown {
+    if is_shown(vault, fs) {
         return;
     }
     if let Err(e) = refresh(vault, fs, remote).await {
@@ -2057,8 +2188,12 @@ async fn show_newer_vault(vault: &mut Vault, fs: &MountFs, remote: bool) {
     }
 }
 
+fn is_shown(vault: &Vault, fs: &MountFs) -> bool {
+    vault.commit_id().ok() == fs.st.lock().unwrap().cat.meta_get("commit_id").ok()
+}
+
 /// The first half of showing a new version of the vault: from here on the mount can read its
-/// data too. The second half switches to the returned catalog ([`commit::finish`]).
+/// data too. The second half switches to the returned catalog ([`note_upload`]).
 pub fn learn_new_data(vault: &mut Vault, fs: &MountFs) -> Result<locktight_core::catalog::Catalog> {
     fs.store.add_blobs(&vault.read_ctx(None)?.blobs);
     vault.catalog_copy()
@@ -2125,10 +2260,14 @@ pub async fn commit_staged(
         .await?
     {
         SyncOutcome::Downloaded(v) => {
+            let what = match vault.list_was_mended() {
+                true => "this Mac's copy of the file list was damaged and is replaced".into(),
+                false => format!("another Mac committed v{v} since the preview"),
+            };
             let notes = refresh(vault, &fs, true).await?;
             if token.is_some() {
                 return Err(Error::Stale(format!(
-                    "another Mac committed v{v} since the preview{}; review the changes again",
+                    "{what}{}; review the changes again",
                     if notes.is_empty() {
                         String::new()
                     } else {
@@ -2161,7 +2300,10 @@ pub async fn commit_staged(
         let _ = vault.end_hold().await;
         return Err(e);
     }
+    // This shows by itself what it uploaded: until then the same files are still waiting here.
+    let follower = vault.follower.take();
     let r = commit_held(vault, &fs, &work, token, max_replaced_or_deleted).await;
+    vault.follower = follower;
     let end = vault.end_hold().await;
     let rep = r?;
     end?;
@@ -2184,6 +2326,8 @@ async fn commit_held(
         }
     }
     let work = work.to_path_buf();
+    // What was never uploaded gets another number now.
+    fs.settle_pins();
     let (prep, items) = {
         // No write is half-way while the files are cloned.
         let _still = fs.hold_writes();
@@ -2239,7 +2383,8 @@ async fn commit_held(
             let _still = fs.hold_writes();
             let mut st = fs.st.lock().unwrap();
             noted = true;
-            commit::finish(&mut st, &prep.covered, cat, true)?
+            let covered = prep.covered.clone();
+            note_upload(&mut st, Unnoted::new(covered, cat, vault.is_published()))?
         };
         for k in gone {
             fs.drop_fd(k);
@@ -2254,8 +2399,9 @@ async fn commit_held(
             let cat = learn_new_data(vault, &fs)?;
             let _still = fs.hold_writes();
             let mut st = fs.st.lock().unwrap();
-            commit::finish(&mut st, &prep.covered, cat, vault.is_published())?;
-            Ok(())
+            let covered = prep.covered.clone();
+            let u = Unnoted::new(covered, cat, vault.is_published());
+            note_upload(&mut st, u).map(drop)
         })();
         if let Err(e) = r {
             tracing::warn!("noting what an upload that was cut off had done: {e}");
@@ -2303,19 +2449,6 @@ fn parse_parity(s: &str) -> Result<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recognizes_only_our_mounts() {
-        let hex = "ab".repeat(32);
-        assert!(is_locktight_mount("nfs", &format!("127.0.0.1:/{hex}")));
-        assert!(!is_locktight_mount("smbfs", &format!("127.0.0.1:/{hex}")));
-        assert!(!is_locktight_mount("nfs", "server.lan:/export"));
-        assert!(!is_locktight_mount("nfs", "127.0.0.1:/short"));
-        assert!(is_locktight_mount("nfs", "LockTight:/LockTight"));
-        assert!(!is_locktight_mount("smbfs", "LockTight:/LockTight"));
-        assert!(!is_locktight_mount("nfs", "LockTight:/"));
-        assert!(!is_locktight_mount("nfs", "OtherApp:/LockTight"));
-    }
 
     /// A helper that hangs costs its time limit, and nothing more.
     #[tokio::test]

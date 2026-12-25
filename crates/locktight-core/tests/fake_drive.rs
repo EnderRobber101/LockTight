@@ -1,17 +1,8 @@
-//! The real `DriveBackend` against an in-process fake of the Google Drive v3 API.
-//!
-//! The fake implements the subset LockTight uses (folder create/find with `q` queries and
-//! pagination, resumable uploads with 308 + `Range`, media PATCH, `Range` downloads, delete, the
-//! OAuth token endpoint) and injects the failures Drive really produces: 5xx/429/403
-//! rate-limit errors, responses lost after the server already applied the request, partially
-//! persisted upload chunks, ignored `Range` headers and revoked access tokens.
+//! The real `DriveBackend` against a fake of the Google Drive v3 API in this process (see `fake`),
+//! which fails as Drive does.
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::response::Response;
 use bytes::Bytes;
+use locktight_core::Error;
 use locktight_core::backend::drive::{
     DriveBackend, DriveEndpoints, OAuthClient, TokenProvider, TokenStore, http_client,
 };
@@ -21,832 +12,15 @@ use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
 use locktight_core::format::UploadChunk;
 use locktight_core::home::Home;
-use locktight_core::vault::{Settings, Vault, new_vault_id};
+use locktight_core::vault::{Vault, new_vault_id};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const FOLDER: &str = "application/vnd.google-apps.folder";
-const ALIGN: usize = 256 * 1024;
-const STORED: &str = "id,size,sha256Checksum";
-const REFRESH: &str = "test-refresh-token";
-
-#[derive(Clone)]
-struct FakeFile {
-    seq: u64,
-    name: String,
-    parent: String,
-    mime: String,
-    data: Vec<u8>,
-    /// Created through this OAuth client. Under the `drive.file` scope these are the only files
-    /// the app can see; everything else in the user's Drive is invisible to it (404).
-    by_app: bool,
-    /// In the Drive trash (directly, or because a folder it is in was trashed).
-    trashed: bool,
-}
-
-struct Session {
-    name: String,
-    parent: String,
-    total: u64,
-    data: Vec<u8>,
-    done: Option<String>,
-}
-
-#[derive(Default, Debug, Clone)]
-struct Stats {
-    requests: u64,
-    faults: u64,
-    lost: u64,
-    partial: u64,
-    ignored_range: u64,
-    cut: u64,
-    unauthorized: u64,
-    tokens_issued: u64,
-    range_reads: u64,
-    sessions_started: u64,
-    refused_full: u64,
-    dropped: u64,
-    garbled: u64,
-    asked_checksum: u64,
-}
-
-struct Rates {
-    fault: f64,
-    lost: f64,
-    partial: f64,
-    ignore_range: f64,
-    revoke: f64,
-    /// The connection drops partway through the answer (after the request was applied).
-    cut: f64,
-}
-
-struct FakeDrive {
-    base: String,
-    /// PKCE challenge of the sign-in in progress.
-    challenge: Option<String>,
-    files: HashMap<String, FakeFile>,
-    sessions: HashMap<String, Session>,
-    /// The refresh token Google accepts now. A new one makes it forget the old sign-in.
-    refresh: String,
-    /// Forget this many upload sessions as their second piece arrives (Google answers 404).
-    /// Each object is dropped at most once.
-    drop_midway: u32,
-    /// Store the finished file, but lose the answer and forget the session.
-    drop_finished: u32,
-    dropped_names: std::collections::HashSet<String>,
-    /// Store this many finished files with one wrong byte. Google's checksum is of what it has.
-    garble: u32,
-    /// Spare the files that are written in place, as the lock is.
-    garble_only_new: bool,
-    /// Leave the checksum out of the answer that ends an upload, or out of every answer.
-    no_checksum: Option<&'static str>,
-    /// Valid access tokens and how often each has been used.
-    tokens: HashMap<String, u32>,
-    next: u64,
-    rng: u64,
-    rates: Rates,
-    stats: Stats,
-    /// The account's storage limit (`None`: no limit); usage is the files' total size.
-    quota: Option<u64>,
-    /// Other Google services' usage (Gmail, Photos) counted in the quota.
-    other_usage: u64,
-    /// The account's permission id; empty: Google does not say.
-    account: String,
-    /// Refuse every listing, as when the connection to Google breaks.
-    fail_lists: bool,
-}
-
-fn json(status: StatusCode, v: serde_json::Value) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(v.to_string()))
-        .unwrap()
-}
-
-fn status(s: u16, body: &str) -> Response {
-    Response::builder()
-        .status(s)
-        .body(Body::from(body.to_string()))
-        .unwrap()
-}
-
-/// Parse a Drive `q` expression of the form used by the client: clauses joined by ` and `,
-/// each `name = '…'`, `'…' in parents`, `trashed = false` or `mimeType = '…'`.
-fn parse_q(q: &str) -> Vec<(String, String)> {
-    let mut clauses = Vec::new();
-    let chars: Vec<char> = q.chars().collect();
-    let mut i = 0;
-    let mut cur = String::new();
-    let mut lits: Vec<String> = Vec::new();
-    while i < chars.len() {
-        if chars[i] == '\'' {
-            let mut lit = String::new();
-            i += 1;
-            while i < chars.len() && chars[i] != '\'' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                }
-                lit.push(chars[i]);
-                i += 1;
-            }
-            i += 1;
-            cur.push('$');
-            lits.push(lit);
-            continue;
-        }
-        cur.push(chars[i]);
-        i += 1;
-    }
-    let mut li = 0;
-    for c in cur.split(" and ") {
-        let c = c.trim();
-        let mut take = || {
-            let v = lits[li].clone();
-            li += 1;
-            v
-        };
-        if c == "name = $" {
-            clauses.push(("name".into(), take()));
-        } else if c == "$ in parents" {
-            clauses.push(("parent".into(), take()));
-        } else if c == "mimeType = $" {
-            clauses.push(("mime".into(), take()));
-        } else if c == "mimeType != $" {
-            clauses.push(("not_mime".into(), take()));
-        } else if c == "trashed = false" {
-        } else {
-            panic!("fake Drive cannot parse q clause {c:?} in {q:?}");
-        }
-    }
-    clauses
-}
-
-impl FakeDrive {
-    /// The metadata of a file that the client compares with what it sent.
-    fn stored(&self, id: &str, asked: bool) -> Response {
-        let data = &self.files[id].data;
-        let mut v = serde_json::json!({"id": id, "size": data.len().to_string()});
-        if self.no_checksum.is_none_or(|w| w == "at the end" && asked) {
-            let sum = locktight_core::crypto::sha256(data);
-            let hex: String = sum.iter().map(|b| format!("{b:02X}")).collect();
-            v["sha256Checksum"] = hex.into();
-        }
-        json(StatusCode::OK, v)
-    }
-
-    /// Now and then a byte goes wrong on the way to Google's disks.
-    fn store(&mut self, data: &mut [u8]) {
-        if self.garble > 0 && !data.is_empty() {
-            self.garble -= 1;
-            self.stats.garbled += 1;
-            let at = data.len() / 2;
-            data[at] ^= 1;
-        }
-    }
-
-    fn roll(&mut self, p: f64) -> bool {
-        if p <= 0.0 {
-            return false;
-        }
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        ((self.rng >> 11) as f64 / (1u64 << 53) as f64) < p
-    }
-
-    fn visible_folder(&self, id: &str) -> bool {
-        id == "root"
-            || self
-                .files
-                .get(id)
-                .is_some_and(|f| f.by_app && f.mime == FOLDER)
-    }
-
-    /// A file an earlier LockTight version made (visible to LockTight).
-    fn seed_app(&mut self, name: &str, parent: &str, mime: &str, data: &[u8]) -> String {
-        let id = self.seed_user(name, parent, mime, data);
-        self.files.get_mut(&id).unwrap().by_app = true;
-        id
-    }
-
-    /// A file the user made in the Drive web UI or another app (not visible to LockTight).
-    fn seed_user(&mut self, name: &str, parent: &str, mime: &str, data: &[u8]) -> String {
-        let (id, seq) = self.new_id();
-        let f = FakeFile {
-            seq,
-            name: name.into(),
-            parent: parent.into(),
-            mime: mime.into(),
-            data: data.to_vec(),
-            by_app: false,
-            trashed: false,
-        };
-        self.files.insert(id.clone(), f);
-        id
-    }
-
-    fn new_id(&mut self) -> (String, u64) {
-        self.next += 1;
-        (
-            format!("id{:06}x{:x}", self.next, self.rng & 0xffff),
-            self.next,
-        )
-    }
-
-    fn handle(
-        &mut self,
-        m: &Method,
-        path: &str,
-        q: &HashMap<String, String>,
-        h: &HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        self.stats.requests += 1;
-        if path == "/token" {
-            if self.roll(self.rates.fault) {
-                self.stats.faults += 1;
-                return status(503, "token backend unavailable");
-            }
-            let form: HashMap<String, String> =
-                url::form_urlencoded::parse(&body).into_owned().collect();
-            if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
-                use base64::Engine;
-                let verifier = form.get("code_verifier").cloned().unwrap_or_default();
-                let s256 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(locktight_core::crypto::sha256(verifier.as_bytes()));
-                if form.get("code").map(String::as_str) != Some("auth-code-1")
-                    || self.challenge.as_deref() != Some(s256.as_str())
-                    || !form
-                        .get("redirect_uri")
-                        .is_some_and(|r| r.starts_with("http://127.0.0.1:"))
-                {
-                    return json(
-                        StatusCode::BAD_REQUEST,
-                        serde_json::json!({"error": "invalid_grant"}),
-                    );
-                }
-                self.stats.tokens_issued += 1;
-                let t = format!("tok-{}", self.stats.tokens_issued);
-                self.tokens.insert(t.clone(), 0);
-                return json(
-                    StatusCode::OK,
-                    serde_json::json!({"access_token": t, "refresh_token": REFRESH, "expires_in": 3599}),
-                );
-            }
-            if form.get("grant_type").map(String::as_str) != Some("refresh_token")
-                || form.get("refresh_token") != Some(&self.refresh)
-            {
-                return json(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::json!({"error": "invalid_grant"}),
-                );
-            }
-            self.stats.tokens_issued += 1;
-            let t = format!("tok-{}", self.stats.tokens_issued);
-            self.tokens.insert(t.clone(), 0);
-            return json(
-                StatusCode::OK,
-                serde_json::json!({"access_token": t, "expires_in": 3599, "token_type": "Bearer"}),
-            );
-        }
-        let is_session = path.starts_with("/upload/session/");
-        let auth = h
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        if !(is_session && m == Method::DELETE) {
-            match auth.map(|t| (t, self.tokens.get(t).copied())) {
-                Some((t, Some(uses))) => {
-                    *self.tokens.get_mut(t).unwrap() += 1;
-                    // Tokens get revoked/expire over time, never on their first few uses.
-                    if uses >= 3 && self.roll(self.rates.revoke) {
-                        self.tokens.remove(t);
-                        self.stats.unauthorized += 1;
-                        return status(401, "Request had invalid authentication credentials.");
-                    }
-                }
-                _ => {
-                    self.stats.unauthorized += 1;
-                    return status(401, "Request had invalid authentication credentials.");
-                }
-            }
-        }
-        if self.roll(self.rates.fault) {
-            self.stats.faults += 1;
-            return match self.stats.faults % 3 {
-                0 => status(503, "backendError"),
-                1 => status(429, "Too Many Requests"),
-                _ => status(
-                    403,
-                    r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#,
-                ),
-            };
-        }
-        let lose = self.roll(self.rates.lost);
-        let resp = self.route(m, path, q, h, body);
-        if lose && (resp.status().is_success() || resp.status().as_u16() == 308) {
-            // The server applied the request but the client never hears back.
-            self.stats.lost += 1;
-            return status(503, "connection reset");
-        }
-        resp
-    }
-
-    fn route(
-        &mut self,
-        m: &Method,
-        path: &str,
-        q: &HashMap<String, String>,
-        h: &HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        let seg: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        match (m.clone(), seg.as_slice()) {
-            (Method::GET, ["drive", "v3", "files"]) => self.list(q),
-            (Method::GET, ["drive", "v3", "about"])
-                if q.get("fields").map(String::as_str) == Some("user(permissionId)") =>
-            {
-                let user = match self.account.as_str() {
-                    "" => serde_json::json!({}),
-                    id => serde_json::json!({ "permissionId": id }),
-                };
-                json(StatusCode::OK, serde_json::json!({ "user": user }))
-            }
-            (Method::GET, ["drive", "v3", "about"]) => {
-                assert_eq!(q.get("fields").map(String::as_str), Some("storageQuota"));
-                let size = |trashed: bool| -> u64 {
-                    self.files
-                        .values()
-                        .filter(|f| f.trashed == trashed)
-                        .map(|f| f.data.len() as u64)
-                        .sum()
-                };
-                let (live, trash) = (size(false), size(true));
-                let mut quota = serde_json::json!({
-                    "usage": (live + trash + self.other_usage).to_string(),
-                    "usageInDrive": (live + trash).to_string(),
-                    "usageInDriveTrash": trash.to_string(),
-                });
-                if let Some(l) = self.quota {
-                    quota["limit"] = serde_json::Value::String(l.to_string());
-                }
-                json(StatusCode::OK, serde_json::json!({ "storageQuota": quota }))
-            }
-            (Method::POST, ["drive", "v3", "files"]) => {
-                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(
-                    v["mimeType"], FOLDER,
-                    "only folders are created via metadata POST"
-                );
-                let parent = v["parents"][0].as_str().unwrap().to_string();
-                if !self.visible_folder(&parent) {
-                    return status(404, "File not found: parent");
-                }
-                let (id, seq) = self.new_id();
-                let name = v["name"].as_str().unwrap().to_string();
-                self.files.insert(
-                    id.clone(),
-                    FakeFile {
-                        seq,
-                        name,
-                        parent,
-                        mime: FOLDER.into(),
-                        data: vec![],
-                        by_app: true,
-                        trashed: false,
-                    },
-                );
-                json(StatusCode::OK, serde_json::json!({"id": id}))
-            }
-            (Method::GET, ["drive", "v3", "files", id]) => {
-                let Some(f) = self.files.get(*id).filter(|f| f.by_app) else {
-                    return status(404, "File not found");
-                };
-                if q.get("alt").is_none() {
-                    if q.get("fields").map(String::as_str) == Some(STORED) {
-                        self.stats.asked_checksum += 1;
-                        return self.stored(id, true);
-                    }
-                    assert_eq!(q.get("fields").map(String::as_str), Some("id"));
-                    return json(StatusCode::OK, serde_json::json!({"id": id}));
-                }
-                assert_eq!(q.get("alt").map(String::as_str), Some("media"));
-                let data = f.data.clone();
-                if let Some(r) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-                    if self.roll(self.rates.ignore_range) {
-                        self.stats.ignored_range += 1;
-                        return Response::builder()
-                            .status(200)
-                            .body(Body::from(data))
-                            .unwrap();
-                    }
-                    self.stats.range_reads += 1;
-                    let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
-                    let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
-                    if a >= data.len() {
-                        return status(416, "Requested range not satisfiable");
-                    }
-                    let b = b.min(data.len() - 1);
-                    return Response::builder()
-                        .status(206)
-                        .header(
-                            header::CONTENT_RANGE,
-                            format!("bytes {a}-{b}/{}", data.len()),
-                        )
-                        .body(Body::from(data[a..=b].to_vec()))
-                        .unwrap();
-                }
-                Response::builder()
-                    .status(200)
-                    .body(Body::from(data))
-                    .unwrap()
-            }
-            (Method::PATCH, ["drive", "v3", "files", id]) => {
-                if !self.files.get(*id).is_some_and(|f| f.by_app) {
-                    return status(404, "File not found");
-                }
-                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(
-                    v,
-                    serde_json::json!({"trashed": true}),
-                    "only trashing is supported"
-                );
-                // Trashing a folder trashes everything in it.
-                let mut stack = vec![id.to_string()];
-                while let Some(cur) = stack.pop() {
-                    self.files.get_mut(&cur).unwrap().trashed = true;
-                    stack.extend(
-                        self.files
-                            .iter()
-                            .filter(|(_, f)| f.parent == cur)
-                            .map(|(k, _)| k.clone()),
-                    );
-                }
-                json(StatusCode::OK, serde_json::json!({"id": id}))
-            }
-            (Method::DELETE, ["drive", "v3", "files", id]) => {
-                if !self.files.get(*id).is_some_and(|f| f.by_app) {
-                    return status(404, "File not found");
-                }
-                self.files.remove(*id);
-                status(204, "")
-            }
-            (Method::POST, ["upload", "drive", "v3", "files"]) => {
-                assert_eq!(q.get("uploadType").map(String::as_str), Some("resumable"));
-                assert_eq!(q.get("fields").map(String::as_str), Some(STORED));
-                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                if !self.visible_folder(v["parents"][0].as_str().unwrap()) {
-                    return status(404, "File not found: parent");
-                }
-                let total: u64 = h
-                    .get("X-Upload-Content-Length")
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let used: u64 = self.files.values().map(|f| f.data.len() as u64).sum();
-                if self
-                    .quota
-                    .is_some_and(|q| used + self.other_usage + total > q)
-                {
-                    self.stats.refused_full += 1;
-                    return status(
-                        403,
-                        r#"{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}"#,
-                    );
-                }
-                self.stats.sessions_started += 1;
-                let (sid, _) = self.new_id();
-                self.sessions.insert(
-                    sid.clone(),
-                    Session {
-                        name: v["name"].as_str().unwrap().into(),
-                        parent: v["parents"][0].as_str().unwrap().into(),
-                        total,
-                        data: vec![],
-                        done: None,
-                    },
-                );
-                Response::builder()
-                    .status(200)
-                    .header(
-                        header::LOCATION,
-                        format!("{}/upload/session/{sid}", self.base),
-                    )
-                    .body(Body::empty())
-                    .unwrap()
-            }
-            (Method::PATCH, ["upload", "drive", "v3", "files", id]) => {
-                assert_eq!(q.get("uploadType").map(String::as_str), Some("media"));
-                if !self.files.get(*id).is_some_and(|f| f.by_app) {
-                    return status(404, "File not found");
-                }
-                let mut data = body.to_vec();
-                if !self.garble_only_new {
-                    self.store(&mut data);
-                }
-                self.files.get_mut(*id).unwrap().data = data;
-                self.stored(id, false)
-            }
-            (Method::PUT, ["upload", "session", sid]) => self.session_put(sid, h, body),
-            (Method::DELETE, ["upload", "session", sid]) => {
-                self.sessions.remove(*sid);
-                status(499, "")
-            }
-            _ => panic!("fake Drive: unexpected {m} {path}"),
-        }
-    }
-
-    fn session_range(s: &Session) -> Response {
-        let mut b = Response::builder().status(308);
-        if !s.data.is_empty() {
-            b = b.header(header::RANGE, format!("bytes=0-{}", s.data.len() - 1));
-        }
-        b.body(Body::empty()).unwrap()
-    }
-
-    fn session_put(&mut self, sid: &str, h: &HeaderMap, body: Bytes) -> Response {
-        let partial_roll = self.roll(self.rates.partial);
-        let Some(s) = self.sessions.get_mut(sid) else {
-            return status(404, "upload session not found");
-        };
-        if let Some(id) = s.done.clone() {
-            return self.stored(&id, false);
-        }
-        let cr = h
-            .get(header::CONTENT_RANGE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let spec = cr.strip_prefix("bytes ").unwrap();
-        let (range, total) = spec.split_once('/').unwrap();
-        assert_eq!(
-            total.parse::<u64>().unwrap(),
-            s.total,
-            "Content-Range total changed"
-        );
-        if range == "*" {
-            return Self::session_range(s);
-        }
-        let (a, b) = range.split_once('-').unwrap();
-        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
-        assert_eq!(
-            body.len() as u64,
-            b - a + 1,
-            "body length disagrees with Content-Range"
-        );
-        if a != s.data.len() as u64 {
-            // Drive rejects non-contiguous chunks; the client must resume from the Range header.
-            return Self::session_range(s);
-        }
-        if a > 0 && self.drop_midway > 0 && self.dropped_names.insert(s.name.clone()) {
-            self.drop_midway -= 1;
-            self.stats.dropped += 1;
-            self.sessions.remove(sid);
-            return status(404, "upload session not found");
-        }
-        let last = b + 1 == s.total;
-        if !last && !body.len().is_multiple_of(ALIGN) {
-            return status(400, "non-final chunk is not a multiple of 256 KiB");
-        }
-        let mut keep = body.len();
-        if partial_roll && body.len() > ALIGN {
-            keep = (body.len() / ALIGN / 2).max(1) * ALIGN;
-            self.stats.partial += 1;
-        }
-        s.data.extend_from_slice(&body[..keep]);
-        if s.data.len() as u64 == s.total {
-            let mut data = std::mem::take(&mut s.data);
-            let (name, parent) = (s.name.clone(), s.parent.clone());
-            let dropped = name.clone();
-            self.store(&mut data);
-            self.next += 1;
-            let seq = self.next;
-            let id = format!("id{seq:06}");
-            self.files.insert(
-                id.clone(),
-                FakeFile {
-                    seq,
-                    name,
-                    parent,
-                    mime: "application/octet-stream".into(),
-                    data,
-                    by_app: true,
-                    trashed: false,
-                },
-            );
-            if self.drop_finished > 0 && self.dropped_names.insert(dropped) {
-                self.drop_finished -= 1;
-                self.stats.dropped += 1;
-                self.sessions.remove(sid);
-                return status(503, "connection reset");
-            }
-            self.sessions.get_mut(sid).unwrap().done = Some(id.clone());
-            return self.stored(&id, false);
-        }
-        Self::session_range(self.sessions.get(sid).unwrap())
-    }
-
-    fn list(&mut self, q: &HashMap<String, String>) -> Response {
-        if self.fail_lists {
-            return json(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({"error": {"code": 403, "message": "listing refused"}}),
-            );
-        }
-        let clauses = parse_q(q.get("q").expect("list without q"));
-        let mut hits: Vec<(&String, &FakeFile)> = self
-            .files
-            .iter()
-            .filter(|(_, f)| f.by_app && !f.trashed)
-            .filter(|(_, f)| {
-                clauses.iter().all(|(k, v)| match k.as_str() {
-                    "name" => &f.name == v,
-                    "parent" => &f.parent == v,
-                    "mime" => &f.mime == v,
-                    "not_mime" => &f.mime != v,
-                    _ => unreachable!(),
-                })
-            })
-            .collect();
-        if q.get("orderBy").map(String::as_str) == Some("createdTime") {
-            hits.sort_by_key(|(_, f)| f.seq);
-        } else {
-            // Without orderBy Drive promises no order: return newest first to catch reliance on it.
-            hits.sort_by_key(|(_, f)| std::cmp::Reverse(f.seq));
-        }
-        let page_size = q
-            .get("pageSize")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(100)
-            .min(7);
-        let start: usize = q.get("pageToken").map(|t| t.parse().unwrap()).unwrap_or(0);
-        let end = (start + page_size).min(hits.len());
-        let files: Vec<serde_json::Value> = hits[start..end]
-            .iter()
-            .map(|(id, f)| {
-                let mut v = serde_json::json!({"id": id, "name": f.name, "mimeType": f.mime});
-                if f.mime != FOLDER {
-                    v["size"] = serde_json::Value::String(f.data.len().to_string());
-                }
-                v
-            })
-            .collect();
-        let mut out = serde_json::json!({ "files": files });
-        if end < hits.len() {
-            out["nextPageToken"] = serde_json::Value::String(end.to_string());
-        }
-        json(StatusCode::OK, out)
-    }
-}
-
-#[derive(Clone)]
-struct Shared(Arc<Mutex<FakeDrive>>);
-
-async fn handler(State(s): State<Shared>, req: Request) -> Response {
-    let m = req.method().clone();
-    let uri = req.uri().clone();
-    let headers = req.headers().clone();
-    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let q: HashMap<String, String> = uri
-        .query()
-        .map(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .into_owned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let (resp, cut) = {
-        let mut st = s.0.lock().unwrap();
-        let resp = st.handle(&m, uri.path(), &q, &headers, body);
-        let rate = st.rates.cut;
-        let cut = resp.status().is_success() && st.roll(rate);
-        (resp, cut)
-    };
-    if !cut {
-        return resp;
-    }
-    let (mut parts, body) = resp.into_parts();
-    let full = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    if full.len() < 2 {
-        return Response::from_parts(parts, Body::from(full));
-    }
-    // Promise the whole answer, send half of it, then drop the connection.
-    s.0.lock().unwrap().stats.cut += 1;
-    parts
-        .headers
-        .insert(header::CONTENT_LENGTH, full.len().into());
-    let half = full.slice(..full.len() / 2);
-    let body = futures::stream::unfold(Some(half), |half| async move {
-        match half {
-            Some(h) => Some((Ok(h), None)),
-            None => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                Some((Err(std::io::Error::other("connection dropped")), None))
-            }
-        }
-    });
-    Response::from_parts(parts, Body::from_stream(body))
-}
-
-async fn start_fake(rates: Rates, seed: u64) -> (Shared, String) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let shared = Shared(Arc::new(Mutex::new(FakeDrive {
-        base: base.clone(),
-        challenge: None,
-        files: HashMap::new(),
-        sessions: HashMap::new(),
-        refresh: REFRESH.into(),
-        drop_midway: 0,
-        drop_finished: 0,
-        dropped_names: Default::default(),
-        garble: 0,
-        garble_only_new: false,
-        no_checksum: None,
-        tokens: HashMap::new(),
-        next: 0,
-        rng: seed | 1,
-        rates,
-        stats: Stats::default(),
-        quota: Some(15 << 30),
-        other_usage: 0,
-        account: format!("account-{seed}"),
-        fail_lists: false,
-    })));
-    let app = Router::new().fallback(handler).with_state(shared.clone());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (shared, base)
-}
-
-fn drive_backend(base: &str, layout_cache: Option<std::path::PathBuf>) -> DynBackend {
-    Arc::new(drive_client(base, layout_cache))
-}
-
-fn drive_client(base: &str, layout_cache: Option<std::path::PathBuf>) -> DriveBackend {
-    drive_signed_in(base, layout_cache, None)
-}
-
-/// With `store`, a refused sign-in looks there for a newer one, as in the app.
-fn drive_signed_in(
-    base: &str,
-    layout_cache: Option<std::path::PathBuf>,
-    store: Option<TokenStore>,
-) -> DriveBackend {
-    let endpoints = DriveEndpoints {
-        api_base: base.into(),
-        token_url: format!("{base}/token"),
-        auth_url: format!("{base}/auth"),
-        allow_loopback: true,
-    };
-    let http = http_client().unwrap();
-    let client = OAuthClient {
-        client_id: "test.apps.googleusercontent.com".into(),
-        client_secret: "test-secret".into(),
-    };
-    let mut tokens = TokenProvider::new(http.clone(), endpoints.clone(), client, REFRESH.into());
-    if let Some(s) = store {
-        tokens = tokens.with_store(s);
-    }
-    let tokens = Arc::new(tokens);
-    DriveBackend::new(http, tokens, endpoints, layout_cache, RetryPolicy::fast())
-}
-
-fn settings() -> Settings {
-    Settings {
-        retry: RetryPolicy::fast(),
-        lease_settle: Duration::ZERO,
-        // Two 256 KiB units per chunk, so the fake can persist a chunk partially.
-        upload_chunk: 512 * 1024,
-        slice_size: 512 * 1024,
-        ..Default::default()
-    }
-}
-
-fn write(p: &Path, data: &[u8]) {
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, data).unwrap();
-}
-
-fn random(n: usize, seed: u8) -> Vec<u8> {
-    let mut v = vec![0u8; n];
-    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ seed as u64;
-    for b in v.iter_mut() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *b = x as u8;
-    }
-    v
-}
+mod fake;
+use fake::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vault_lifecycle_over_flaky_fake_drive() {
@@ -857,6 +31,7 @@ async fn vault_lifecycle_over_flaky_fake_drive() {
         ignore_range: 0.2,
         revoke: 0.015,
         cut: 0.04,
+        ..CALM
     };
     let (fake, base) = start_fake(rates, 42).await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1045,15 +220,6 @@ fn assert_drive_is_opaque(st: &FakeDrive, blob_size: u64, vault_ids: &[[u8; 16]]
         );
     }
 }
-
-const CALM: Rates = Rates {
-    fault: 0.0,
-    lost: 0.0,
-    partial: 0.0,
-    ignore_range: 0.0,
-    revoke: 0.0,
-    cut: 0.0,
-};
 
 async fn upload_blob(b: &DynBackend, data: &[u8]) -> ([u8; 16], String) {
     let blob_id = *uuid::Uuid::new_v4().as_bytes();
@@ -2494,28 +1660,37 @@ async fn an_upload_that_arrived_wrong_never_counts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_google_account_is_told_apart() {
-    let (_mine, base) = start_fake(CALM, 56).await;
+    let (mine, base) = start_fake(CALM, 56).await;
     let (_other, other) = start_fake(CALM, 57).await;
     let tmp = tempfile::tempdir().unwrap();
     let cache = tmp.path().join("layout.json");
+    let known = async |base: &str| {
+        let d = drive_client(base, None);
+        d.is_known_account(&cache).await.unwrap()
+    };
+    // Before this Mac has used any there is nothing to compare with.
+    assert_eq!(known(&base).await, None);
+    // An installation from before LockTight kept the account knows only the folder.
     let d = drive_client(&base, Some(cache.clone()));
-    // Before this Mac has used any folder there is nothing to compare with.
-    assert_eq!(d.has_known_folder(&cache).await.unwrap(), None);
     d.prepare().await.unwrap();
-    assert_eq!(
-        drive_client(&base, None)
-            .has_known_folder(&cache)
-            .await
-            .unwrap(),
-        Some(true)
-    );
-    assert_eq!(
-        drive_client(&other, None)
-            .has_known_folder(&cache)
-            .await
-            .unwrap(),
-        Some(false)
-    );
+    assert_eq!(known(&base).await, Some(true));
+    assert_eq!(known(&other).await, Some(false));
+    // Then it keeps the account. That still holds after the owner deleted the folder for good.
+    d.remember_account(&cache).await.unwrap();
+    assert_eq!(known(&base).await, Some(true));
+    let folder = mine.0.lock().unwrap().app_folders()[0].clone();
+    mine.0.lock().unwrap().delete(&folder);
+    assert_eq!(known(&base).await, Some(true));
+    assert_eq!(known(&other).await, Some(false));
+    // Google need not say which account it is.
+    mine.0.lock().unwrap().account.clear();
+    assert_eq!(known(&base).await, Some(false));
+    // Another account on purpose: nothing of the old one stays.
+    let d = drive_client(&other, None);
+    d.remember_account(&cache).await.unwrap();
+    assert_eq!(known(&other).await, Some(true));
+    let kept = std::fs::read_to_string(&cache).unwrap();
+    assert!(!kept.contains(&folder), "{kept}");
 }
 
 /// Another app fills the Drive while an upload runs: the upload says so and removes what it sent.
@@ -2673,4 +1848,415 @@ async fn serve_for_scripts() {
         })
         .collect();
     std::fs::write(dir.join("files.json"), serde_json::to_vec(&files).unwrap()).unwrap();
+}
+
+/// The state of the LockTight folder can change between two runs of LockTight, by the owner's hand
+/// in the browser. These tests open Drive as a new process would, with what this Mac remembers.
+struct Owner {
+    fake: Shared,
+    base: String,
+    tmp: tempfile::TempDir,
+}
+
+impl Owner {
+    async fn new(seed: u64) -> Owner {
+        let (fake, base) = start_fake(CALM, seed).await;
+        let tmp = tempfile::tempdir().unwrap();
+        Owner { fake, base, tmp }
+    }
+
+    /// Drive for a new process of the Mac called `mac`.
+    fn drive(&self, mac: &str) -> DynBackend {
+        let dir = self.tmp.path().join(mac);
+        std::fs::create_dir_all(&dir).unwrap();
+        drive_backend(&self.base, Some(dir.join("folder.json")))
+    }
+
+    fn home(&self, mac: &str) -> Home {
+        Home::new(self.tmp.path().join(mac).join("home")).unwrap()
+    }
+
+    /// A new vault with one file. Returns its id and its words.
+    async fn vault(&self, mac: &str, text: &[u8]) -> ([u8; 16], String) {
+        let id = new_vault_id();
+        let (mut v, words) = Vault::create(
+            &self.home(mac),
+            BackendSpec::Drive,
+            self.drive(mac),
+            id,
+            b"pw",
+            Geometry::new(1024 * 1024).unwrap(),
+            KdfParams::INSECURE_FAST,
+            settings(),
+        )
+        .await
+        .unwrap();
+        let words = words.to_words().to_string();
+        v.confirm_recovery_kit(&words).await.unwrap();
+        self.put(&mut v, text).await;
+        (id, words)
+    }
+
+    async fn put(&self, v: &mut Vault, text: &[u8]) {
+        let f = self.tmp.path().join("a.txt");
+        write(&f, text);
+        let plan = v.plan_put(std::slice::from_ref(&f), "/").unwrap();
+        v.execute_put(plan).await.unwrap();
+        self.has(v, text).await;
+    }
+
+    async fn has(&self, v: &mut Vault, text: &[u8]) {
+        assert_eq!(v.read_to_memory("/a.txt").await.unwrap(), text);
+        assert!(v.verify(true).await.unwrap().is_clean());
+    }
+
+    async fn open(&self, mac: &str, id: [u8; 16]) -> locktight_core::Result<Vault> {
+        let home = self.home(mac);
+        let mut v = Vault::unlock(&home, id, self.drive(mac), b"pw", settings()).await?;
+        v.sync_down(false).await?;
+        Ok(v)
+    }
+
+    async fn recover(&self, mac: &str, words: &str) -> locktight_core::Result<Vault> {
+        let (home, drive) = (self.home(mac), self.drive(mac));
+        let kdf = KdfParams::INSECURE_FAST;
+        Vault::recover(
+            &home,
+            BackendSpec::Drive,
+            drive,
+            words,
+            b"pw",
+            kdf,
+            settings(),
+        )
+        .await
+    }
+
+    fn st(&self) -> std::sync::MutexGuard<'_, FakeDrive> {
+        self.fake.0.lock().unwrap()
+    }
+
+    /// The only folder that LockTight made.
+    fn folder(&self) -> String {
+        let l = self.st().app_folders();
+        assert_eq!(l.len(), 1, "{l:?}");
+        l[0].clone()
+    }
+
+    /// Nothing that LockTight stored is in the trash, except in `folder`.
+    fn nothing_new_in_the_trash(&self, folder: &str) {
+        for (id, f) in &self.st().files {
+            assert!(
+                !f.trashed || id == folder || f.parent == folder,
+                "{}",
+                f.name
+            );
+        }
+    }
+}
+
+/// Someone deletes the LockTight folder in the browser, to start over. This Mac remembers the
+/// folder, and must not go on with one that is gone or in the trash: what is in the trash is
+/// deleted after 30 days.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_over_after_the_folder_was_removed() {
+    for for_good in [false, true] {
+        let o = Owner::new(21).await;
+        let (old, old_words) = o.vault("mac", b"one").await;
+        let folder = o.folder();
+        match for_good {
+            true => o.st().delete(&folder),
+            false => o.st().owner_trashes(&folder, true),
+        }
+        // The vault that was in it says so, and that is all: looking makes nothing.
+        let n = o.st().files.len();
+        let e = o.open("mac", old).await.err().unwrap();
+        assert!(e.to_string().contains("check the Drive trash"), "{e}");
+        assert_eq!(o.st().files.len(), n, "opening a vault made something");
+        assert!(o.recover("new mac", &old_words).await.is_err());
+        assert_eq!(o.st().files.len(), n, "looking for a vault made something");
+
+        let (id, words) = o.vault("mac", b"two").await;
+        o.nothing_new_in_the_trash(&folder);
+        let mut v = o.open("mac", id).await.unwrap();
+        o.has(&mut v, b"two").await;
+        let mut v = o.recover("other mac", &words).await.unwrap();
+        o.has(&mut v, b"two").await;
+        drop(v);
+        if for_good {
+            continue;
+        }
+
+        // And then it was a mistake, and the folder comes back. Now there are two.
+        o.st().owner_trashes(&folder, false);
+        for mac in ["mac", "third mac"] {
+            if mac == "third mac" {
+                drop(o.recover(mac, &words).await.unwrap());
+                drop(o.recover(mac, &old_words).await.unwrap());
+            }
+            let mut v = o.open(mac, old).await.unwrap();
+            o.has(&mut v, b"one").await;
+            let mut v = o.open(mac, id).await.unwrap();
+            o.has(&mut v, b"two").await;
+        }
+        let mut v = o.open("mac", old).await.unwrap();
+        o.put(&mut v, b"one, changed").await;
+        let mut v = o.open("mac", id).await.unwrap();
+        o.put(&mut v, b"two, changed").await;
+        o.nothing_new_in_the_trash("");
+    }
+}
+
+/// The folder may have another name and another place, also when this Mac does not know it yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renamed_folder_is_still_the_folder() {
+    let o = Owner::new(22).await;
+    let (id, words) = o.vault("mac", b"one").await;
+    let folder = o.folder();
+    {
+        let mut st = o.st();
+        let elsewhere = st.seed_user("Backups", "root", FOLDER, b"");
+        let f = st.files.get_mut(&folder).unwrap();
+        f.name = "LockTight, do not delete".into();
+        f.parent = elsewhere;
+    }
+    let mut v = o.open("mac", id).await.unwrap();
+    o.put(&mut v, b"two").await;
+    drop(v);
+    let mut v = o.recover("new mac", &words).await.unwrap();
+    o.has(&mut v, b"two").await;
+    drop(v);
+    // The next process of the new Mac finds it as well.
+    let mut v = o.open("new mac", id).await.unwrap();
+    o.has(&mut v, b"two").await;
+    assert_eq!(o.folder(), folder);
+    // A wrong kit finds nothing, and makes nothing.
+    let (_, other) = Owner::new(23).await.vault("mac", b"x").await;
+    let n = o.st().files.len();
+    assert!(o.recover("third mac", &other).await.is_err());
+    assert_eq!(o.st().files.len(), n);
+}
+
+/// A list from Google can still have a file that was removed a moment ago. Nothing is written into
+/// that one or read from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_was_just_removed_is_not_used() {
+    use locktight_core::backend::ObjectKind::Catalog;
+    for seed in 51..59 {
+        let o = Owner::new(seed).await;
+        o.st().rates.lag = 1.0;
+        let d = o.drive("mac");
+        d.prepare().await.unwrap();
+        for trash in [false, true] {
+            let first = d.create_named(Catalog, "a", b"old".to_vec().into()).await;
+            let first = first.unwrap();
+            match trash {
+                true => d.trash(&first).await.unwrap(),
+                false => d.delete(&first).await.unwrap(),
+            }
+            let read = d.get_named(Catalog, "a").await.unwrap();
+            assert!(trash || read.is_none(), "{read:?}");
+            let copies = d.get_copies(Catalog, "a").await.unwrap();
+            assert!(trash || copies.is_empty(), "{copies:?}");
+            let second = d.put_named(Catalog, "a", b"new".to_vec().into()).await;
+            let second = second.unwrap();
+            assert_ne!(first, second);
+            let there = o.st().files[&second].clone();
+            assert!(!there.trashed && there.data == b"new");
+            d.delete(&second).await.unwrap();
+            // Every list is up to date again.
+            for _ in 0..4 {
+                d.list().await.unwrap();
+            }
+        }
+    }
+}
+
+/// Google rejects an access token now and then before its time is up, also a new one. A new token
+/// is asked for once for all requests, and not without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_access_tokens_do_not_end_a_job() {
+    let o = Owner::new(41).await;
+    let d = o.drive("mac");
+    d.prepare().await.unwrap();
+    let issued = || o.st().stats.tokens_issued;
+    let before = issued();
+    o.st().reject_tokens = 3;
+    assert_eq!(d.list().await.unwrap().len(), 0);
+    assert_eq!(issued() - before, 3);
+    // Eight requests with one token that is not valid any more.
+    let before = issued();
+    o.st().tokens.clear();
+    let all = (0..8).map(|_| d.list());
+    for r in futures::future::join_all(all).await {
+        r.unwrap();
+    }
+    assert_eq!(issued() - before, 1);
+    let before = issued();
+    o.st().reject_tokens = 1000;
+    let e = d.list().await.unwrap_err();
+    assert!(matches!(e, Error::Auth(_)), "{e:?}");
+    assert_eq!(issued() - before, 4);
+}
+
+/// A list from Google can lack what changed in the last seconds. That is no loss and no rollback,
+/// and nothing may be deleted, repaired or refused because of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_is_behind_raises_no_alarm() {
+    use locktight_core::check::{CheckOptions, CheckOutcome};
+    for seed in 31..37 {
+        let o = Owner::new(seed).await;
+        o.st().rates.lag = 1.0;
+        let (id, _) = o.vault("mac", b"one").await;
+        for n in 0..4u8 {
+            let mut v = o.open("mac", id).await.unwrap();
+            let text = random(300_000, n + 1);
+            o.put(&mut v, &text).await;
+            let restart = CheckOptions {
+                restart: true,
+                ..Default::default()
+            };
+            let check = v.check(&restart, Arc::new(AtomicBool::new(false))).await;
+            match check.unwrap() {
+                CheckOutcome::Finished(r) => assert!(r.is_clean(), "seed {seed}, {n}: {r:?}"),
+                CheckOutcome::Paused(_) => panic!("the check did not finish"),
+            }
+            let plan = v.plan_gc(Some(0)).await.unwrap();
+            v.execute_gc(plan).await.unwrap();
+            o.has(&mut v, &text).await;
+            // The next process of this Mac.
+            let mut v = o.open("mac", id).await.unwrap();
+            o.has(&mut v, &text).await;
+        }
+        assert!(o.st().stats.late_lists > 20, "{:?}", o.st().stats);
+    }
+}
+
+/// The same for a backup, whose folder is known by the backup's own settings file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_finds_its_folder_or_starts_again() {
+    use locktight_core::backup::key::BackupKey;
+    use locktight_core::backup::restore::{Source, VersionSel};
+    use locktight_core::backup::{Backup, BackupParams, InitOptions};
+    let params = || BackupParams {
+        blob_size: 2 * 1024 * 1024,
+        piece_size: 256 * 1024,
+        upload_chunk: 512 * 1024,
+        slice_size: 512 * 1024,
+        retry: RetryPolicy::fast(),
+        ..Default::default()
+    };
+    for (n, for_good) in [false, true].into_iter().enumerate() {
+        let o = Owner::new(24 + n as u64).await;
+        let docs = o.tmp.path().join("Documents");
+        write(&docs.join("a.txt"), b"one");
+        let options = InitOptions {
+            folders: vec![docs.clone()],
+            excludes: None,
+            existing_key: None,
+            key_dir: Some(o.tmp.path().join("usb")),
+            passphrase: None,
+            allow_synced: false,
+            params: params(),
+        };
+        let home = o.home("mac");
+        let drive = o.drive("mac");
+        let made = Backup::init(&home, "main", BackendSpec::Drive, drive, options).await;
+        let (mut b, rep) = made.unwrap();
+        let key = std::fs::read_to_string(rep.key_file.unwrap()).unwrap();
+        let key = BackupKey::parse(&key, None).unwrap();
+        b.verify_key(&key, None).unwrap();
+        b.run().await.unwrap();
+        drop(b);
+        let open = || Backup::open(&home, "main", o.drive("mac"), params()).unwrap();
+        // What a Mac that has only the key file gets back.
+        let restored = async |mac: &str| {
+            let dest = o.tmp.path().join(mac).join("restored");
+            let src = Source::open(o.drive(mac), &key).await?;
+            let rep = src.restore(VersionSel::Latest, &dest, &[], false).await?;
+            assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+            let text = std::fs::read(dest.join("Documents/a.txt")).unwrap();
+            std::fs::remove_dir_all(&dest).unwrap();
+            Ok::<_, locktight_core::Error>(text)
+        };
+
+        let folder = o.folder();
+        {
+            let mut st = o.st();
+            let elsewhere = st.seed_user("Backups", "root", FOLDER, b"");
+            let f = st.files.get_mut(&folder).unwrap();
+            f.name = "My Mac".into();
+            f.parent = elsewhere;
+        }
+        write(&docs.join("a.txt"), b"two");
+        open().run().await.unwrap();
+        assert_eq!(o.folder(), folder);
+        assert_eq!(restored("new mac").await.unwrap(), b"two");
+
+        match for_good {
+            true => o.st().delete(&folder),
+            false => o.st().owner_trashes(&folder, true),
+        }
+        let n = o.st().files.len();
+        let e = open().run().await.unwrap_err();
+        assert!(e.to_string().contains("holds none of the backup"), "{e}");
+        assert!(restored("other mac").await.is_err());
+        assert_eq!(
+            o.st().files.len(),
+            n,
+            "looking for the backup made something"
+        );
+
+        let mut b = open();
+        assert!(
+            b.start_again(&BackendSpec::Drive)
+                .await
+                .unwrap()
+                .started_again
+        );
+        write(&docs.join("a.txt"), b"three");
+        b.run().await.unwrap();
+        o.nothing_new_in_the_trash(&folder);
+        assert_eq!(restored("other mac").await.unwrap(), b"three");
+
+        if !for_good {
+            // The old folder comes back, with older versions of the same backup in it.
+            o.st().owner_trashes(&folder, false);
+            write(&docs.join("a.txt"), b"four");
+            open().run().await.unwrap();
+            for mac in ["mac", "other mac", "third mac"] {
+                assert_eq!(restored(mac).await.unwrap(), b"four", "{mac}");
+            }
+            o.nothing_new_in_the_trash("");
+        }
+    }
+}
+
+/// Drive allows two files with one name, and a blob is read by its id. When the file with that id
+/// is gone, another one with the same name must not make the vault look whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_file_with_the_same_name_is_not_the_blob() {
+    use locktight_core::check::{CheckOptions, CheckOutcome};
+    let o = Owner::new(41).await;
+    let text = random(300_000, 1);
+    let (id, _) = o.vault("mac", &text).await;
+    let mut v = o.open("mac", id).await.unwrap();
+    let blob = v.catalog().blobs().unwrap().remove(0);
+    let name = locktight_core::format::blob_name(&blob.blob_id);
+    {
+        let mut st = o.st();
+        let f = st.files.remove(&blob.drive_file_id).unwrap();
+        assert_eq!(f.name, name);
+        st.files.insert("another-id".into(), f);
+    }
+    assert_eq!(v.verify(false).await.unwrap().missing_blobs, [name]);
+    let r = v.check(&CheckOptions::default(), Arc::default()).await;
+    assert!(
+        matches!(&r, Ok(CheckOutcome::Finished(r)) if r.damaged_blobs.len() == 1 && r.damaged_blobs[0].missing),
+        "{r:?}"
+    );
+    let plan = v.plan_repair().await.unwrap();
+    assert!(plan.tail.is_some(), "{plan:?}");
+    v.execute_repair(plan).await.unwrap();
+    o.has(&mut v, &text).await;
 }

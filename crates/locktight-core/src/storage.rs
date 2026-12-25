@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 
-use crate::backend::{DynBackend, RetryPolicy, retry};
+use crate::backend::{DynBackend, ObjectInfo, RetryPolicy, retry};
 use crate::catalog::BlobState;
 use crate::error::{Error, Result};
 use crate::format::Geometry;
@@ -27,8 +27,21 @@ pub struct Space {
     pub used: u64,
     /// Room left; `None` when there is no limit.
     pub free: Option<u64>,
-    /// In the Drive trash, which still counts against the storage until it is emptied.
+    /// In the Drive trash, or in the folder `Trash` of LockTight on a disk. Both still count until
+    /// somebody empties them.
     pub trash: Option<u64>,
+}
+
+impl Space {
+    /// How to make room with the trash, if there is much in it.
+    fn trash_tip(&self) -> Option<String> {
+        let much = self.trash.filter(|t| *t >= 100 << 20)?;
+        let how = match self.service == "Google Drive" {
+            true => "emptying the Drive trash",
+            false => "deleting the folder Trash in its LockTight folder",
+        };
+        Some(format!("{how} frees {}", fmt_bytes(much)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -138,14 +151,8 @@ fn refuse_if_short(space: &Space, needed: u64) -> Result<()> {
         fmt_bytes(free),
         fmt_bytes(needed + SPARE - free),
     );
-    match space.trash {
-        Some(t) if t >= 100 << 20 => {
-            m.push_str(&format!(
-                " (emptying the Drive trash frees {})",
-                fmt_bytes(t)
-            ));
-        }
-        _ => {}
+    if let Some(tip) = space.trash_tip() {
+        m.push_str(&format!(" ({tip})"));
     }
     m.push_str(", then upload again.");
     Err(Error::NoRoom(m))
@@ -173,7 +180,8 @@ async fn ask_space(
 ) -> Result<Option<Space>> {
     let ask = retry(policy, "ask for the free space", || backend.space());
     match control.unless_stopped(ask).await {
-        Err(e @ (Error::Cancelled | Error::SignedOut | Error::Network(_))) => Err(e),
+        // Trouble on the provider's side with this one question is no reason to stop.
+        Err(e) if e.is_out_of_reach() && !matches!(e, Error::Transient(_)) => Err(e),
         Err(e) => {
             tracing::warn!("the free space is unknown: {e}");
             Ok(None)
@@ -219,10 +227,7 @@ pub fn space_warning(
             fmt_bytes(total)
         ),
     };
-    let mut tips = Vec::new();
-    if let Some(t) = space.trash.filter(|t| *t >= 100 << 20) {
-        tips.push(format!("emptying the Drive trash frees {}", fmt_bytes(t)));
-    }
+    let mut tips = Vec::from_iter(space.trash_tip());
     if wasted >= blob_size {
         tips.push(format!(
             "Clean Up in LockTight can free about {} of its space",
@@ -306,10 +311,32 @@ impl Vault {
     /// The storage overview. Lists the LockTight folder once and asks the provider for the room
     /// left; when that fails (offline), the rest of the report still comes back.
     pub async fn storage(&self, pending_upload: u64) -> Result<StorageReport> {
+        let listed = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
+        let mut r = self.used_storage(&listed, pending_upload)?;
+        match self.backend.space().await {
+            Ok(Some(s)) => {
+                let m = self.parity_status().map(|p| p.m as u64).unwrap_or(0);
+                r.warning = space_warning(
+                    &s,
+                    self.geometry.blob_size,
+                    m,
+                    pending_upload,
+                    r.wasted_bytes,
+                );
+                r.space = Some(s);
+            }
+            Ok(None) => {}
+            Err(e) => r.space_error = Some(e.to_string()),
+        }
+        Ok(r)
+    }
+
+    /// What the files in `listed` are to this vault, by size.
+    fn used_storage(&self, listed: &[ObjectInfo], pending_upload: u64) -> Result<StorageReport> {
+        let _one_moment = self.catalog.one_moment()?;
         let status = self.status()?;
         let names = self.keys.names();
         let cfg = config_name(&self.config.recovery_public);
-        let listed = retry(&self.settings.retry, "list folder", || self.backend.list()).await?;
         let mut r = StorageReport {
             files: status.files,
             file_bytes: status.file_bytes,
@@ -320,7 +347,7 @@ impl Vault {
             last_check: self.last_check(),
             ..Default::default()
         };
-        for o in &listed {
+        for o in listed {
             if o.name == cfg {
                 r.other_bytes += o.size;
                 continue;
@@ -347,21 +374,6 @@ impl Vault {
             }
         }
         r.vault_bytes = r.blob_bytes + r.parity_bytes + r.other_bytes;
-        match self.backend.space().await {
-            Ok(Some(s)) => {
-                let m = self.parity_status().map(|p| p.m as u64).unwrap_or(0);
-                r.warning = space_warning(
-                    &s,
-                    self.geometry.blob_size,
-                    m,
-                    pending_upload,
-                    r.wasted_bytes,
-                );
-                r.space = Some(s);
-            }
-            Ok(None) => {}
-            Err(e) => r.space_error = Some(e.to_string()),
-        }
         Ok(r)
     }
 }
@@ -474,16 +486,24 @@ mod tests {
             "{}",
             w.message
         );
-        let disk = Space {
+        let mut disk = Space {
             service: "The disk".into(),
             trash: None,
             ..drive(100 * GIB, 2 * GIB)
         };
+        let said = |d: &Space| space_warning(d, BLOB, 1, 0, 0).unwrap().message;
+        assert!(said(&disk).ends_with("Free up space on that disk."));
+        disk.trash = Some(3 * GIB);
         assert!(
-            space_warning(&disk, BLOB, 1, 0, 0)
-                .unwrap()
-                .message
-                .ends_with("Free up space on that disk.")
+            said(&disk)
+                .ends_with("Deleting the folder Trash in its LockTight folder frees 3.00 GiB."),
+            "{}",
+            said(&disk)
+        );
+        let e = refuse_if_short(&disk, 2 * GIB).unwrap_err().to_string();
+        assert!(
+            e.contains("(deleting the folder Trash in its LockTight folder frees 3.00 GiB)"),
+            "{e}"
         );
     }
 }

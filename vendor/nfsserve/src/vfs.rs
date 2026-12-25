@@ -160,6 +160,7 @@ pub trait NFSFileSystem: Sync {
         &self,
         dirid: fileid3,
         dirname: &filename3,
+        attr: &sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3>;
 
     /// Removes a file.
@@ -195,13 +196,17 @@ pub trait NFSFileSystem: Sync {
 
     /// Simple version of readdir.
     /// Only need to return filename and id
+    ///
+    /// LockTight: with `start_after`, as in `readdir`. Upstream began at the first entry every
+    /// time, so a folder that does not fit into one answer never ended.
     async fn readdir_simple(
         &self,
         dirid: fileid3,
+        start_after: fileid3,
         count: usize,
     ) -> Result<ReadDirSimpleResult, nfsstat3> {
         Ok(ReadDirSimpleResult::from_readdir_result(
-            &self.readdir(dirid, 0, count).await?,
+            &self.readdir(dirid, start_after, count).await?,
         ))
     }
 

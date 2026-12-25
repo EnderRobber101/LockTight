@@ -243,9 +243,11 @@ impl KeyFile {
     pub fn unwrap(&self, passphrase: &[u8]) -> Result<VaultKeys> {
         self.check_supported()?;
         let vault_id = self.vault_id_bytes()?;
-        let kek = self.kdf.derive(passphrase, &self.salt)?;
         let aad = [KDF_LOCAL_WRAP, &vault_id].concat();
-        let mk = open_once(&kek, &aad, &self.wrapped_mk).map_err(|_| Error::BadPassphrase)?;
+        let mk = crate::passphrase::try_spellings(passphrase, |p| {
+            let kek = self.kdf.derive(p, &self.salt)?;
+            open_once(&kek, &aad, &self.wrapped_mk).map_err(|_| Error::BadPassphrase)
+        })?;
         let mk = SecretKey32::from_slice(&mk).ok_or(Error::BadPassphrase)?;
         Ok(VaultKeys::new(mk, vault_id))
     }
@@ -291,6 +293,12 @@ mod tests {
             keys.master().expose()
         );
         assert!(matches!(kf.unwrap(b"wrong"), Err(Error::BadPassphrase)));
+        // Chosen as one sign, typed as a letter and an accent.
+        let accented = "Caf\u{e9}-1".as_bytes();
+        let accented = KeyFile::wrap(&keys, accented, KdfParams::INSECURE_FAST).unwrap();
+        assert!(accented.unwrap("Cafe\u{301}-1".as_bytes()).is_ok());
+        let r = accented.unwrap(b"Cafe-1");
+        assert!(matches!(r, Err(Error::BadPassphrase)));
 
         // Quick unlock: a separate slot, opened only by its own key.
         let mut kf = kf;

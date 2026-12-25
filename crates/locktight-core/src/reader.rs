@@ -5,12 +5,12 @@
 //! in order and can be hashed as they stream, while neighbouring files packed together in a blob
 //! collapse into a single 16 MiB request. Data for the Active Tail is served from the local cache.
 
-use crate::backend::{DynBackend, RetryPolicy, retry};
+use crate::backend::{DynBackend, RetryPolicy, read_around};
 use crate::catalog::{Compression, ExtentRow};
 use crate::consts::*;
 use crate::crypto::VaultKeys;
 use crate::error::{Error, Result};
-use crate::format::{Geometry, decrypt_frames};
+use crate::format::{BlobHeader, Geometry, blob_name, decrypt_around};
 use crate::local_blob::{LocalBlob, read_local};
 use crate::progress::Progress;
 use bytes::Bytes;
@@ -19,6 +19,7 @@ use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct BlobLoc {
@@ -123,39 +124,121 @@ fn plan_slices(geometry: Geometry, pieces: &[Piece], slice_size: usize) -> Vec<S
     out
 }
 
-async fn fetch_slice(ctx: ReadCtx, blob: [u8; 16], f0: u64, f1: u64) -> Result<(u64, Bytes)> {
-    let g = ctx.geometry;
-    let (pt_start, pt_len) = g.pt_span(f0, f1);
-    let loc = ctx
-        .blobs
-        .get(&blob)
-        .ok_or_else(|| Error::Integrity(format!("unknown blob {}", hex::encode(blob))))?;
-    if let Some(local) = &loc.local
-        && let Some(pt) = read_local(local, pt_start, pt_start + pt_len).await
-    {
-        return Ok((pt_start, Bytes::from(pt)));
-    }
-    let (ct_off, ct_len) = g.ct_span(f0, f1);
-    let id = loc.drive_file_id.clone();
-    let ct = retry(&ctx.retry, "read range", || {
-        ctx.backend.read_range(&id, ct_off, ct_len)
-    })
-    .await?;
-    Progress::add(&ctx.progress.bytes_downloaded, ct.len() as u64);
-    let keys = ctx.keys.clone();
-    let pt = tokio::task::spawn_blocking(move || decrypt_frames(&keys, g, &blob, f0, &ct))
-        .await
-        .map_err(|e| Error::Backend(e.to_string()))??;
-    Ok((pt_start, Bytes::from(pt)))
+/// Why a part of a file cannot be read: what storage has of this blob is damaged, or not there.
+#[derive(Clone, Debug)]
+pub struct Damage {
+    pub blob: [u8; 16],
+    pub gone: bool,
+    pub why: String,
 }
 
-pub type ChunkCallback = Box<dyn FnMut(usize, &[u8]) -> Result<()> + Send>;
+impl Damage {
+    fn new(blob: [u8; 16], read: Option<Error>) -> Damage {
+        let name = blob_name(&blob);
+        let gone = matches!(read, Some(Error::NotFound(_)));
+        let why = match read {
+            None | Some(Error::Integrity(_)) => format!("blob {name} is damaged"),
+            Some(_) if gone => format!("blob {name} is not in storage any more"),
+            Some(e) => format!("blob {name} cannot be read: {e}"),
+        };
+        Damage { blob, gone, why }
+    }
 
-/// Fetch the stored bytes of each chunk (concatenating split pieces) and hand them to
-/// `on_chunk(chunk_index, bytes)` in order, on a blocking thread.
+    fn of_chunk(c: &ChunkRef, why: &str) -> Damage {
+        Damage {
+            blob: c.pieces.first().map_or([0; 16], |p| p.blob_id),
+            gone: false,
+            why: why.into(),
+        }
+    }
+
+    pub fn error(&self) -> Error {
+        match self.gone {
+            true => Error::NotFound(self.why.clone()),
+            false => Error::Integrity(self.why.clone()),
+        }
+    }
+}
+
+/// Decrypted bytes of one blob, with zeros for the frames that are damaged or cannot be read.
+struct Fetched {
+    start: u64,
+    data: Bytes,
+    /// The numbers of those frames, and what is wrong with them.
+    bad: Vec<u64>,
+    damage: Option<Damage>,
+}
+
+impl Fetched {
+    /// The bytes of `p`, if all of them are good.
+    fn piece(&self, g: Geometry, p: &Piece) -> std::result::Result<&[u8], Damage> {
+        let (f0, f1) = g.frames_covering(p.offset, p.len);
+        if let Some(d) = &self.damage
+            && self.bad.iter().any(|f| (f0..f1).contains(f))
+        {
+            return Err(d.clone());
+        }
+        let from = (p.offset - self.start) as usize;
+        self.data
+            .get(from..from + p.len as usize)
+            .ok_or_else(|| Damage {
+                blob: p.blob,
+                gone: false,
+                why: "extent extends past the end of the blob data".into(),
+            })
+    }
+}
+
+async fn fetch_slice(ctx: ReadCtx, blob: [u8; 16], f0: u64, f1: u64) -> Result<Fetched> {
+    let g = ctx.geometry;
+    let (start, pt_len) = g.pt_span(f0, f1);
+    let good = |pt: Vec<u8>| Fetched {
+        start,
+        data: Bytes::from(pt),
+        bad: Vec::new(),
+        damage: None,
+    };
+    let Some(loc) = ctx.blobs.get(&blob) else {
+        return Ok(good(Vec::new()));
+    };
+    if let Some(local) = &loc.local
+        && let Some(pt) = read_local(local, start, start + pt_len).await
+    {
+        return Ok(good(pt));
+    }
+    let (ct, why) = read_around(
+        &ctx.backend,
+        &ctx.retry,
+        "read range",
+        &loc.drive_file_id,
+        g.ct_span(f0, f1),
+        FRAME_CIPHERTEXT,
+    )
+    .await?;
+    Progress::add(&ctx.progress.bytes_downloaded, ct.len() as u64);
+    let cipher = BlobHeader::v1(blob).cipher(&ctx.keys);
+    let (pt, bad) = tokio::task::spawn_blocking(move || decrypt_around(&cipher, g, f0, &ct))
+        .await
+        .map_err(|e| Error::Backend(e.to_string()))?;
+    let damage = (!bad.is_empty()).then(|| Damage::new(blob, why));
+    Ok(Fetched {
+        bad,
+        damage,
+        ..good(pt)
+    })
+}
+
+/// A chunk by its number, and its stored bytes or what is wrong with them.
+pub type ChunkCallback =
+    Box<dyn FnMut(usize, std::result::Result<&[u8], &Damage>) -> Result<()> + Send>;
+
+/// Fetch the stored bytes of each chunk (concatenating split pieces) and hand them to `on_chunk`
+/// in order, on a blocking thread. One that is damaged does not stop the others. `unwanted` can
+/// have a mark for each chunk that need not be fetched any more.
 pub async fn stream_chunks(
     ctx: &ReadCtx,
     chunks: Arc<Vec<ChunkRef>>,
+    unwanted: Arc<Vec<AtomicBool>>,
     mut on_chunk: ChunkCallback,
 ) -> Result<()> {
     let mut pieces = Vec::new();
@@ -179,33 +262,30 @@ pub async fn stream_chunks(
     let pieces = Arc::new(pieces);
     let fetch_order: Vec<([u8; 16], u64, u64)> =
         slices.iter().map(|s| (s.blob, s.f0, s.f1)).collect();
-    let slice_pieces: Vec<Vec<usize>> = slices.into_iter().map(|s| s.pieces).collect();
+    let slice_pieces: Arc<Vec<Vec<usize>>> =
+        Arc::new(slices.into_iter().map(|s| s.pieces).collect());
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, u64, Bytes)>(ctx.concurrency.max(1));
-    let pieces_c = pieces.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, Fetched)>(ctx.concurrency.max(1));
+    let (pieces_c, slice_pieces_c, g) = (pieces.clone(), slice_pieces.clone(), ctx.geometry);
     let consumer = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut partial: HashMap<usize, Vec<u8>> = HashMap::new();
-        while let Some((si, pt_start, data)) = rx.blocking_recv() {
-            for &pi in &slice_pieces[si] {
+        let mut partial: HashMap<usize, std::result::Result<Vec<u8>, Damage>> = HashMap::new();
+        while let Some((si, got)) = rx.blocking_recv() {
+            for &pi in &slice_pieces_c[si] {
                 let p = &pieces_c[pi];
-                let s = (p.offset - pt_start) as usize;
-                let e = s + p.len as usize;
-                if e > data.len() {
-                    return Err(Error::Integrity(
-                        "extent extends past the end of the blob data".into(),
-                    ));
+                let part = got.piece(g, p);
+                if p.last_in_chunk && !partial.contains_key(&p.chunk) {
+                    on_chunk(p.chunk, part.as_ref().map(|b| *b))?;
+                    continue;
                 }
-                let bytes = &data[s..e];
-                let single = p.last_in_chunk && !partial.contains_key(&p.chunk);
-                if single {
-                    on_chunk(p.chunk, bytes)?;
-                } else {
-                    let buf = partial.entry(p.chunk).or_default();
-                    buf.extend_from_slice(bytes);
-                    if p.last_in_chunk {
-                        let buf = partial.remove(&p.chunk).unwrap();
-                        on_chunk(p.chunk, &buf)?;
-                    }
+                let whole = partial.entry(p.chunk).or_insert_with(|| Ok(Vec::new()));
+                match (whole.as_mut(), part) {
+                    (Ok(w), Ok(b)) => w.extend_from_slice(b),
+                    (Ok(_), Err(d)) => *whole = Err(d),
+                    (Err(_), _) => {}
+                }
+                if p.last_in_chunk {
+                    let whole = partial.remove(&p.chunk).unwrap();
+                    on_chunk(p.chunk, whole.as_deref())?;
                 }
             }
         }
@@ -219,14 +299,33 @@ pub async fn stream_chunks(
     let mut stream = futures::stream::iter(fetch_order.into_iter().enumerate())
         .map(move |(i, (b, f0, f1))| {
             let c = c2.clone();
-            tokio::spawn(async move { fetch_slice(c, b, f0, f1).await.map(|(s, d)| (i, s, d)) })
+            let idle = slice_pieces[i].iter().all(|&p| {
+                (unwanted.get(pieces[p].chunk)).is_some_and(|u| u.load(Ordering::Relaxed))
+            });
+            tokio::spawn(async move {
+                if idle {
+                    let start = c.geometry.pt_span(f0, f1).0;
+                    let data = Bytes::new();
+                    let (bad, damage) = (Vec::new(), None);
+                    return Ok((
+                        i,
+                        Fetched {
+                            start,
+                            data,
+                            bad,
+                            damage,
+                        },
+                    ));
+                }
+                fetch_slice(c, b, f0, f1).await.map(|got| (i, got))
+            })
         })
         .buffered(ctx.concurrency.max(1));
     let mut fetch_err = None;
     while let Some(r) = stream.next().await {
         match r.map_err(|e| Error::Backend(e.to_string())).and_then(|x| x) {
-            Ok((i, s, d)) => {
-                if tx.send((i, s, d)).await.is_err() {
+            Ok(got) => {
+                if tx.send(got).await.is_err() {
                     break; // consumer failed; its error wins
                 }
             }
@@ -240,9 +339,9 @@ pub async fn stream_chunks(
     drop(stream);
     let consumed = consumer.await.map_err(|e| Error::Backend(e.to_string()))?;
     match (fetch_err, consumed) {
-        (_, Err(e)) => Err(e),
-        (Some(e), Ok(())) => Err(e),
-        (None, Ok(())) => Ok(()),
+        // Chunks that did not arrive any more are not what went wrong.
+        (Some(e), _) => Err(e),
+        (None, r) => r,
     }
 }
 
@@ -260,6 +359,11 @@ pub trait ReadSink: Send {
     /// Called once per file after all bytes were written. `sha_ok` is `None` if no hash was
     /// recorded for the file.
     fn finish(&mut self, key: u64, size: u64, sha_ok: Option<bool>) -> Result<()>;
+    /// This file cannot be read, and nothing more comes for it. That ends the whole read, unless
+    /// the sink goes on without it.
+    fn failed(&mut self, _key: u64, damage: &Damage) -> Result<()> {
+        Err(damage.error())
+    }
 }
 
 struct FileState {
@@ -268,9 +372,54 @@ struct FileState {
     expected: Option<Vec<u8>>,
     written: u64,
     hasher: Sha512,
+    chunks: std::ops::Range<usize>,
+    failed: bool,
 }
 
-/// Read whole files, verifying SHA-512 end to end, into `sink`. Returns the sink.
+/// The file's chunks in order. They have to cover all of it, without a gap.
+fn chunks_of_file(f: &ReadFile) -> Result<Vec<ChunkRef>> {
+    let mut cs = chunks_of(&f.extents)?;
+    cs.sort_by_key(|c| c.file_offset);
+    let mut expect = 0u64;
+    for c in &cs {
+        if c.file_offset != expect {
+            return Err(Error::Integrity(format!(
+                "extent map of file {} has a gap or overlap",
+                f.key
+            )));
+        }
+        expect += c.uncompressed_len;
+    }
+    if expect != f.size {
+        return Err(Error::Integrity(format!(
+            "extents of file {} cover {expect} of {} bytes",
+            f.key, f.size
+        )));
+    }
+    Ok(cs)
+}
+
+/// The file's bytes in this chunk.
+fn decode_chunk<'a>(
+    c: &ChunkRef,
+    stored: &'a [u8],
+) -> std::result::Result<std::borrow::Cow<'a, [u8]>, Damage> {
+    use std::borrow::Cow;
+    let data = match c.compression {
+        Compression::None => Cow::Borrowed(stored),
+        Compression::Zstd => zstd::bulk::decompress(stored, c.uncompressed_len as usize)
+            .map(Cow::Owned)
+            .map_err(|e| Damage::of_chunk(c, &format!("zstd decode failed: {e}")))?,
+        Compression::ZstdCont => return Err(Damage::of_chunk(c, "unexpected ZSTD_CONT head")),
+    };
+    match data.len() as u64 == c.uncompressed_len {
+        true => Ok(data),
+        false => Err(Damage::of_chunk(c, "decoded chunk has the wrong length")),
+    }
+}
+
+/// Read whole files, verifying SHA-512 end to end, into `sink`. Returns the sink. What a damaged
+/// or missing blob means for the files with data in it is up to the sink ([`ReadSink::failed`]).
 pub async fn read_files<S: ReadSink + 'static>(
     ctx: &ReadCtx,
     mut files: Vec<ReadFile>,
@@ -294,38 +443,35 @@ pub async fn read_files<S: ReadSink + 'static>(
     let mut chunk_file = Vec::new();
     let mut states = Vec::new();
     for (fi, f) in files.iter().enumerate() {
-        let mut cs = chunks_of(&f.extents)?;
-        cs.sort_by_key(|c| c.file_offset);
-        let mut expect = 0u64;
-        for c in &cs {
-            if c.file_offset != expect {
-                return Err(Error::Integrity(format!(
-                    "extent map of file {} has a gap or overlap",
-                    f.key
-                )));
+        let first = chunks.len();
+        let mut failed = false;
+        match chunks_of_file(f) {
+            Ok(cs) => chunks.extend(cs),
+            Err(e) => {
+                failed = true;
+                sink.failed(
+                    f.key,
+                    &Damage {
+                        blob: [0; 16],
+                        gone: false,
+                        why: e.to_string(),
+                    },
+                )?;
             }
-            expect += c.uncompressed_len;
         }
-        if expect != f.size {
-            return Err(Error::Integrity(format!(
-                "extents of file {} cover {expect} of {} bytes",
-                f.key, f.size
-            )));
-        }
-        for c in cs {
-            chunks.push(c);
-            chunk_file.push(fi);
-        }
+        chunk_file.resize(chunks.len(), fi);
         states.push(FileState {
             key: f.key,
             size: f.size,
             expected: f.sha512.clone(),
             written: 0,
             hasher: Sha512::new(),
+            chunks: first..chunks.len(),
+            failed,
         });
     }
     // Empty files complete immediately.
-    for st in states.iter_mut().filter(|s| s.size == 0) {
+    for st in states.iter_mut().filter(|s| s.size == 0 && !s.failed) {
         let ok = st
             .expected
             .as_ref()
@@ -338,30 +484,36 @@ pub async fn read_files<S: ReadSink + 'static>(
     let chunks_c = chunks.clone();
     let shared_c = shared.clone();
     let progress = ctx.progress.clone();
+    let unwanted: Arc<Vec<AtomicBool>> =
+        Arc::new((0..chunks.len()).map(|_| AtomicBool::new(false)).collect());
+    let unwanted_c = unwanted.clone();
     let cb: ChunkCallback = Box::new(move |ci, stored| {
         let c = &chunks_c[ci];
-        let decoded;
-        let data: &[u8] = match c.compression {
-            Compression::None => stored,
-            Compression::Zstd => {
-                decoded = zstd::bulk::decompress(stored, c.uncompressed_len as usize)
-                    .map_err(|e| Error::Integrity(format!("zstd decode failed: {e}")))?;
-                &decoded
-            }
-            Compression::ZstdCont => {
-                return Err(Error::Integrity("unexpected ZSTD_CONT head".into()));
-            }
-        };
-        if data.len() as u64 != c.uncompressed_len {
-            return Err(Error::Integrity(
-                "decoded chunk has the wrong length".into(),
-            ));
+        let fi = chunk_file[ci];
+        if unwanted_c[ci].load(Ordering::Relaxed) {
+            return Ok(());
         }
+        // Decoded before the lock, which only the end of the read waits for.
+        let data = stored
+            .map_err(|d| d.clone())
+            .and_then(|b| decode_chunk(c, b));
         let mut g = shared_c.lock().unwrap();
         let (sink, states) = &mut *g;
-        let st = &mut states[chunk_file[ci]];
-        sink.write(st.key, c.file_offset, data)?;
-        st.hasher.update(data);
+        let st = &mut states[fi];
+        let data = match data {
+            Ok(d) => d,
+            Err(damage) => {
+                st.failed = true;
+                for k in st.chunks.clone() {
+                    unwanted_c[k].store(true, Ordering::Relaxed);
+                }
+                sink.failed(st.key, &damage)?;
+                Progress::add(&progress.files_done, 1);
+                return Ok(());
+            }
+        };
+        sink.write(st.key, c.file_offset, &data)?;
+        st.hasher.update(&data);
         st.written += data.len() as u64;
         if st.written == st.size {
             let digest = std::mem::take(&mut st.hasher).finalize();
@@ -371,12 +523,12 @@ pub async fn read_files<S: ReadSink + 'static>(
         }
         Ok(())
     });
-    stream_chunks(ctx, chunks, cb).await?;
+    stream_chunks(ctx, chunks, unwanted, cb).await?;
     let (sink, states) = Arc::try_unwrap(shared)
         .map_err(|_| Error::Backend("reader state still shared".into()))?
         .into_inner()
         .unwrap();
-    if let Some(st) = states.iter().find(|s| s.written != s.size) {
+    if let Some(st) = (states.iter()).find(|s| !s.failed && s.written != s.size) {
         return Err(Error::Integrity(format!(
             "file {} was only partially read",
             st.key
@@ -388,11 +540,14 @@ pub async fn read_files<S: ReadSink + 'static>(
 /// Writes files under a destination folder without following links: each file goes to a new
 /// private temp file, is read back and checked against its SHA-512, and is then published with
 /// one rename that never replaces anything unless overwrite was chosen (see `safe_write`).
+///
+/// A file that cannot be read back as it was saved is not written at all; see `failed`.
 pub struct FileSink {
     root: crate::safe_write::DestRoot,
     targets: HashMap<u64, FileTarget>,
     open: HashMap<u64, crate::safe_write::TempFile>,
     overwrite: bool,
+    pub failed: Vec<(u64, Damage)>,
 }
 
 pub struct FileTarget {
@@ -415,7 +570,13 @@ impl FileSink {
             targets,
             open: HashMap::new(),
             overwrite,
+            failed: Vec::new(),
         }
+    }
+
+    /// The SHA-512 of what this file should get.
+    pub fn contents_of(&self, key: u64) -> Option<Vec<u8>> {
+        self.targets.get(&key)?.sha512.clone()
     }
 
     fn file(&mut self, key: u64) -> Result<&crate::safe_write::TempFile> {
@@ -445,13 +606,18 @@ impl ReadSink for FileSink {
         let t = &self.targets[&key];
         if sha_ok == Some(false) {
             drop(f);
-            return Err(Error::Integrity(format!(
-                "SHA-512 mismatch for {}",
-                self.root.path().join(&t.rel).display()
-            )));
+            let why = "what came back is not what was saved (SHA-512 mismatch)".into();
+            let (blob, gone) = ([0; 16], false);
+            return self.failed(key, &Damage { blob, gone, why });
         }
         let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.mtime.max(0) as u64);
         f.publish(t.sha512.as_deref(), t.mode, mtime, &t.attrs, self.overwrite)
+    }
+
+    fn failed(&mut self, key: u64, damage: &Damage) -> Result<()> {
+        self.open.remove(&key);
+        self.failed.push((key, damage.clone()));
+        Ok(())
     }
 }
 
@@ -461,38 +627,8 @@ pub struct VerifySink {
     pub ok: Vec<u64>,
     pub bad: Vec<u64>,
     pub unhashed: Vec<u64>,
-    /// Files that could not be read at all (a frame failed authentication, or a blob is
-    /// missing), with the reason. Filled only by [`verify_files`].
-    pub unreadable: Vec<(u64, String)>,
-}
-
-/// Verify whole files (SHA-512 end to end) and name every damaged one. All files are read in
-/// one parallel stream; if that stops at damage, the files are read again one by one so that a
-/// damaged file does not hide the state of the others. Network failures that outlast the retry
-/// policy still end the verification.
-pub async fn verify_files(ctx: &ReadCtx, files: Vec<ReadFile>) -> Result<VerifySink> {
-    match read_files(ctx, files.clone(), VerifySink::default()).await {
-        Ok(s) => Ok(s),
-        Err(Error::Integrity(_) | Error::NotFound(_)) => {
-            let mut all = VerifySink::default();
-            for f in files {
-                let key = f.key;
-                match read_files(ctx, vec![f], VerifySink::default()).await {
-                    Ok(one) => {
-                        all.ok.extend(one.ok);
-                        all.bad.extend(one.bad);
-                        all.unhashed.extend(one.unhashed);
-                    }
-                    Err(e @ (Error::Integrity(_) | Error::NotFound(_))) => {
-                        all.unreadable.push((key, e.to_string()));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(all)
-        }
-        Err(e) => Err(e),
-    }
+    /// Files that cannot be read: a frame is damaged, or a blob is missing.
+    pub unreadable: Vec<(u64, Damage)>,
 }
 
 impl ReadSink for VerifySink {
@@ -505,6 +641,10 @@ impl ReadSink for VerifySink {
             Some(false) => self.bad.push(key),
             None => self.unhashed.push(key),
         }
+        Ok(())
+    }
+    fn failed(&mut self, key: u64, damage: &Damage) -> Result<()> {
+        self.unreadable.push((key, damage.clone()));
         Ok(())
     }
 }

@@ -298,9 +298,14 @@ impl FrameCipher {
     /// Encrypt `pt` as frame `index`; `out` must be `pt.len() + 16` bytes.
     pub fn encrypt_frame(&self, index: u64, pt: &[u8], out: &mut [u8]) {
         debug_assert_eq!(out.len(), pt.len() + TAG_LEN);
+        out[..pt.len()].copy_from_slice(pt);
+        self.encrypt_in_place(index, out);
+    }
+
+    /// Encrypt what is in `frame` as frame `index`. Its last 16 bytes are for the tag.
+    pub fn encrypt_in_place(&self, index: u64, frame: &mut [u8]) {
         let (nonce, aad) = self.nonce_and_aad(index);
-        let (body, tag_out) = out.split_at_mut(pt.len());
-        body.copy_from_slice(pt);
+        let (body, tag_out) = frame.split_at_mut(frame.len() - TAG_LEN);
         let tag = self
             .cipher
             .encrypt_inout_detached(&nonce, &aad, body.into())

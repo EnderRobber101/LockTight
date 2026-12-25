@@ -152,7 +152,7 @@ async fn restore(
 /// The files of the backup's folder itself, without its trash.
 fn stored(target: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut t = tree(&target.join("LockTight"));
-    t.retain(|k, _| !k.starts_with(".trash"));
+    t.retain(|k, _| !k.starts_with("Trash"));
     t
 }
 
@@ -252,7 +252,7 @@ async fn a_new_key_without_its_only_folder_keeps_the_old_backup() {
     mac.run("main").await.unwrap();
     assert!(mac.restores(&disk, &new, "Docs/a.txt", b"one").await);
     assert!(Source::open(at(&disk), &old).await.is_err());
-    let trash = tree(&disk.join("LockTight/.trash"));
+    let trash = tree(&disk.join("LockTight/Trash"));
     for name in before.keys() {
         let kept = stored(&disk).contains_key(name) || trash.contains_key(name);
         assert!(kept, "{name} was deleted for good");
@@ -490,7 +490,7 @@ async fn what_only_the_old_backup_has_goes_only_on_request() {
         assert!(Source::open(at(&disk), &old).await.is_err());
         assert!(mac.restores(&disk, &new, "Docs/a.txt", b"one").await);
         assert!(mac.open("main").status().unwrap().old_backups.is_empty());
-        let trash = tree(&disk.join("LockTight/.trash"));
+        let trash = tree(&disk.join("LockTight/Trash"));
         let now = stored(&disk);
         assert!(
             before
@@ -506,10 +506,45 @@ async fn what_only_the_old_backup_has_goes_only_on_request() {
         // From the trash, the old backup is whole again.
         for name in trash.keys() {
             let to = disk.join("LockTight").join(name);
-            std::fs::rename(disk.join("LockTight/.trash").join(name), to).unwrap();
+            std::fs::rename(disk.join("LockTight/Trash").join(name), to).unwrap();
         }
         assert!(mac.restores(&disk, &old, "Other/b.txt", b"two").await);
     }
+}
+
+/// Before somebody gives up the old backup, they are told all that goes with it: also a file that
+/// was deleted on this Mac, and the version that they pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn giving_up_an_old_backup_names_deleted_files_and_the_pinned_version() {
+    let mac = Mac::new();
+    let disk = mac.path("disk");
+    let gone = mac.docs.join("gone.txt");
+    write(&gone, b"only in the old backup");
+    let (_, other) = mac.two_folders(&disk).await;
+    mac.open("main").pin(Some(1)).unwrap();
+    mac.new_key("main").await;
+    std::fs::remove_file(&gone).unwrap();
+    mac.run("main").await.unwrap();
+    let b = mac.open("main");
+    let now = b.old_backups_now().unwrap();
+    assert_eq!(now, b.status().unwrap().old_backups);
+    let o = &now[0];
+    assert_eq!((o.only_there, o.deleted, o.pinned), (Some(1), 1, Some(1)));
+    assert_eq!(o.examples, [gone.to_string_lossy()]);
+    assert!(o.why.contains("which you pinned"), "{o:?}");
+    drop(b);
+    // Files that keep it come first.
+    let away = mac.path("away");
+    std::fs::rename(&other, &away).unwrap();
+    mac.open("main")
+        .set_folders(vec![mac.docs.clone()])
+        .unwrap();
+    mac.run("main").await.unwrap();
+    let o = mac.open("main").old_backups_now().unwrap().remove(0);
+    assert_eq!((o.only_there, o.deleted), (Some(2), 1));
+    let lost = [other.join("b.txt"), gone].map(|p| p.to_string_lossy().into_owned());
+    assert_eq!(o.examples, lost);
+    assert!(o.why.starts_with("1 file is only in it"), "{o:?}");
 }
 
 /// A folder inside another one on the list needs no line of its own, and a file that the person
@@ -717,8 +752,8 @@ async fn a_lost_record_and_a_missing_folder_remove_nothing() {
         let disk = mac.path("disk");
         let (key, _) = mac.two_folders(&disk).await;
         let dir = backup::backups_dir(&mac.home).join("main");
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(dir.join(format!("index.db{end}")));
+        for f in ["index.db", "index.db-wal", "index.db-shm", "index.copy"] {
+            let _ = std::fs::remove_file(dir.join(f));
         }
         std::fs::rename(&mac.docs, mac.path("away")).unwrap();
         if empty {

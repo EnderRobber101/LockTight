@@ -5,12 +5,10 @@
 //! It is written as `report (2).txt` instead, and the restore reports it.
 
 use crate::preflight::Rename;
+use crate::spelling::with_tail;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
-
-/// The longest name a Mac disk takes, in bytes.
-const MAX_NAME: usize = 255;
 
 pub struct RestoreNames {
     ignore_case: bool,
@@ -100,12 +98,7 @@ fn numbered(name: &str, i: usize) -> String {
         ),
         _ => (name.to_string(), String::new()),
     };
-    let tail = format!(" ({i}){ext}");
-    let mut stem = stem;
-    while !stem.is_empty() && stem.len() + tail.len() > MAX_NAME {
-        stem.pop();
-    }
-    format!("{stem}{tail}")
+    with_tail(&stem, &format!(" ({i}){ext}"))
 }
 
 #[cfg(test)]
@@ -162,6 +155,6 @@ mod tests {
         let long = format!("{}.txt", "x".repeat(251));
         let up = long.to_uppercase();
         let (got, _) = all(true, &[&long, &up]);
-        assert!(got[1].len() <= MAX_NAME && got[1].ends_with(" (2).TXT"));
+        assert!(!crate::spelling::too_long(&got[1]) && got[1].ends_with(" (2).TXT"));
     }
 }

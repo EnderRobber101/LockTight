@@ -6,6 +6,7 @@
 //! after a commit turned a staged item into a new catalog node, when the client keeps seeing the
 //! id it already knows (a per-session alias), so open files and Finder windows stay valid.
 
+use crate::cache::Kept;
 use crate::data::{PageId, Store};
 use crate::ino::{Ino, OVERLAY_BASE, ZIP_BASE};
 use crate::stage::{Gone, HELD_CONFLICT, HELD_PLACE, HELD_UPGRADE, Kind, LOST_SHORT, Overlay, Row};
@@ -16,6 +17,7 @@ use locktight_core::catalog::{Catalog, NodeRow, NodeType, ROOT_ID};
 use locktight_core::consts::is_macos_clutter;
 use locktight_core::crypto::{ct_eq, hmac_sha512, random_array};
 use locktight_core::reader::{ChunkRef, chunks_of};
+use locktight_core::spelling::{MAX_NAME, fold, same, with_tail};
 use locktight_core::{Error, Result};
 use nfsserve::nfs::{
     self, fattr3, fileid3, filename3, fsinfo3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfstime3,
@@ -37,7 +39,7 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Suffix of the virtual folder shown next to each `.zip` file.
 pub const ZIP_SUFFIX: &str = ".contents";
@@ -55,15 +57,20 @@ pub fn now() -> (i64, u32) {
     (d.as_secs() as i64, d.subsec_nanos())
 }
 
+/// The time that a file gets when it changes. The vault keeps whole seconds, so that is what the
+/// mount shows from the start: with more, an upload would change the time of a file that a program
+/// has open, and the program would think that somebody else had changed it.
+fn file_now() -> (i64, u32) {
+    (now().0, 0)
+}
+
 fn nfs_err(e: &Error) -> nfsstat3 {
     match e {
         Error::NotFound(_) => nfsstat3::NFS3ERR_NOENT,
         Error::Exists(_) => nfsstat3::NFS3ERR_EXIST,
         Error::Invalid(_) => nfsstat3::NFS3ERR_INVAL,
         Error::Io(e) => disk_status(e),
-        Error::Sql(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => {
-            nfsstat3::NFS3ERR_NOSPC
-        }
+        e if e.is_disk_full() => nfsstat3::NFS3ERR_NOSPC,
         _ => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -77,10 +84,27 @@ fn disk_status(e: &std::io::Error) -> nfsstat3 {
     }
 }
 
+/// Write a file or a folder to the disk. The disk may still have it in its own cache: recording it
+/// ([`Overlay::settled`]) empties that once for all of them.
+fn to_disk(f: &File) -> std::io::Result<()> {
+    // SAFETY: an open file.
+    match unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(f)) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 fn disk_err(what: &str, e: std::io::Error) -> nfsstat3 {
     tracing::warn!("{what}: {e}");
     disk_status(&e)
 }
+
+/// Folders within folders that can be made here. No path on macOS can have that many: it takes at
+/// most 1,024 bytes.
+const MAX_LEVELS: usize = 1000;
+/// More levels than this are a loop. A folder that is moved into another one can get deeper than
+/// [`MAX_LEVELS`].
+const LOOP: usize = 100_000;
 
 /// Free space on this Mac that copies into the mount never use. Changes wait here until they
 /// are uploaded, and the upload itself needs room to work. A Mac without free space also stops
@@ -243,6 +267,40 @@ pub struct State {
     /// Staged files with other contents than the vault's file in their place: the versions that
     /// were compared, so that a large file is read only once for it.
     differs: HashMap<u64, (u64, i64)>,
+    /// An upload that could not be noted when it ended.
+    pub unnoted: Option<Unnoted>,
+    /// In a step: what it changes, as it was before.
+    before: Option<Before>,
+}
+
+/// What an upload did, and the version of the vault that it made.
+pub struct Unnoted {
+    pub covered: Vec<crate::commit::Covered>,
+    pub cat: Catalog,
+    pub published: bool,
+}
+
+impl Unnoted {
+    pub fn new(covered: Vec<crate::commit::Covered>, cat: Catalog, published: bool) -> Unnoted {
+        Unnoted {
+            covered,
+            cat,
+            published,
+        }
+    }
+}
+
+/// See [`State::step`].
+struct Before {
+    /// Set when another one takes its place.
+    cat: Option<Catalog>,
+    n2i: HashMap<i64, u64>,
+    i2n: HashMap<u64, i64>,
+    was_known: HashMap<u64, u64>,
+    highest: i64,
+    dir_touched: HashMap<u64, (i64, u32)>,
+    epoch: (i64, u32),
+    differs: HashMap<u64, (u64, i64)>,
 }
 
 /// Something staged, and what the vault has in its place, which may be the very same thing.
@@ -278,7 +336,12 @@ impl Twin {
     }
 
     pub fn covered(&self) -> crate::commit::Covered {
-        (self.key, self.version, Some(self.path.clone()))
+        crate::commit::Covered {
+            key: self.key,
+            version: self.version,
+            write_no: None,
+            path: Some(self.path.clone()),
+        }
     }
 }
 
@@ -327,15 +390,65 @@ impl State {
             tags: RefCell::new(TagCache::default()),
             open_in: HashMap::new(),
             differs: HashMap::new(),
+            unnoted: None,
+            before: None,
         }
+    }
+
+    /// All that `f` changes, or nothing of it, here and on this Mac's disk. A full disk can end it
+    /// anywhere, and half of it would show items twice or not at all. It is for changes of many
+    /// things: everything is copied first.
+    pub fn step<T>(&mut self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        self.try_step(f).map_err(|(e, _)| e)
+    }
+
+    /// The same. If it fails and had put another catalog in place, that one comes back too.
+    pub fn try_step<T>(
+        &mut self,
+        f: impl FnOnce(&mut State) -> Result<T>,
+    ) -> std::result::Result<T, (Error, Option<Box<Catalog>>)> {
+        if self.ov.in_step() {
+            return f(self).map_err(|e| (e, None));
+        }
+        self.ov.begin_step().map_err(|e| (e, None))?;
+        self.before = Some(Before {
+            cat: None,
+            n2i: self.n2i.clone(),
+            i2n: self.i2n.clone(),
+            was_known: self.was_known.clone(),
+            highest: self.highest,
+            dir_touched: self.dir_touched.clone(),
+            epoch: self.epoch,
+            differs: self.differs.clone(),
+        });
+        let done = f(self);
+        let end = self.ov.end_step(done.is_ok());
+        let before = self.before.take();
+        let done = done.and_then(|v| end.map(|()| v));
+        let mut undone = None;
+        if done.is_err()
+            && let Some(b) = before
+        {
+            undone = (b.cat).map(|cat| Box::new(std::mem::replace(&mut self.cat, cat)));
+            (self.n2i, self.i2n, self.was_known) = (b.n2i, b.i2n, b.was_known);
+            (self.highest, self.dir_touched, self.epoch) = (b.highest, b.dir_touched, b.epoch);
+            self.differs = b.differs;
+            self.generation += 1;
+            self.chunks.clear();
+            self.tags = RefCell::default();
+        }
+        done.map_err(|e| (e, undone))
     }
 
     /// Store a row, with the identity of the catalog items it refers to.
     pub fn put(&mut self, r: Row) -> Result<u64> {
-        for k in [r.key, r.parent] {
-            self.note_uid(k)?;
-        }
-        self.ov.put(r)
+        let (key, parent) = (r.key, r.parent);
+        let known = [key, parent].into_iter().filter(|k| *k < OVERLAY_BASE);
+        let uids = known
+            .map(|k| Ok((k, self.cat.uid_of(k as i64)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.ov.replace(None, Some(r), &uids)?;
+        Ok(self.ov.get(key).map_or(0, |r| r.version))
     }
 
     /// Remember which item number `key` means now. Rows are brought in line with the catalog
@@ -579,13 +692,25 @@ impl State {
     ) -> Result<u64> {
         let mut r = MountFs::new_row(self, dir, name, Kind::File, 0o644)?;
         let data = attrs.to_apple_double();
-        self.ov.will_change(r.key)?;
-        std::fs::write(self.ov.data_path(r.key), &data)?;
         r.size = data.len() as u64;
         r.mtime = mtime;
         let key = r.key;
-        self.put(r)?;
+        self.put_file(r, &data)?;
         Ok(key)
+    }
+
+    /// Store the row of a new file with these contents. If that fails, nothing of it stays.
+    fn put_file(&mut self, r: Row, data: &[u8]) -> Result<()> {
+        let key = r.key;
+        let done = (|| {
+            self.ov.will_change(key)?;
+            std::fs::write(self.ov.data_path(key), data)?;
+            self.put(r)
+        })();
+        if done.is_err() {
+            self.ov.take_back(key);
+        }
+        done.map(drop)
     }
 
     /// Switch to the vault's current catalog, and let companion files follow it. Next comes
@@ -780,16 +905,120 @@ impl State {
         }
     }
 
+    /// The item `name` in folder `dir`. Programs may ask with another spelling than the one that a
+    /// folder shows: macOS takes the letters of a path apart (`é` as `e` and an accent). An item
+    /// with exactly this name comes first.
     pub fn lookup(&self, dir: u64, name: &str) -> Option<u64> {
         if let Some(r) = self.ov.live(dir, name) {
             return Some(r.key);
         }
-        let d = self.base_dir_of(dir)?;
-        let n = self.cat.child(d, name).ok().flatten()?;
-        if self.ov.get(n.node_id as u64).is_some() {
-            return None; // moved, renamed or deleted on the mount
+        let d = self.base_dir_of(dir);
+        if let Some(d) = d
+            && let Some(n) = self.cat.child(d, name).ok().flatten()
+            && self.shows(&n)
+        {
+            return Some(n.node_id as u64);
         }
-        Some(n.node_id as u64)
+        if name.is_ascii() {
+            return None;
+        }
+        if let Some(r) = self.ov.alike(dir, name).first() {
+            return Some(r.key);
+        }
+        let mut found = self.cat.alike(d?, name).ok()?.into_iter();
+        Some(found.find(|n| self.shows(n))?.node_id as u64)
+    }
+
+    /// Is the vault's item `n` to be seen at its place? Not if it was moved, renamed or deleted on
+    /// the mount, or if something new is there.
+    fn shows(&self, n: &NodeRow) -> bool {
+        self.ov.get(n.node_id as u64).is_none() && self.successor(n).is_none()
+    }
+
+    /// What is now, on the mount, in the place that item `n` has in the vault.
+    fn successor(&self, n: &NodeRow) -> Option<&Row> {
+        let dir = n.parent_id? as u64;
+        let other = |r: &&Row| r.key != n.node_id as u64;
+        if let Some(r) = self.ov.live(dir, &n.name) {
+            return Some(r).filter(other);
+        }
+        // With another spelling it is in the place of the one item that its name stands for.
+        let mut alike = self.ov.alike(dir, &n.name).into_iter().filter(other);
+        alike.find(|r| {
+            let there = self.cat.child_alike(dir as i64, &r.name).ok().flatten();
+            there.is_some_and(|t| t.node_id == n.node_id)
+        })
+    }
+
+    /// The name for something new in folder `dir`: spelled like what it takes the place of here or
+    /// in the vault, if that differs. Otherwise the vault would get two that look the same.
+    fn spelled(&self, dir: u64, name: String) -> String {
+        if name.is_ascii() {
+            return name;
+        }
+        if let Some(v) = self.lookup(dir, &name).and_then(|k| self.view(k)) {
+            return v.name().to_string();
+        }
+        let there = self
+            .vault_dir_of(dir)
+            .and_then(|d| self.cat.child_alike(d, &name).ok().flatten());
+        there.map_or(name, |n| n.name)
+    }
+
+    /// The item at a path.
+    pub fn find(&self, path: &str) -> Option<u64> {
+        let mut names = path.split('/').filter(|p| !p.is_empty());
+        names.try_fold(ROOT, |dir, name| self.lookup(dir, name))
+    }
+
+    /// Where something that is kept offline is now. The path comes first, because many programs
+    /// save a file by putting a new one in its place. An item that is not there was renamed.
+    fn find_kept(&self, path: &str, k: &Kept) -> Option<u64> {
+        if let Some(key) = self.find(path) {
+            return Some(key);
+        }
+        let node = |uid| Some(self.cat.node_by_uid(uid).ok()??.node_id as u64);
+        let new = k.new.map(|id| self.canon(id));
+        let found = [new, k.uid.and_then(node)];
+        (found.into_iter().flatten()).find(|key| self.path_of(*key).is_some())
+    }
+
+    /// What says which item `key` is when it gets another name. For one that is not in the vault
+    /// yet, that is also what it replaced, which is there again when the change is discarded.
+    fn kept(&self, key: u64) -> Kept {
+        let uid = |key: u64| self.cat.uid_of(key as i64).ok().flatten();
+        if key < OVERLAY_BASE {
+            return Kept {
+                uid: uid(key),
+                new: None,
+            };
+        }
+        let replaced = self.ov.get(key).and_then(|r| {
+            let here = |o: &&Row| o.deleted && o.parent == r.parent && same(&o.name, &r.name);
+            let gone = self.ov.rows().filter(|o| o.is_base()).find(here);
+            let there = || (self.cat.child_alike(self.base_dir_of(r.parent)?, &r.name)).ok()?;
+            gone.map(|o| o.key)
+                .or_else(|| Some(there()?.node_id as u64))
+        });
+        Kept {
+            uid: replaced.and_then(uid),
+            new: Some(self.present(key)),
+        }
+    }
+
+    /// The files at and below `key` that have their contents in the vault.
+    fn files_below(&self, key: u64) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            let Some(v) = self.view(k) else { continue };
+            match v.kind() {
+                Kind::Dir => stack.extend(self.children(k).iter().map(|c| c.key())),
+                Kind::File => out.extend(v.base_data()),
+                Kind::Symlink => {}
+            }
+        }
+        out
     }
 
     pub fn children(&self, dir: u64) -> Vec<View> {
@@ -801,10 +1030,7 @@ impl State {
             .collect();
         if let Some(d) = self.base_dir_of(dir) {
             for n in self.cat.children(d, false).unwrap_or_default() {
-                // Moved or deleted on the mount, or something new is in its place.
-                let hidden =
-                    self.ov.get(n.node_id as u64).is_some() || self.ov.live(dir, &n.name).is_some();
-                if !hidden {
+                if self.shows(&n) {
                     out.push(View::Base(n));
                 }
             }
@@ -816,7 +1042,7 @@ impl State {
     pub fn path_of(&self, key: u64) -> Option<String> {
         let mut parts = Vec::new();
         let mut k = key;
-        for _ in 0..4096 {
+        for _ in 0..LOOP {
             if k == ROOT {
                 parts.reverse();
                 return Some(format!("/{}", parts.join("/")));
@@ -828,10 +1054,16 @@ impl State {
         None
     }
 
+    /// How many folders there are around the items in folder `dir`.
+    fn depth(&self, dir: u64) -> usize {
+        let up = |k: &u64| self.view(*k).and_then(|v| v.parent());
+        std::iter::successors(Some(dir), up).take(LOOP).count()
+    }
+
     /// True if `key` or one of its parents has a macOS clutter name (never committed).
     pub fn local_only(&self, key: u64) -> bool {
         let mut k = key;
-        for _ in 0..4096 {
+        for _ in 0..LOOP {
             if k == ROOT {
                 return false;
             }
@@ -847,15 +1079,13 @@ impl State {
 
     /// Has something else taken the place that item `n` has in the vault?
     pub fn place_is_taken(&self, n: &NodeRow) -> bool {
-        n.parent_id
-            .and_then(|d| self.lookup(d as u64, &n.name))
-            .is_some_and(|k| k != n.node_id as u64)
+        self.successor(n).is_some()
     }
 
     /// Is `anc` the same as, or a parent of, `key`?
     fn is_within(&self, key: u64, anc: u64) -> bool {
         let mut k = key;
-        for _ in 0..4096 {
+        for _ in 0..LOOP {
             if k == anc {
                 return true;
             }
@@ -918,7 +1148,11 @@ impl State {
     /// folder's time so the client re-reads listings.
     pub fn set_catalog(&mut self, cat: Catalog, changed_remotely: bool) -> Result<()> {
         let old = std::mem::replace(&mut self.cat, cat);
-        self.renumber(&old)?;
+        let done = self.renumber(&old);
+        if let Some(b) = &mut self.before {
+            b.cat.get_or_insert(old);
+        }
+        done?;
         self.generation += 1;
         self.chunks.clear();
         let mut c = self.tags.borrow_mut();
@@ -1090,7 +1324,7 @@ impl State {
             d = r.parent;
         };
         for name in names.iter().rev() {
-            let n = self.cat.child(at, name).ok().flatten()?;
+            let n = self.cat.child_alike(at, name).ok().flatten()?;
             if !n.is_dir() || self.ov.get(n.node_id as u64).is_some() {
                 return None;
             }
@@ -1111,7 +1345,7 @@ impl State {
         let Some(d) = self.vault_dir_of(r.parent) else {
             return Ok(None);
         };
-        let n = self.cat.child(d, &r.name)?;
+        let n = self.cat.child_alike(d, &r.name)?;
         Ok(n.filter(|n| n.node_id as u64 != r.key))
     }
 
@@ -1269,7 +1503,7 @@ impl State {
         let mut n = 1;
         while self.lookup(ROOT, &free).is_some() {
             n += 1;
-            free = format!("{name} (conflict {n})");
+            free = with_tail(name, &format!(" (conflict {n})"));
         }
         free
     }
@@ -1280,7 +1514,7 @@ impl State {
             return false;
         }
         let mut k = key;
-        for _ in 0..4096 {
+        for _ in 0..LOOP {
             match self.view(k).and_then(|v| v.parent()) {
                 Some(p) if self.ov.incomplete().contains_key(&p) => return true,
                 Some(p) => k = p,
@@ -1394,7 +1628,7 @@ impl State {
     /// The live item in the vault that a new item has taken the place of.
     fn covered_item(&self, r: &Row) -> Option<u64> {
         let d = self.base_dir_of(r.parent)?;
-        let n = self.cat.child(d, &r.name).ok().flatten()?;
+        let n = self.cat.child_alike(d, &r.name).ok().flatten()?;
         let key = n.node_id as u64;
         self.ov.get(key).is_none().then_some(key)
     }
@@ -1420,7 +1654,7 @@ impl State {
         }
         if r.deleted {
             // Something new in its place is shown by itself.
-            let replaced = self.ov.live(r.parent, &r.name).is_some();
+            let replaced = self.ov.named(r.parent, &r.name).is_some();
             return (!replaced).then(|| {
                 format!(
                     "{} was not deleted from the vault. {OLD_VERSION}. Delete it again if you want it gone.",
@@ -1446,7 +1680,7 @@ impl State {
             return Ok(());
         };
         let name = format!("._{}", r.name);
-        let companion = self.ov.live(r.parent, &name).map(|c| c.key);
+        let companion = self.ov.named(r.parent, &name).map(|c| c.key);
         if let Some(c) = companion {
             return self.ov.set_tag_base(c, &Attrs::default());
         }
@@ -1461,6 +1695,28 @@ impl State {
 struct ZipEntryPos {
     data: u64,
 }
+
+/// Data that the shown file list names is gone from storage. Another Mac may have moved it since
+/// the last sync, so a newer list is looked for.
+#[derive(Default)]
+struct NewerList {
+    /// Whether anyone does that.
+    served: AtomicBool,
+    wanted: tokio::sync::Notify,
+    state: Mutex<Looking>,
+}
+
+#[derive(Default)]
+struct Looking {
+    /// It is looked for now, because of this list (its `generation`).
+    now: Option<u64>,
+    /// There was none newer than this one, and when that was found.
+    in_vain: Option<(u64, Instant)>,
+}
+
+/// How long the answer that there is no newer file list holds. A client waits up to 30 seconds
+/// before it asks again, and data that is lost must be an error then.
+const NO_NEWER_LIST: Duration = Duration::from_secs(60);
 
 pub struct MountFs {
     pub st: Mutex<State>,
@@ -1484,15 +1740,18 @@ pub struct MountFs {
     /// Taken before the state's lock, and never held across a wait.
     writes: RwLock<()>,
     prefetched: Mutex<(HashSet<i64>, HashSet<i64>)>,
-    /// A job runs that moves files to other blobs and deletes the old ones (Clean Up, repair).
-    /// The new places are known here when it ends.
-    pub moving_data: AtomicBool,
+    newer: NewerList,
     /// When a file was last refused for lack of room (0: not since there was room).
     refused_at: AtomicI64,
     /// Tests pretend this much is free (`u64::MAX`: ask the disk).
     pretend_free: AtomicU64,
     /// Which files are open for writing, if anything can say.
     writers: Mutex<Option<Probe>>,
+    /// Bringing the offline files up to date: the number of the newest call, and who does it now.
+    offline_calls: AtomicU64,
+    offline: tokio::sync::Mutex<()>,
+    /// Why they are not all on this Mac.
+    offline_problem: Mutex<Option<String>>,
 }
 
 impl MountFs {
@@ -1517,9 +1776,12 @@ impl MountFs {
             locks: Mutex::new(HashMap::new()),
             fds: Mutex::new(HashMap::new()),
             prefetched: Mutex::new((HashSet::new(), HashSet::new())),
-            moving_data: AtomicBool::new(false),
+            newer: NewerList::default(),
             refused_at: AtomicI64::new(0),
             pretend_free: AtomicU64::new(u64::MAX),
+            offline_calls: AtomicU64::new(0),
+            offline: tokio::sync::Mutex::new(()),
+            offline_problem: Mutex::new(None),
         }
     }
 
@@ -1595,6 +1857,20 @@ impl MountFs {
         self.mount_window.store(open, Ordering::SeqCst);
     }
 
+    /// Whether something failed while it changed what is in memory (see [`crate::mount::Mount::broken`]).
+    pub fn has_failed(&self) -> bool {
+        self.st.is_poisoned()
+            || self.zips.is_poisoned()
+            || self.zip_pos.is_poisoned()
+            || self.inflaters.is_poisoned()
+            || self.locks.is_poisoned()
+            || self.fds.is_poisoned()
+            || self.prefetched.is_poisoned()
+            || self.writers.is_poisoned()
+            || self.newer.state.is_poisoned()
+            || self.store.has_failed()
+    }
+
     fn lock_for(&self, k: u64) -> Arc<tokio::sync::Mutex<()>> {
         let mut l = self.locks.lock().unwrap();
         if l.len() > 4096 {
@@ -1638,9 +1914,6 @@ impl MountFs {
 
     fn name_of(f: &filename3) -> std::result::Result<String, nfsstat3> {
         let s = std::str::from_utf8(&f.0).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
-        if s.len() > 255 {
-            return Err(nfsstat3::NFS3ERR_NAMETOOLONG);
-        }
         if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\0') {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
@@ -1648,6 +1921,20 @@ impl MountFs {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
         Ok(s.to_string())
+    }
+
+    /// The name for something new in folder `dir`. It can be as long as on a Mac's disk, and that
+    /// of a companion file a little longer, so that every file can have one.
+    fn new_name(st: &State, dir: u64, f: &filename3) -> std::result::Result<String, nfsstat3> {
+        if st.depth(dir) >= MAX_LEVELS {
+            return Err(nfsstat3::NFS3ERR_NAMETOOLONG);
+        }
+        let name = st.spelled(dir, Self::name_of(f)?);
+        let of = companion_of(&name).unwrap_or(&name);
+        if of.len() > MAX_NAME && of.encode_utf16().count() > MAX_NAME {
+            return Err(nfsstat3::NFS3ERR_NAMETOOLONG);
+        }
+        Ok(name)
     }
 
     fn time(t: (i64, u32)) -> nfstime3 {
@@ -1667,7 +1954,7 @@ impl MountFs {
         let mtime = if kind == Kind::Dir {
             st.dir_mtime(v.key(), v.mtime())
         } else {
-            v.mtime()
+            (v.mtime().0, 0)
         };
         fattr3 {
             ftype: match kind {
@@ -1693,22 +1980,33 @@ impl MountFs {
 
     fn zip_attr(&self, node: i64, e: u32, idx: &ZipIndex) -> fattr3 {
         let n = &idx.nodes[e as usize];
-        let t = Self::time((n.mtime, 0));
+        let id = Ino::zip(node, e);
+        if n.dir {
+            return self.zip_dir_attr(id, n.mtime);
+        }
         fattr3 {
-            ftype: if n.dir {
-                ftype3::NF3DIR
-            } else {
-                ftype3::NF3REG
-            },
-            mode: if n.dir { 0o555 } else { 0o444 },
-            nlink: if n.dir { 2 } else { 1 },
+            ftype: ftype3::NF3REG,
+            mode: 0o444,
+            nlink: 1,
+            size: n.size,
+            used: n.csize,
+            ..self.zip_dir_attr(id, n.mtime)
+        }
+    }
+
+    fn zip_dir_attr(&self, id: fileid3, mtime: i64) -> fattr3 {
+        let t = Self::time((mtime, 0));
+        fattr3 {
+            ftype: ftype3::NF3DIR,
+            mode: 0o555,
+            nlink: 2,
             uid: self.uid,
             gid: self.gid,
-            size: if n.dir { 4096 } else { n.size },
-            used: n.csize,
+            size: 4096,
+            used: 0,
             rdev: specdata3::default(),
             fsid: self.fsid,
-            fileid: Ino::zip(node, e),
+            fileid: id,
             atime: t,
             mtime: t,
             ctime: t,
@@ -1717,14 +2015,53 @@ impl MountFs {
 
     // ------------------------------------------------------------------- base file reads
 
-    /// Why a catalog file could not be read, for the client. While its data is being moved, the
-    /// client asks again later.
+    /// Why a catalog file could not be read, for the client. If its data may be somewhere else,
+    /// the client asks again later.
     fn read_err(&self, what: &str, e: Error) -> nfsstat3 {
-        if matches!(e, Error::NotFound(_)) && self.moving_data.load(Ordering::SeqCst) {
-            tracing::info!("{what}: {e}; its data is being moved");
+        if matches!(e, Error::NotFound(_)) && self.may_have_moved() {
+            tracing::info!("{what}: {e}; looking for where it is now");
             return nfsstat3::NFS3ERR_JUKEBOX;
         }
         io_err(what, e)
+    }
+
+    /// Data is gone from storage. Whether that may be because another Mac has moved it since the
+    /// last sync. (What this Mac moves is shown at its new place before the old one goes.)
+    fn may_have_moved(&self) -> bool {
+        if !self.newer.served.load(Ordering::SeqCst) {
+            return false;
+        }
+        let shown = self.st.lock().unwrap().generation;
+        let mut l = self.newer.state.lock().unwrap();
+        if let Some((list, at)) = l.in_vain
+            && list == shown
+            && at.elapsed() < NO_NEWER_LIST
+        {
+            return false;
+        }
+        if l.now.is_none() {
+            l.now = Some(shown);
+            self.newer.wanted.notify_one();
+        }
+        true
+    }
+
+    /// From now on someone waits at [`Self::newer_list_wanted`].
+    pub fn newer_lists_are_looked_for(&self) {
+        self.newer.served.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until a newer file list is wanted. Whoever does this looks for it, shows it, and then
+    /// calls [`Self::looked_for_newer_list`].
+    pub async fn newer_list_wanted(&self) {
+        self.newer.wanted.notified().await;
+    }
+
+    pub fn looked_for_newer_list(&self) {
+        let shown = self.st.lock().unwrap().generation;
+        let mut l = self.newer.state.lock().unwrap();
+        let before = l.now.take();
+        l.in_vain = (before == Some(shown)).then(|| (shown, Instant::now()));
     }
 
     /// Read a catalog file's bytes.
@@ -1873,39 +2210,46 @@ impl MountFs {
             return Ok(()); // it changed during the download: the caller looks again
         }
         st.ov.will_change(key).map_err(|e| nfs_err(&e))?;
-        std::fs::rename(&tmp, &path).map_err(|e| disk_err("staging", e))?;
-        part.0 = None;
         let mut r = st.row_of(key).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+        std::fs::rename(&tmp, &path).map_err(|e| disk_err("staging", e))?;
         r.staged = true;
         r.size = size;
+        // Without its row it goes again.
+        part.0 = Some(path);
         st.put(r).map_err(|e| nfs_err(&e))?;
+        part.0 = None;
         Ok(())
     }
 
     // ------------------------------------------------------------------- zip folders
 
-    async fn zip_index(&self, node: i64) -> Arc<ZipIndex> {
+    /// The zip file `node` as long as it is in the vault.
+    fn zip_file(&self, node: i64) -> std::result::Result<NodeRow, nfsstat3> {
+        let st = self.st.lock().unwrap();
+        let n = st.cat.node(node).map_err(|e| nfs_err(&e))?;
+        n.ok_or(nfsstat3::NFS3ERR_STALE)
+    }
+
+    async fn zip_index(&self, node: i64) -> std::result::Result<Arc<ZipIndex>, nfsstat3> {
         if let Some(z) = self.zips.lock().unwrap().get(&node) {
-            return z.clone();
+            return Ok(z.clone());
         }
         let lock = self.lock_for(Ino::zip(node, 0));
         let _g = lock.lock().await;
         if let Some(z) = self.zips.lock().unwrap().get(&node) {
-            return z.clone();
+            return Ok(z.clone());
         }
-        let (size, mtime) = {
-            let st = self.st.lock().unwrap();
-            match st.cat.node(node) {
-                Ok(Some(n)) => (n.size_bytes, n.mtime),
-                _ => (0, 0),
-            }
-        };
-        let idx = match self.load_zip(node, size, mtime).await {
+        let NodeRow {
+            size_bytes, mtime, ..
+        } = self.zip_file(node)?;
+        let idx = match self.load_zip(node, size_bytes, mtime).await {
             Ok(i) => i,
-            Err(e) => {
+            Err(Error::Invalid(e)) => {
                 tracing::info!("zip node {node} is not browsable: {e}");
                 ZipIndex::empty(mtime)
             }
+            // It could not be read. That says nothing about what is in it.
+            Err(e) => return Err(self.read_err("open zip", e)),
         };
         let idx = Arc::new(idx);
         let mut z = self.zips.lock().unwrap();
@@ -1913,7 +2257,7 @@ impl MountFs {
             z.clear();
         }
         z.insert(node, idx.clone());
-        idx
+        Ok(idx)
     }
 
     async fn read_exact_node(&self, node: i64, off: u64, len: u64) -> Result<Vec<u8>> {
@@ -1978,7 +2322,7 @@ impl MountFs {
         off: u64,
         count: u32,
     ) -> std::result::Result<(Vec<u8>, bool), nfsstat3> {
-        let idx = self.zip_index(node).await;
+        let idx = self.zip_index(node).await?;
         let n = idx
             .nodes
             .get(e as usize)
@@ -2005,7 +2349,7 @@ impl MountFs {
                 let lfh = self
                     .read_exact_node(node, n.header_offset, 30)
                     .await
-                    .map_err(|e| io_err("zip", e))?;
+                    .map_err(|e| self.read_err("zip", e))?;
                 let d = n.header_offset + zip::data_offset(&lfh).map_err(|e| io_err("zip", e))?;
                 let mut zp = self.zip_pos.lock().unwrap();
                 if zp.len() > 4096 {
@@ -2019,7 +2363,7 @@ impl MountFs {
             let b = self
                 .read_exact_node(node, data + off, end - off)
                 .await
-                .map_err(|e| io_err("zip", e))?;
+                .map_err(|e| self.read_err("zip", e))?;
             return Ok((b, end >= n.size));
         }
         // Deflate: 1 MiB decoded pages, cached in RAM; decoding continues where it left off.
@@ -2035,7 +2379,7 @@ impl MountFs {
                 None => self
                     .inflate_to(node, e, &n, data, p)
                     .await
-                    .map_err(|e| io_err("zip", e))?,
+                    .map_err(|e| self.read_err("zip", e))?,
             };
             let ps = p * PS;
             let s = off.max(ps) - ps;
@@ -2112,7 +2456,10 @@ impl MountFs {
             kind,
             size: 0,
             mode,
-            mtime: now(),
+            mtime: match kind {
+                Kind::Dir => now(),
+                _ => file_now(),
+            },
             target: None,
             staged: kind == Kind::File,
             deleted: false,
@@ -2190,45 +2537,61 @@ impl MountFs {
             .map_err(|e| nfs_err(&e))
     }
 
-    /// Called with writes held and the state locked.
-    fn set_size(
-        &self,
-        st: &mut State,
-        r: &mut Row,
-        size: u64,
-    ) -> std::result::Result<(), nfsstat3> {
-        let incomplete = st.ov.unreadable(r.key).is_some();
-        if incomplete && size != 0 {
+    /// Store row `r` with another size, and make its contents that long. On a full disk neither may
+    /// be possible, and then everything is as it was. Called with writes held and the state locked.
+    fn set_size(&self, st: &mut State, mut r: Row, size: u64) -> std::result::Result<(), nfsstat3> {
+        let key = r.key;
+        let broken = st.ov.unreadable(key).is_some();
+        if broken && size != 0 {
             return Err(io_err("resize", "the staged file is incomplete"));
         }
-        if !r.staged && size != 0 {
-            // Uploaded in this very moment, so it is no longer staged: the client asks again.
-            return Err(nfsstat3::NFS3ERR_JUKEBOX);
+        // Emptied on purpose, usually by an app that writes the whole file again.
+        let new = !r.staged;
+        if new && size != 0 {
+            return Err(io_err("resize", "its contents are not staged"));
         }
-        st.ov.will_change(r.key).map_err(|e| nfs_err(&e))?;
-        if !r.staged || incomplete {
-            // Emptied on purpose, usually by an app that writes the whole file again.
-            self.drop_fd(r.key);
-            File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
-            r.staged = true;
-        } else {
-            if size < r.size {
-                // Said first, so that what is cut off here is not taken for a loss.
-                r.size = size;
-                st.put(r.clone()).map_err(|e| nfs_err(&e))?;
+        let path = st.ov.data_path(key);
+        let file = match new || broken {
+            true => None,
+            false => Some(self.fd(key)?),
+        };
+        st.ov.will_change(key).map_err(|e| nfs_err(&e))?;
+        let row = st.ov.get(key).cloned();
+        let held = st.ov.incomplete().get(&key).cloned();
+        let empty = || {
+            self.drop_fd(key);
+            File::create(&path)
+        };
+        (r.size, r.staged) = (size, true);
+        let done = (|| -> Result<()> {
+            if new {
+                empty()?;
             }
-            self.fd(r.key)?
-                .set_len(size)
-                .map_err(|e| disk_err("truncate", e))?;
+            // Said first, so that what is cut off here is not taken for a loss.
+            st.put(r)?;
+            if size == 0 {
+                // The app saves the whole file again, here and now. That says what is in it, but
+                // not that it may replace something in the vault.
+                st.ov.clear_incomplete(key)?;
+                st.check_conflict(key)?;
+            }
+            if broken {
+                empty()?;
+            }
+            if let Some(f) = file {
+                f.set_len(size)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = done {
+            tracing::warn!("resize a staged file: {e}");
+            if new {
+                self.drop_fd(key);
+                let _ = std::fs::remove_file(&path);
+            }
+            st.ov.put_back(key, row, held);
+            return Err(nfs_err(&e));
         }
-        if size == 0 {
-            // The app saves the whole file again, here and now. That says what is in it, but not
-            // that it may replace something in the vault.
-            st.ov.clear_incomplete(r.key).map_err(|e| nfs_err(&e))?;
-            st.check_conflict(r.key).map_err(|e| nfs_err(&e))?;
-        }
-        r.size = size;
-        r.mtime = now();
         Ok(())
     }
 
@@ -2241,19 +2604,19 @@ impl MountFs {
     ) -> std::result::Result<fileid3, nfsstat3> {
         let name = std::str::from_utf8(&filename.0).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
         if let Ino::Zip { node, entry } = Ino::from_u64(dirid) {
-            let idx = self.zip_index(node).await;
             if name == "." {
                 return Ok(dirid);
             }
+            if name == ".." && entry == 0 {
+                let st = self.st.lock().unwrap();
+                let p = st
+                    .view(node as u64)
+                    .and_then(|v| v.parent())
+                    .unwrap_or(ROOT);
+                return Ok(st.present(p));
+            }
+            let idx = self.zip_index(node).await?;
             if name == ".." {
-                if entry == 0 {
-                    let st = self.st.lock().unwrap();
-                    let p = st
-                        .view(node as u64)
-                        .and_then(|v| v.parent())
-                        .unwrap_or(ROOT);
-                    return Ok(st.present(p));
-                }
                 let p = idx
                     .nodes
                     .get(entry as usize)
@@ -2302,7 +2665,11 @@ impl MountFs {
 
     pub async fn op_getattr(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
         if let Ino::Zip { node, entry } = Ino::from_u64(id) {
-            let idx = self.zip_index(node).await;
+            // This is asked for every zip file in a folder that is listed: nothing is downloaded.
+            if entry == 0 {
+                return Ok(self.zip_dir_attr(id, self.zip_file(node)?.mtime));
+            }
+            let idx = self.zip_index(node).await?;
             if entry as usize >= idx.nodes.len() {
                 return Err(nfsstat3::NFS3ERR_STALE);
             }
@@ -2321,7 +2688,7 @@ impl MountFs {
     ) -> std::result::Result<ReadDirResult, nfsstat3> {
         let max = max.max(1);
         if let Ino::Zip { node, entry } = Ino::from_u64(dirid) {
-            let idx = self.zip_index(node).await;
+            let idx = self.zip_index(node).await?;
             let d = idx
                 .nodes
                 .get(entry as usize)
@@ -2356,22 +2723,11 @@ impl MountFs {
             if zips && let Some(node) = Self::zip_candidate(&st, v) {
                 let vname = format!("{}{ZIP_SUFFIX}", v.name());
                 if !names.contains(&vname) {
-                    let t = Self::time(v.mtime());
+                    let id = Ino::zip(node, 0);
                     all.push(DirEntry {
-                        fileid: Ino::zip(node, 0),
+                        fileid: id,
                         name: vname.into_bytes().into(),
-                        attr: fattr3 {
-                            ftype: ftype3::NF3DIR,
-                            mode: 0o555,
-                            nlink: 2,
-                            size: 4096,
-                            used: 0,
-                            fileid: Ino::zip(node, 0),
-                            atime: t,
-                            mtime: t,
-                            ctime: t,
-                            ..a
-                        },
+                        attr: self.zip_dir_attr(id, v.mtime().0),
                     });
                 }
             }
@@ -2511,11 +2867,16 @@ impl MountFs {
                     if !in_place {
                         self.check_room(data.len() as u64, m.len().max(end))?;
                     }
-                    f.write_all_at(data, offset)
-                        .map_err(|e| disk_err("write staged file", e))?;
+                    let done = f.write_all_at(data, offset);
                     let mut st = self.st.lock().unwrap();
-                    let size = st.ov.get(key).map(|r| r.size).unwrap_or(0).max(end);
-                    st.ov.touch(key, size, now());
+                    let was = st.ov.get(key).map_or(0, |r| r.size);
+                    if let Err(e) = done {
+                        // A part of it may be there. As on any disk, that is in the file then.
+                        let len = f.metadata().map_or(was, |m| m.len());
+                        st.ov.touch(key, was.max(len.min(end)), file_now());
+                        return Err(disk_err("write staged file", e));
+                    }
+                    st.ov.touch(key, was.max(end), file_now());
                     let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
                     return Ok(self.attr(&st, &v));
                 }
@@ -2545,6 +2906,26 @@ impl MountFs {
         }
     }
 
+    /// A file is about to get longer without a write. If the disk has no room for that, macOS can
+    /// never write what is not on it by then: every `fsync` of the file fails from there on.
+    fn before_growth(&self, id: fileid3) -> std::result::Result<(), nfsstat3> {
+        let at = {
+            let st = self.st.lock().unwrap();
+            let key = st.key(id)?;
+            if !st.ov.unsynced().contains(&key) {
+                return Ok(());
+            }
+            st.ov.data_path(key)
+        };
+        match File::open(at).and_then(|f| to_disk(&f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(disk_err("write a staged file", e))
+            }
+            // Or its upload ended in this very moment, and it is somewhere else now.
+            _ => Ok(()),
+        }
+    }
+
     /// Put the contents of these staged files, and their rows, on the disk for good.
     pub fn settle(&self, keys: &[u64]) -> Result<()> {
         let versions: Vec<(u64, u64)> = {
@@ -2558,22 +2939,12 @@ impl MountFs {
         if versions.is_empty() {
             return Ok(());
         }
-        let sync = |f: &File| -> std::io::Result<()> {
-            // To the disk; recording it (`settled`) then empties the disk's own cache once for
-            // all of them.
-            // SAFETY: an open file.
-            match unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(f)) } {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
-        };
         let mut done = Vec::with_capacity(versions.len());
+        let mut failed = None;
         for (key, version) in versions {
-            match File::open(self.data_dir.join(key.to_string())) {
-                Ok(f) => {
-                    sync(&f)?;
-                    done.push((key, version));
-                }
+            let at = self.data_dir.join(key.to_string());
+            match File::open(at).and_then(|f| to_disk(&f)) {
+                Ok(()) => done.push((key, version)),
                 // Removed or uploaded in this very moment. A file that is really missing keeps
                 // its mark, and is found before the next upload.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2581,13 +2952,18 @@ impl MountFs {
                         done.push((key, version));
                     }
                 }
-                Err(e) => return Err(e.into()),
+                // It keeps its mark too, and the others get there.
+                Err(e) => {
+                    tracing::warn!("a file from Finder cannot be written to the disk: {e}");
+                    failed.get_or_insert(e);
+                }
             }
         }
-        sync(&File::open(&self.data_dir)?)?;
+        to_disk(&File::open(&self.data_dir)?)?;
         // A write that is half-way has changed the file and not said so yet.
         let _still = self.hold_writes();
-        self.st.lock().unwrap().ov.settled(&done)
+        self.st.lock().unwrap().ov.settled(&done)?;
+        failed.map_or(Ok(()), |e| Err(e.into()))
     }
 
     /// Settle files nobody has written to since the last call (`last`: their versions then), so
@@ -2665,6 +3041,13 @@ impl MountFs {
         Ok(())
     }
 
+    /// See [`Overlay::keep_copy`]. Without a new copy, everything else goes on.
+    pub fn keep_copy(&self, now: bool) {
+        if let Err(e) = self.st.lock().unwrap().ov.keep_copy(now) {
+            tracing::warn!("no second copy of the list of Finder changes: {e}");
+        }
+    }
+
     /// Settle everything (before the mount ends).
     pub fn settle_all(&self) -> Result<()> {
         self.settle_these(|ov| ov.unsynced())
@@ -2684,38 +3067,62 @@ impl MountFs {
         self.settle(&keys)
     }
 
+    /// Whether a new size needs the contents that are only in the vault.
+    fn resized_from_vault(st: &State, id: u64, size: u64) -> std::result::Result<bool, nfsstat3> {
+        let v = st.view(st.key(id)?).ok_or(nfsstat3::NFS3ERR_STALE)?;
+        Ok(v.base_data().is_some() && size != 0 && size != v.size())
+    }
+
+    /// Get a file ready for another size: room on the disk, and its contents in the staging area.
+    async fn before_resize(&self, id: fileid3, size: u64) -> std::result::Result<(), nfsstat3> {
+        let (need, was) = {
+            let st = self.st.lock().unwrap();
+            let v = st.view(st.key(id)?).ok_or(nfsstat3::NFS3ERR_STALE)?;
+            match v.kind() {
+                Kind::Dir => return Err(nfsstat3::NFS3ERR_ISDIR),
+                Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
+                Kind::File => {}
+            }
+            (Self::resized_from_vault(&st, id, size)?, v.size())
+        };
+        if size > was {
+            self.check_room(size - was, size)?;
+        } else if size == 0 && was > 0 {
+            // Most apps that empty a file are about to write it again. Without room for that its
+            // contents would be lost.
+            self.check_room(1, 1)?;
+        }
+        if need {
+            self.materialize(id).await?;
+        }
+        if size > was {
+            self.before_growth(id)?;
+        }
+        Ok(())
+    }
+
     pub async fn op_setattr(
         &self,
         id: fileid3,
         sa: sattr3,
     ) -> std::result::Result<fattr3, nfsstat3> {
-        if let set_size3::size(sz) = sa.size {
-            let (need, grows) = {
-                let st = self.st.lock().unwrap();
-                let v = st.view(st.key(id)?).ok_or(nfsstat3::NFS3ERR_STALE)?;
-                match v.kind() {
-                    Kind::Dir => return Err(nfsstat3::NFS3ERR_ISDIR),
-                    Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
-                    Kind::File => {}
-                }
-                (
-                    v.base_data().is_some() && sz != 0 && sz != v.size(),
-                    sz.saturating_sub(v.size()),
-                )
+        let (_alone, mut st) = loop {
+            let set_size3::size(sz) = sa.size else {
+                break (None, self.st.lock().unwrap());
             };
-            if grows > 0 {
-                self.check_room(grows, sz)?;
+            self.before_resize(id, sz).await?;
+            let alone = self.hold_writes();
+            let st = self.st.lock().unwrap();
+            // Unless an upload has ended meanwhile, and its contents are in the vault again.
+            if !Self::resized_from_vault(&st, id, sz)? {
+                break (Some(alone), st);
             }
-            if need {
-                self.materialize(id).await?;
-            }
-        }
-        let _alone = matches!(sa.size, set_size3::size(_)).then(|| self.hold_writes());
-        let mut st = self.st.lock().unwrap();
+        };
         let key = st.key(id)?;
         let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         let mut r = st.row_of(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         let mut changed = false;
+        let mut resize = None;
         if let set_mode3::mode(m) = sa.mode
             && m & 0o7777 != v.mode()
         {
@@ -2725,25 +3132,33 @@ impl MountFs {
         if let set_size3::size(sz) = sa.size
             && (sz != r.size || st.ov.incomplete().contains_key(&key))
         {
-            self.set_size(&mut st, &mut r, sz)?;
-            changed = true;
+            r.mtime = file_now();
+            resize = Some(sz);
         }
         match sa.mtime {
             set_mtime::SET_TO_CLIENT_TIME(t) => {
-                let t = (t.seconds as i64, t.nseconds);
+                let t = match v.kind() {
+                    Kind::Dir => (t.seconds as i64, t.nseconds),
+                    _ => (t.seconds as i64, 0),
+                };
                 if t != r.mtime {
                     r.mtime = t;
                     changed = true;
                 }
             }
             set_mtime::SET_TO_SERVER_TIME => {
-                r.mtime = now();
+                r.mtime = match v.kind() {
+                    Kind::Dir => now(),
+                    _ => file_now(),
+                };
                 changed = true;
             }
             set_mtime::DONT_CHANGE => {}
         }
-        if changed {
-            st.put(r).map_err(|e| nfs_err(&e))?;
+        match resize {
+            Some(sz) => self.set_size(&mut st, r, sz)?,
+            None if changed => drop(st.put(r).map_err(|e| nfs_err(&e))?),
+            None => {}
         }
         let v = st.view(key).ok_or(nfsstat3::NFS3ERR_STALE)?;
         Ok(self.attr(&st, &v))
@@ -2755,11 +3170,11 @@ impl MountFs {
         filename: &filename3,
         sa: Option<sattr3>,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let name = Self::name_of(filename)?;
         let ino = {
             let mut st = self.st.lock().unwrap();
             let dir = st.key(dirid)?;
             Self::check_dir(&st, dir)?;
+            let name = Self::new_name(&st, dir, filename)?;
             match st.lookup(dir, &name) {
                 Some(_) if sa.is_none() => return Err(nfsstat3::NFS3ERR_EXIST),
                 Some(k) if st.view(k).map(|v| v.kind()) != Some(Kind::File) => {
@@ -2773,10 +3188,8 @@ impl MountFs {
                     };
                     let r = Self::new_row(&mut st, dir, &name, Kind::File, mode)
                         .map_err(|e| nfs_err(&e))?;
-                    st.ov.will_change(r.key).map_err(|e| nfs_err(&e))?;
-                    File::create(st.ov.data_path(r.key)).map_err(|e| disk_err("staging", e))?;
                     let k = r.key;
-                    st.put(r).map_err(|e| nfs_err(&e))?;
+                    st.put_file(r, &[]).map_err(|e| nfs_err(&e))?;
                     st.touch_dir(dir);
                     let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
                     let a = self.attr(&st, &v);
@@ -2794,14 +3207,23 @@ impl MountFs {
         dirid: fileid3,
         dirname: &filename3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let name = Self::name_of(dirname)?;
+        self.op_mkdir_with(dirid, dirname, 0o755).await
+    }
+
+    pub async fn op_mkdir_with(
+        &self,
+        dirid: fileid3,
+        dirname: &filename3,
+        mode: u32,
+    ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
         let mut st = self.st.lock().unwrap();
         let dir = st.key(dirid)?;
         Self::check_dir(&st, dir)?;
+        let name = Self::new_name(&st, dir, dirname)?;
         if st.lookup(dir, &name).is_some() {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
-        let r = Self::new_row(&mut st, dir, &name, Kind::Dir, 0o755).map_err(|e| nfs_err(&e))?;
+        let r = Self::new_row(&mut st, dir, &name, Kind::Dir, mode).map_err(|e| nfs_err(&e))?;
         let k = r.key;
         st.put(r).map_err(|e| nfs_err(&e))?;
         st.touch_dir(dir);
@@ -2816,11 +3238,11 @@ impl MountFs {
         linkname: &filename3,
         target: &nfspath3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let name = Self::name_of(linkname)?;
         let target = String::from_utf8(target.0.clone()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
         let mut st = self.st.lock().unwrap();
         let dir = st.key(dirid)?;
         Self::check_dir(&st, dir)?;
+        let name = Self::new_name(&st, dir, linkname)?;
         if st.lookup(dir, &name).is_some() {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
@@ -2871,17 +3293,18 @@ impl MountFs {
         to: &filename3,
     ) -> std::result::Result<(), nfsstat3> {
         let from = std::str::from_utf8(&from.0).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
-        let to_name = Self::name_of(to)?;
         let mut st = self.st.lock().unwrap();
         let fd = st.key(from_dirid)?;
         let td = st.key(to_dirid)?;
         Self::check_dir(&st, td)?;
+        let to_name = Self::new_name(&st, td, to)?;
         let src = st.lookup(fd, from).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         let sv = st.view(src).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         if sv.kind() == Kind::Dir && st.is_within(td, src) {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
         let mut gone = None;
+        let mut kept = Vec::new();
         if let Some(dst) = st.lookup(td, &to_name) {
             if dst == src {
                 return Ok(());
@@ -2893,6 +3316,8 @@ impl MountFs {
                 _ => {}
             }
             gone = Some(Self::giving_way(&st, dst)?);
+            kept = self.store.pages.pins().into_iter().collect();
+            kept.retain(|(p, k)| st.find_kept(p, k) == Some(dst));
         }
         // A held folder is not in the vault, so nothing that is can go into it.
         if st.is_held(td) && st.has_vault_items(src) {
@@ -2907,7 +3332,14 @@ impl MountFs {
             .map_err(|e| nfs_err(&e))?;
         st.touch_dir(fd);
         st.touch_dir(td);
-        st.check_conflict(src).map_err(|e| nfs_err(&e))
+        if !kept.is_empty() {
+            self.keep_instead(&st, src, kept);
+        }
+        // It is done. What it may replace is looked at again before every upload.
+        if let Err(e) = st.check_conflict(src) {
+            tracing::warn!("looking for a conflict after a move: {e}");
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------- staging & pins
@@ -2916,6 +3348,13 @@ impl MountFs {
     pub fn discard(&self, path: Option<&str>) -> Result<usize> {
         let _alone = self.hold_writes();
         let mut st = self.st.lock().unwrap();
+        let n = st.step(|st| Self::discard_from(st, path))?;
+        drop(st);
+        self.drop_all_fds();
+        Ok(n)
+    }
+
+    fn discard_from(st: &mut State, path: Option<&str>) -> Result<usize> {
         let below = |at: &str, p: &str| p == "/" || at == p || at.starts_with(&format!("{p}/"));
         let cleared: Vec<u64> = st
             .ov
@@ -2955,16 +3394,16 @@ impl MountFs {
             }
         };
         // What a discarded item had replaced comes back with it.
-        let places: HashSet<(u64, &str)> = keys
+        let places: HashSet<(u64, String)> = keys
             .iter()
             .filter_map(|k| st.ov.get(*k))
             .filter(|r| !r.deleted)
-            .map(|r| (r.parent, r.name.as_str()))
+            .map(|r| (r.parent, fold(&r.name)))
             .collect();
         let replaced: Vec<u64> = st
             .ov
             .rows()
-            .filter(|r| r.deleted && places.contains(&(r.parent, r.name.as_str())))
+            .filter(|r| r.deleted && places.contains(&(r.parent, fold(&r.name))))
             .map(|r| r.key)
             .filter(|k| !keys.contains(k))
             .collect();
@@ -2989,8 +3428,6 @@ impl MountFs {
         // Something else may have come to where an item goes back to.
         st.hold_conflicts()?;
         st.bump_epoch();
-        drop(st);
-        self.drop_all_fds();
         Ok(keys.len() + cleared.len())
     }
 
@@ -3000,16 +3437,26 @@ impl MountFs {
         let path = normalize(path);
         let _alone = self.hold_writes();
         let mut st = self.st.lock().unwrap();
+        let (key, size) = st.step(|st| Self::keep_from(st, &path))?;
+        drop(st);
+        self.drop_fd(key);
+        drop(_alone);
+        // The choice, and what it is about, survive whatever happens next.
+        self.settle(&[key])?;
+        Ok(size)
+    }
+
+    fn keep_from(st: &mut State, path: &str) -> Result<(u64, u64)> {
         let key = st
             .ov
             .incomplete()
             .keys()
             .copied()
-            .find(|k| st.path_of(*k).as_deref() == Some(path.as_str()))
+            .find(|k| st.path_of(*k).as_deref() == Some(path))
             .ok_or_else(|| Error::NotFound(format!("{path} is not held back")))?;
         let mut r = st
             .row_of(key)
-            .ok_or_else(|| Error::NotFound(path.clone()))?;
+            .ok_or_else(|| Error::NotFound(path.to_string()))?;
         if r.staged && r.kind == Kind::File {
             r.size = std::fs::symlink_metadata(st.ov.data_path(key))
                 .map_err(|_| {
@@ -3040,52 +3487,35 @@ impl MountFs {
         }
         st.check_conflict(key)?;
         st.bump_epoch();
-        drop(st);
-        self.drop_fd(key);
-        drop(_alone);
-        // The choice, and what it is about, survive whatever happens next.
-        self.settle(&[key])?;
-        Ok(size)
+        Ok((key, size))
     }
 
     /// Every catalog file at or below `path` in the mount's view.
     pub fn files_under(&self, path: &str) -> Result<Vec<i64>> {
         let st = self.st.lock().unwrap();
-        let mut key = 1u64;
-        for part in path.split('/').filter(|p| !p.is_empty()) {
-            key = st
-                .lookup(key, part)
-                .ok_or_else(|| Error::NotFound(path.to_string()))?;
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![key];
-        while let Some(k) = stack.pop() {
-            let Some(v) = st.view(k) else { continue };
-            match v.kind() {
-                Kind::Dir => stack.extend(st.children(k).iter().map(|c| c.key())),
-                Kind::File => {
-                    if let Some(n) = v.base_data() {
-                        out.push(n);
-                    }
-                }
-                Kind::Symlink => {}
-            }
-        }
-        Ok(out)
+        let key = st
+            .find(path)
+            .ok_or_else(|| Error::NotFound(path.to_string()))?;
+        Ok(st.files_below(key))
     }
 
-    pub fn pages_of(&self, nodes: &[i64]) -> Result<Vec<crate::data::PageId>> {
-        let mut pages = Vec::new();
-        let mut st = self.st.lock().unwrap();
-        for &n in nodes {
-            let c = st.chunks(n)?;
-            pages.extend(self.store.pages_of_file(&c));
+    /// The pages that hold these files. Small files share them, and each is given once.
+    pub fn pages_of(&self, nodes: &[i64]) -> Result<Vec<PageId>> {
+        let (mut pages, mut seen) = (Vec::new(), HashSet::new());
+        // A big folder takes a while. Finder can go on in between.
+        for some in nodes.chunks(256) {
+            let mut st = self.st.lock().unwrap();
+            for &n in some {
+                let c = st.chunks(n)?;
+                let of_file = self.store.pages_of_file(&c).into_iter();
+                pages.extend(of_file.filter(|p| seen.insert(*p)));
+            }
         }
         Ok(pages)
     }
 
     /// Keep `path` (a file or folder) on this Mac for offline use; downloads what is missing.
-    pub async fn pin(&self, path: &str) -> Result<serde_json::Value> {
+    pub async fn pin(self: &Arc<Self>, path: &str) -> Result<serde_json::Value> {
         let path = normalize(path);
         let nodes = self.files_under(&path)?;
         let pages = self.pages_of(&nodes)?;
@@ -3094,59 +3524,186 @@ impl MountFs {
         let missing = self.store.missing_pages(&pages).await?;
         self.store.check_room(&path, missing.len())?;
         let before = self.store.stats().bytes_downloaded;
-        self.store.pin_pages(&pages).await?;
-        self.store.pages.add_pin(&path);
+        let r = self.store.pin_pages(&pages, || true).await;
+        let downloaded = self.store.stats().bytes_downloaded - before;
+        let r = r.and_then(|()| {
+            let st = self.st.lock().unwrap();
+            let key = st.find(&path);
+            let kept = key.map(|k| st.kept(k)).unwrap_or_default();
+            self.store.pages.change_pins(|pins| {
+                // It may be there already, under an earlier name.
+                pins.retain(|p, k| key.is_none() || st.find_kept(p, k) != key);
+                pins.insert(path.clone(), kept);
+            })
+        });
+        // Mark it all, or on a failure nothing of it.
+        self.repin_background();
+        r?;
         Ok(serde_json::json!({
             "path": path,
             "files": nodes.len(),
             "pages": pages.len(),
-            "downloaded": self.store.stats().bytes_downloaded - before,
+            "downloaded": downloaded,
         }))
     }
 
-    pub async fn unpin(&self, path: &str) -> Result<serde_json::Value> {
+    pub async fn unpin(self: &Arc<Self>, path: &str) -> Result<serde_json::Value> {
         let path = normalize(path);
-        if !self.store.pages.remove_pin(&path) {
+        let mut found = false;
+        {
+            let st = self.st.lock().unwrap();
+            self.store.pages.change_pins(|pins| {
+                pins.retain(|p, k| {
+                    let now = st.find_kept(p, k).and_then(|k| st.path_of(k));
+                    let it = *p == path || now.is_some_and(|now| now == path);
+                    found |= it;
+                    !it
+                });
+            })?;
+        }
+        if !found {
             return Err(Error::NotFound(format!("{path} is not pinned")));
         }
-        let mut keep = HashSet::new();
-        for p in self.store.pages.pins() {
-            if let Ok(nodes) = self.files_under(&p) {
-                keep.extend(self.pages_of(&nodes)?);
-            }
-        }
-        let pc = self.store.pages.clone();
-        tokio::task::spawn_blocking(move || pc.set_pinned(&keep))
+        let me = self.clone();
+        let keep = tokio::task::spawn_blocking(move || me.pinned_pages())
             .await
             .map_err(|e| Error::Backend(e.to_string()))?;
+        // If that failed, it is done in the background.
+        if let Ok(keep) = keep {
+            self.store.set_pinned(keep).await?;
+        }
+        self.repin_background();
         Ok(serde_json::json!({ "path": path }))
     }
 
-    /// After the vault changed, make sure pinned folders' new files are downloaded too.
-    pub fn repin_background(&self) {
+    /// What the person keeps offline, by the names that it has now.
+    pub fn pins(&self) -> Vec<String> {
         let pins = self.store.pages.pins();
-        if pins.is_empty() {
-            return;
-        }
-        let mut pages = Vec::new();
-        for p in &pins {
-            if let Ok(nodes) = self.files_under(p)
-                && let Ok(pg) = self.pages_of(&nodes)
-            {
-                pages.extend(pg);
+        let st = self.st.lock().unwrap();
+        let now: BTreeSet<String> = pins
+            .into_iter()
+            .map(|(p, k)| {
+                let now = st.find_kept(&p, &k).and_then(|k| st.path_of(k));
+                now.unwrap_or(p)
+            })
+            .collect();
+        now.into_iter().collect()
+    }
+
+    /// The file `key` has taken the place of one that was kept offline as `kept`, as when a
+    /// program saves. Now it is kept.
+    fn keep_instead(&self, st: &State, key: u64, kept: Vec<(String, Kept)>) {
+        let Some(at) = st.path_of(key) else { return };
+        let r = self.store.pages.change_pins(|pins| {
+            let mut now = st.kept(key);
+            for (p, k) in kept {
+                pins.remove(&p);
+                now.uid = now.uid.or(k.uid);
             }
+            pins.insert(at, now);
+        });
+        if let Err(e) = r {
+            tracing::warn!("noting what is kept offline: {e}");
         }
-        let store = self.store.clone();
-        tokio::spawn(async move {
-            let missing = store.missing_pages(&pages).await.unwrap_or_default();
-            if let Err(e) = store.check_room("new files in pinned folders", missing.len()) {
-                tracing::warn!("not updating pinned files: {e}");
-                return;
-            }
-            if let Err(e) = store.pin_pages(&pages).await {
-                tracing::warn!("updating pinned files: {e}");
+    }
+
+    /// Note where everything that is kept offline is now, and which items these are. Not in the
+    /// middle of a save, when a file may have another name for a moment: when nothing has changed
+    /// for a while, at the start of an upload and after the vault changed.
+    pub fn settle_pins(&self) {
+        let st = self.st.lock().unwrap();
+        let r = self.store.pages.change_pins(|pins| {
+            for (p, k) in std::mem::take(pins) {
+                let key = st.find_kept(&p, &k);
+                let mut now = key.and_then(|key| Some((st.path_of(key)?, st.kept(key))));
+                if let Some((_, now)) = &mut now {
+                    now.uid = now.uid.or(k.uid);
+                }
+                let (p, k) = now.unwrap_or((p, k));
+                pins.insert(p, k);
             }
         });
+        if let Err(e) = r {
+            tracing::warn!("noting what is kept offline: {e}");
+        }
+    }
+
+    /// Every page of what is kept offline. The vault's version of a file that was changed or
+    /// deleted here belongs to it until the change is uploaded: it can still be discarded.
+    fn pinned_pages(&self) -> Result<HashSet<PageId>> {
+        let pins = self.store.pages.pins();
+        let mut files = BTreeSet::new();
+        for (p, k) in &pins {
+            let st = self.st.lock().unwrap();
+            if let Some(key) = st.find_kept(p, k) {
+                files.extend(st.files_below(key));
+            }
+            if !st.ov.is_empty() {
+                let by_uid = k.uid.and_then(|u| st.cat.node_by_uid(u).ok().flatten());
+                let there = st.cat.resolve(p).ok().flatten().or(by_uid);
+                if let Some(n) = there.filter(|n| n.deleted_at.is_none())
+                    && let Ok(l) = st.cat.subtree(n.node_id, false)
+                {
+                    let l = l.iter().filter(|(_, n)| n.node_type == NodeType::File);
+                    files.extend(l.map(|(_, n)| n.node_id));
+                }
+            }
+        }
+        let files: Vec<i64> = files.into_iter().collect();
+        Ok(self.pages_of(&files)?.into_iter().collect())
+    }
+
+    /// Once after the folder was opened: the cache may not be as its index says, and what is kept
+    /// offline may be missing pages. Takes a while for a big cache.
+    pub fn check_cache(&self) {
+        let r = self.pinned_pages();
+        if let Err(e) = r.and_then(|keep| self.store.pages.compare_with_files(&keep)) {
+            tracing::warn!("comparing the cache with its files: {e}");
+        }
+    }
+
+    /// After the vault changed, and when the folder was opened.
+    pub fn vault_changed(self: &Arc<Self>) {
+        self.settle_pins();
+        self.repin_background();
+    }
+
+    /// Keep exactly the data of what is kept offline, and download what is missing of it.
+    pub fn repin_background(self: &Arc<Self>) {
+        // The newest call takes over: the one before ends after the pages it downloads right now.
+        let call = self.offline_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let me = self.clone();
+        tokio::spawn(async move {
+            let newest = || me.offline_calls.load(Ordering::SeqCst) == call;
+            let _alone = me.offline.lock().await;
+            if !newest() {
+                return;
+            }
+            let r = me.repin(newest).await;
+            if let Err(e) = &r {
+                tracing::warn!("updating offline files: {e}");
+            }
+            *me.offline_problem.lock().unwrap() = r.err().map(|e| e.to_string());
+        });
+    }
+
+    async fn repin(self: &Arc<Self>, go_on: impl Fn() -> bool) -> Result<()> {
+        let me = self.clone();
+        // If that fails, what is kept stays as it is.
+        let keep = tokio::task::spawn_blocking(move || me.pinned_pages())
+            .await
+            .map_err(|e| Error::Backend(e.to_string()))??;
+        let missing = self.store.set_pinned(keep).await?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.store.check_room("all of it", missing.len())?;
+        self.store.pin_pages(&missing, go_on).await
+    }
+
+    /// Why what is kept offline is not all on this Mac, if it is not.
+    pub fn offline_problem(&self) -> Option<String> {
+        self.offline_problem.lock().unwrap().clone()
     }
 
     // ------------------------------------------------------------------- handles
@@ -3236,8 +3793,13 @@ impl NFSFileSystem for NfsFs {
         &self,
         dirid: fileid3,
         dirname: &filename3,
+        attr: &sattr3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        self.0.op_mkdir(dirid, dirname).await
+        let mode = match attr.mode {
+            set_mode3::mode(m) => m & 0o7777,
+            set_mode3::Void => 0o755,
+        };
+        self.0.op_mkdir_with(dirid, dirname, mode).await
     }
     async fn remove(
         &self,
@@ -3293,8 +3855,8 @@ impl NFSFileSystem for NfsFs {
             dtpref: 64 * 1024,
             maxfilesize: 1 << 50,
             time_delta: nfstime3 {
-                seconds: 0,
-                nseconds: 1,
+                seconds: 1,
+                nseconds: 0,
             },
             properties: nfs::FSF_SYMLINK | nfs::FSF_HOMOGENEOUS | nfs::FSF_CANSETTIME,
         })

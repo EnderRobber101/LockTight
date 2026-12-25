@@ -17,6 +17,7 @@ use locktight_mount::mount::{self, CommitReport, MountOptions, build_fs, commit_
 use nfsserve::nfs::{filename3, nfsstat3, sattr3, set_size3};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::NFSFileSystem;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -294,12 +295,11 @@ async fn a_write_is_only_called_stable_once_it_is_on_the_disk() {
     // Saving fails when the disk does, and is not reported as done.
     fs.op_write(id, 0, b"third").await.unwrap();
     let p = contents(&fs, "/f");
-    let away = p.with_extension("away");
-    std::fs::rename(&p, &away).unwrap();
-    std::fs::create_dir(&p).unwrap();
-    let _ = fs.op_commit(id).await;
-    std::fs::remove_dir(&p).unwrap();
-    std::fs::rename(&away, &p).unwrap();
+    let may = |mode| std::fs::set_permissions(&p, PermissionsExt::from_mode(mode)).unwrap();
+    may(0);
+    fs.op_commit(id).await.unwrap_err();
+    assert_eq!(marked(&fs), 1, "not on the disk yet");
+    may(0o600);
     fs.op_commit(id).await.unwrap();
     assert_eq!(marked(&fs), 0);
 }
@@ -353,14 +353,7 @@ async fn saves_during_uploads_are_never_lost() {
             let mut at = 0u64;
             for i in 0..400u32 {
                 let line = format!("line {i:05}\n");
-                loop {
-                    match fs.op_write(id, at, line.as_bytes()).await {
-                        Ok(_) => break,
-                        // "Ask again", as the Mac's NFS client does.
-                        Err(nfsstat3::NFS3ERR_JUKEBOX) => {}
-                        Err(e) => panic!("{e:?}"),
-                    }
-                }
+                fs.op_write(id, at, line.as_bytes()).await.unwrap();
                 at += line.len() as u64;
                 if i % 8 == 0 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -389,21 +382,9 @@ async fn saves_during_uploads_are_never_lost() {
     );
 }
 
-/// Ask again as long as the answer is "later", as the Mac's NFS client does.
-macro_rules! ask {
-    ($request:expr) => {
-        loop {
-            match $request.await {
-                Ok(x) => break x,
-                Err(nfsstat3::NFS3ERR_JUKEBOX) => {}
-                Err(e) => panic!("{}: {e:?}", stringify!($request)),
-            }
-        }
-    };
-}
-
 /// An upload gives a file another number inside LockTight. Whatever an app asks for in the
-/// moment that this happens must still reach the file.
+/// moment that this happens must still reach the file, and at once: a Mac that is told to ask
+/// again waits for some seconds first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_in_the_moment_an_upload_ends_reach_the_file() {
     let mut fx = Fx::new(&[("/replaced", b"in the vault")]).await;
@@ -430,14 +411,14 @@ async fn requests_in_the_moment_an_upload_ends_reach_the_file() {
         let write = |id: u64, at: u64, data: &'static [u8]| {
             let fs = fs.clone();
             tokio::spawn(async move {
-                ask!(fs.op_write(id, at, data));
+                fs.op_write(id, at, data).await.unwrap();
                 fs.op_commit(id).await.unwrap();
             })
         };
         let resize = {
             let fs = fs.clone();
             tokio::spawn(async move {
-                ask!(fs.op_setattr(cut, size(3)));
+                fs.op_setattr(cut, size(3)).await.unwrap();
             })
         };
         let w = vec![write(old, 6, b" again"), write(new, 5, b" too"), resize];
@@ -458,35 +439,6 @@ async fn requests_in_the_moment_an_upload_ends_reach_the_file() {
     assert_eq!(fx.vault_has("/cut").await.unwrap(), [0, 0, 0]);
 }
 
-/// Clean Up deletes the old copy of data that it moved before the mount knows the new place. An
-/// app that reads such a file is asked to wait, and is not told that the file is broken.
-#[tokio::test(flavor = "multi_thread")]
-async fn reading_a_file_that_is_being_moved_waits() {
-    // Too large and too random for the newest blob alone, which this Mac has a copy of.
-    let mut data = vec![0u8; 3 << 20];
-    locktight_core::crypto::fill_random(&mut data);
-    let mut fx = Fx::new(&[("/big", &data)]).await;
-    let fs = fx.open().await;
-    let id = ino(&fs, "/big").await.unwrap();
-    let blobs = fx.v.read_ctx(None).unwrap().blobs;
-    let sealed: Vec<_> = blobs.values().filter(|b| b.local.is_none()).collect();
-    assert!(!sealed.is_empty(), "nothing would be read from storage");
-    for b in &sealed {
-        fx.storage.delete(&b.drive_file_id).await.unwrap();
-    }
-    fs.moving_data
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let read = fs.op_read(id, 0, 3 << 20).await;
-    assert!(matches!(read, Err(nfsstat3::NFS3ERR_JUKEBOX)), "{read:?}");
-    let edit = fs.op_write(id, 0, b"x").await;
-    assert!(matches!(edit, Err(nfsstat3::NFS3ERR_JUKEBOX)));
-    // When nothing is being moved, the data is really missing, and that is said.
-    fs.moving_data
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let read = fs.op_read(id, 0, 3 << 20).await;
-    assert!(matches!(read, Err(nfsstat3::NFS3ERR_IO)), "{read:?}");
-}
-
 /// The same for everything else that Finder does, at any moment, one upload after the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn work_in_finder_goes_on_while_uploads_end() {
@@ -497,19 +449,23 @@ async fn work_in_finder_goes_on_while_uploads_end() {
         tokio::spawn(async move {
             for i in 0..60u32 {
                 let text = format!("contents {i}");
-                let dir = ask!(fs.op_mkdir(1, &n("folder"))).0;
-                let id = ask!(fs.op_create(dir, &n("a"), Some(size(0)))).0;
-                ask!(fs.op_write(id, 0, text.as_bytes()));
-                ask!(fs.op_commit(id));
-                assert_eq!(ask!(fs.op_read(id, 0, 100)).0, text.as_bytes());
-                ask!(fs.op_rename(dir, &n("a"), dir, &n("b")));
-                ask!(fs.op_setattr(id, size(8)));
-                assert_eq!(ask!(fs.op_read(id, 0, 100)).0, b"contents");
-                ask!(fs.op_write(id, 8, &text.as_bytes()[8..]));
-                ask!(fs.op_symlink(dir, &n("link"), &b"b".to_vec().into()));
-                ask!(fs.op_remove(dir, &n("link")));
-                ask!(fs.op_rename(1, &n("folder"), 1, &n(&format!("done {i}"))));
-                assert_eq!(ask!(fs.op_read(id, 0, 100)).0, text.as_bytes());
+                let dir = fs.op_mkdir(1, &n("folder")).await.unwrap().0;
+                let id = fs.op_create(dir, &n("a"), Some(size(0))).await.unwrap().0;
+                fs.op_write(id, 0, text.as_bytes()).await.unwrap();
+                fs.op_commit(id).await.unwrap();
+                assert_eq!(fs.op_read(id, 0, 100).await.unwrap().0, text.as_bytes());
+                fs.op_rename(dir, &n("a"), dir, &n("b")).await.unwrap();
+                fs.op_setattr(id, size(8)).await.unwrap();
+                assert_eq!(fs.op_read(id, 0, 100).await.unwrap().0, b"contents");
+                fs.op_write(id, 8, &text.as_bytes()[8..]).await.unwrap();
+                fs.op_symlink(dir, &n("link"), &b"b".to_vec().into())
+                    .await
+                    .unwrap();
+                fs.op_remove(dir, &n("link")).await.unwrap();
+                fs.op_rename(1, &n("folder"), 1, &n(&format!("done {i}")))
+                    .await
+                    .unwrap();
+                assert_eq!(fs.op_read(id, 0, 100).await.unwrap().0, text.as_bytes());
             }
         })
     };
@@ -602,11 +558,8 @@ async fn a_reused_number_never_leads_an_edit_to_another_item() {
     ])
     .await
     .unwrap();
-    for (_, k) in fx.v.catalog().subtree(1, true).unwrap() {
-        if k.deleted_at.is_some() {
-            fx.v.catalog().purge_node(k.node_id).unwrap();
-        }
-    }
+    let plan = fx.v.plan_gc(None).await.unwrap();
+    fx.v.execute_gc(plan).await.unwrap();
     let mut taken = Vec::new();
     for i in 0..8 {
         let path = format!("/other{i}");

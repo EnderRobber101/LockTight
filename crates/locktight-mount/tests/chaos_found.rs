@@ -263,6 +263,63 @@ fn nothing_is_held(fs: &MountFs) {
     assert_eq!(fs.st.lock().unwrap().ov.notes(), [""; 0]);
 }
 
+/// Another Mac uses a name that was given to something new here too, in its other spelling (`é` as
+/// one letter, or as `e` and an accent). For both Macs that is the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_another_mac_spells_in_another_way() {
+    let (one, two) = ("caf\u{e9}", "cafe\u{301}");
+    for (here, there) in [(one, two), (two, one)] {
+        let mut fx = Fx::new(&[("/x", b"x")]).await;
+        let fs = fx.open().await;
+        save(&fs, "/", here, b"here").await;
+        fs.op_mkdir(1, &n(&format!("{here} 2"))).await.unwrap();
+        save(&fs, &format!("/{here} 2"), "a", b"a").await;
+        save(&fs, &format!("/{here} 2"), "both", b"here").await;
+        fx.elsewhere(&format!("/{there}"), b"there").await;
+        fx.elsewhere(&format!("/{there} 2/b"), b"b").await;
+        fx.elsewhere(&format!("/{there} 2/both"), b"there").await;
+        let t = fx.v.plan_takeover().await.unwrap();
+        fx.v.take_over_writer(t.token, true).await.unwrap();
+        refresh(&mut fx.v, &fs, true).await.unwrap();
+
+        // Nothing is replaced, and nothing is there twice.
+        for by_hand in [false, true] {
+            fx.commit(&fs, by_hand).await.unwrap();
+            assert_eq!(fx.has(&format!("/{here}")).await.unwrap(), b"there");
+            assert_eq!(fx.has(&format!("/{here} 2/both")).await.unwrap(), b"there");
+            assert_eq!(fx.has(&format!("/{here} 2/a")).await.unwrap(), b"a");
+            assert_eq!(fx.v.catalog().subtree(1, false).unwrap().len(), 7);
+        }
+        let p = preview(&fs).unwrap();
+        assert_eq!(p.changes.incomplete.len(), 2, "{:?}", p.changes.incomplete);
+        // In Finder there is one of each: this Mac's, until the person decides.
+        for name in [here, there] {
+            assert_eq!(read(&fs, &format!("/{name}")).await.unwrap(), b"here");
+            assert_eq!(
+                read(&fs, &format!("/{name} 2/both")).await.unwrap(),
+                b"here"
+            );
+            assert_eq!(read(&fs, &format!("/{name} 2/b")).await.unwrap(), b"b");
+        }
+        assert_eq!(fs.op_readdir(1, 0, 100).await.unwrap().entries.len(), 3);
+
+        let held: Vec<String> = p
+            .changes
+            .incomplete
+            .iter()
+            .map(|h| h.path.clone())
+            .collect();
+        for path in &held {
+            fs.keep_incomplete(path).unwrap();
+        }
+        fx.commit(&fs, true).await.unwrap();
+        nothing_is_held(&fs);
+        assert_eq!(fx.has(&format!("/{there}")).await.unwrap(), b"here");
+        assert_eq!(fx.has(&format!("/{there} 2/both")).await.unwrap(), b"here");
+        assert_eq!(fx.v.catalog().subtree(1, false).unwrap().len(), 7);
+    }
+}
+
 /// An upload is cut off just before storage has the new version. What the person does with those
 /// files before it is resumed is about those very files: an edit is no conflict, a file that was
 /// moved is not there twice, and a deleted one does not come back.
@@ -455,6 +512,75 @@ async fn a_file_saved_during_an_upload_counts_as_saved() {
     let held: Vec<&str> = held.iter().map(|h| h.path.as_str()).collect();
     assert_eq!(held, ["/b.txt"]);
     assert_eq!(read(&fs, "/a.txt").await.unwrap(), b"second");
+}
+
+/// A file got another name, place or date while it was uploaded. The vault has its contents then,
+/// so they are not sent a second time. Those of a file that was written to are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_renamed_during_an_upload_is_sent_once() {
+    let mut fx = Fx::new(&[("/stored.txt", b"stored"), ("/dir/x.txt", b"x")]).await;
+    let fs = fx.open().await;
+    let names = ["renamed", "moved", "dated", "written", "both", "same"];
+    for name in names {
+        save(&fs, "/", name, b"first").await;
+    }
+    save(&fs, "/", "stored.txt", b"edited").await;
+    let p = preview(&fs).unwrap();
+    // The upload runs, and the person goes on.
+    let dir = ino(&fs, "/dir").await.unwrap();
+    for (from, to, name) in [
+        ("renamed", 1, "renamed 2"),
+        ("moved", dir, "moved"),
+        ("both", 1, "both 2"),
+        ("stored.txt", 1, "stored 2.txt"),
+    ] {
+        fs.op_rename(1, &n(from), to, &n(name)).await.unwrap();
+    }
+    let dated = ino(&fs, "/dated").await.unwrap();
+    let mode = nfsserve::nfs::sattr3 {
+        mode: nfsserve::nfs::set_mode3::mode(0o600),
+        ..Default::default()
+    };
+    fs.op_setattr(dated, mode).await.unwrap();
+    save(&fs, "/", "written", b"other").await;
+    let both = ino(&fs, "/both 2").await.unwrap();
+    fs.op_write(both, 0, b"other").await.unwrap();
+    fs.op_commit(both).await.unwrap();
+    for name in names {
+        fx.put(&format!("/{name}"), b"first").await;
+    }
+    fx.put("/stored.txt", b"edited").await;
+    let cat = fx.v.catalog_copy().unwrap();
+    locktight_mount::commit::finish(&mut fs.st.lock().unwrap(), &p.covered, cat, true).unwrap();
+    refresh(&mut fx.v, &fs, false).await.unwrap();
+
+    let want: [(&str, &[u8]); 7] = [
+        ("/renamed 2", b"first"),
+        ("/dir/moved", b"first"),
+        ("/dated", b"first"),
+        ("/written", b"other"),
+        ("/both 2", b"other"),
+        ("/same", b"first"),
+        ("/stored 2.txt", b"edited"),
+    ];
+    let c = preview(&fs).unwrap().changes;
+    let mut sent: Vec<&str> = c.overwritten.iter().map(|o| o.path.as_str()).collect();
+    sent.sort();
+    assert_eq!(sent, ["/both 2", "/written"], "{c:?}");
+    assert_eq!((c.renamed.len(), c.added.len()), (4, 0), "{c:?}");
+    for again in [false, true] {
+        for (path, data) in want {
+            assert_eq!(read(&fs, path).await.unwrap(), data, "{path}");
+        }
+        if !again {
+            fx.commit(&fs, true).await.unwrap();
+        }
+    }
+    for (path, data) in want {
+        assert_eq!(fx.has(path).await.unwrap(), data, "{path}");
+    }
+    assert_eq!(ino(&fs, "/dated").await.unwrap(), dated);
+    assert!(preview(&fs).unwrap().is_empty());
 }
 
 /// A stored folder was moved to where a stored file was, and a new folder got its old name. A file

@@ -9,6 +9,9 @@ use futures::future::LocalBoxFuture;
 use locktight_core::vault::Vault;
 use locktight_core::{Error, Result};
 
+/// What people read when the program itself failed. The process ends then ([`crate::mount::Mount::broken`]).
+pub const FAILED_INSIDE: &str = "LockTight had an internal error, so it closed the vault";
+
 type Job = Box<dyn for<'a> FnOnce(&'a mut Vault) -> LocalBoxFuture<'a, ()> + Send>;
 
 pub struct VaultActor {
@@ -18,6 +21,8 @@ pub struct VaultActor {
 impl VaultActor {
     /// `speed`: the internet speed mode. Before each job its upload and download limits are
     /// copied into the vault's settings, so uploads, restores and checks follow the mode.
+    ///
+    /// Any job can have changed what the vault holds, or fetched what another Mac uploaded.
     pub fn spawn(
         mut vault: Vault,
         speed: std::sync::Arc<crate::speed::SpeedCell>,
@@ -36,10 +41,16 @@ impl VaultActor {
                         vault.settings.upload_concurrency = s.uploads();
                         vault.settings.download_concurrency = s.downloads();
                         job(&mut vault).await;
+                        vault.show_change().await;
                     }
                 });
             })?;
         Ok(VaultActor { tx })
+    }
+
+    /// Whether the thread is gone, because a job failed inside.
+    pub fn has_stopped(&self) -> bool {
+        self.tx.is_closed()
     }
 
     /// Run `f` with the vault and return its result.
@@ -57,8 +68,8 @@ impl VaultActor {
         });
         self.tx
             .send(job)
-            .map_err(|_| Error::Backend("the vault thread has stopped".into()))?;
+            .map_err(|_| Error::Backend(FAILED_INSIDE.into()))?;
         orx.await
-            .map_err(|_| Error::Backend("the vault thread dropped a job".into()))?
+            .map_err(|_| Error::Backend(FAILED_INSIDE.into()))?
     }
 }

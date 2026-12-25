@@ -5,7 +5,9 @@
 //! catalog commit that switches to the new objects, then delete what the commit made obsolete
 //! (queued in `pending_deletes`, removed once the snapshot is on the backend).
 
-use crate::backend::{ObjectInfo, ObjectSource, retry, send_object};
+use crate::backend::{
+    NewObject, ObjectInfo, ObjectSource, read_around, read_if_good, retry, send_object,
+};
 use crate::catalog::*;
 use crate::error::{Error, Result};
 use crate::format::{BlobHeader, decrypt_frames};
@@ -16,7 +18,7 @@ use crate::vault::Vault;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
@@ -79,6 +81,40 @@ impl ParityRemovalCost {
 /// A stripe member leaving the vault: (blob id, position).
 type Leaving = ([u8; 16], usize);
 
+/// Damage that is known. See [`Vault::damage_known`].
+#[derive(Default)]
+pub(crate) struct Known {
+    blobs: HashSet<[u8; 16]>,
+    /// Those with damaged parity.
+    stripes: HashSet<i64>,
+}
+
+impl Known {
+    /// Whether `leaving` cannot be folded out of the stripe's parity, because one of them or the
+    /// parity is damaged.
+    fn spoils(&self, stripe_id: i64, leaving: &[Leaving]) -> bool {
+        self.stripes.contains(&stripe_id) || leaving.iter().any(|(b, _)| self.blobs.contains(b))
+    }
+
+    /// The members that have to leave the stripe together with `leaving`: new parity cannot be
+    /// made from them.
+    pub(crate) fn leaving_with(
+        &self,
+        v: &Vault,
+        stripe_id: i64,
+        leaving: &[Leaving],
+    ) -> Result<Vec<Leaving>> {
+        if !self.spoils(stripe_id, leaving) {
+            return Ok(Vec::new());
+        }
+        let all = v.catalog.stripe_members(stripe_id)?.into_iter();
+        Ok(all
+            .map(|(pos, b)| (b, pos))
+            .filter(|(b, _)| self.blobs.contains(b) && !leaving.iter().any(|(l, _)| l == b))
+            .collect())
+    }
+}
+
 /// Parity coverage of the vault (for `status`).
 #[derive(Clone, Debug, Default)]
 pub struct ParityStatus {
@@ -90,23 +126,26 @@ pub struct ParityStatus {
     pub unprotected_sealed: u64,
 }
 
-/// A parity file on this Mac, masked and hashed as it is uploaded.
-struct ParityFile {
-    file: std::fs::File,
-    key: crate::crypto::SecretKey32,
+/// A blob or parity file on this Mac, masked and hashed as it is uploaded.
+pub(crate) struct ObjectFile {
+    pub file: std::fs::File,
+    /// Parity is only stored masked.
+    pub mask: Option<crate::crypto::SecretKey32>,
     /// Of the bytes as they are stored.
-    sha512: Sha512,
+    pub sha512: Sha512,
 }
 
 #[async_trait::async_trait]
-impl ObjectSource for ParityFile {
+impl ObjectSource for ObjectFile {
     async fn read(&mut self, offset: u64, n: usize) -> Result<Bytes> {
         if offset == 0 {
             self.sha512 = Sha512::new();
         }
         let mut buf = vec![0u8; n];
         self.file.read_exact_at(&mut buf, offset)?;
-        mask_xor(&self.key, offset, &mut buf);
+        if let Some(key) = &self.mask {
+            mask_xor(key, offset, &mut buf);
+        }
         self.sha512.update(&buf);
         Ok(Bytes::from(buf))
     }
@@ -136,6 +175,7 @@ impl Vault {
     }
 
     pub fn parity_status(&self) -> Result<ParityStatus> {
+        let _one_moment = self.catalog.one_moment()?;
         let (k, m) = self.catalog.parity_params()?;
         let stripes = self.catalog.stripes()?;
         let mut protected = 0;
@@ -174,7 +214,11 @@ impl Vault {
                 return Ok(None);
             }
         }
-        let hashes: Vec<String> = files.sha512s()?.iter().map(hex::encode).collect();
+        // One that cannot be read is as good as none.
+        let Ok(sums) = files.sha512s() else {
+            return Ok(None);
+        };
+        let hashes: Vec<String> = sums.iter().map(hex::encode).collect();
         Ok((hashes == c.sha512).then_some(files))
     }
 
@@ -257,13 +301,15 @@ impl Vault {
         let mut off = 0u64;
         while off < size {
             let len = slice.min(size - off);
-            let data = retry(&self.settings.retry, "download parity", || {
-                self.backend.read_range(&row.drive_file_id, off, len)
-            })
+            let (data, _) = read_around(
+                &self.backend,
+                &self.settings.retry,
+                "download parity",
+                &row.drive_file_id,
+                (off, len),
+                len as usize,
+            )
             .await?;
-            if data.len() as u64 != len {
-                return Err(Error::Integrity("parity object is truncated".into()));
-            }
             h.update(&data);
             let mut buf = data.to_vec();
             mask_xor(&key, off, &mut buf);
@@ -332,14 +378,23 @@ impl Vault {
         mut f: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let g = self.geometry;
-        let header = retry(&self.settings.retry, "download blob", || {
-            self.backend
-                .read_range(drive_file_id, 0, crate::consts::BLOB_HEADER_LEN as u64)
-        })
-        .await?;
-        let h = BlobHeader::decode(&self.keys, &header)?;
-        if h.blob_id != *blob_id {
-            return Err(Error::Integrity("blob header names another blob".into()));
+        let damaged = || {
+            Error::Integrity(format!(
+                "blob {} is damaged or gone; run `locktight check` and `locktight repair`",
+                crate::format::blob_name(blob_id)
+            ))
+        };
+        let read = async |span| {
+            let policy = &self.settings.retry;
+            read_if_good(&self.backend, policy, "download blob", drive_file_id, span)
+                .await?
+                .map_err(|_| damaged())
+        };
+        let header = read((0, crate::consts::BLOB_HEADER_LEN as u64)).await?;
+        match BlobHeader::decode(&self.keys, &header) {
+            Ok(h) if h.blob_id == *blob_id => {}
+            Err(e @ Error::NewerVersion(_)) => return Err(e),
+            _ => return Err(damaged()),
         }
         f(0, &header)?;
         let per = (self.settings.slice_size / crate::consts::FRAME_CIPHERTEXT).max(1) as u64;
@@ -348,25 +403,14 @@ impl Vault {
         while first < n {
             let last = (first + per).min(n);
             let (off, len) = g.ct_span(first, last);
-            let ct = retry(&self.settings.retry, "download blob", || {
-                self.backend.read_range(drive_file_id, off, len)
-            })
-            .await?;
-            if ct.len() as u64 != len {
-                return Err(Error::Integrity("blob is truncated".into()));
-            }
+            let ct = read((off, len)).await?;
             let keys = self.keys.clone();
             let bid = *blob_id;
             let ct2 = ct.clone();
             tokio::task::spawn_blocking(move || decrypt_frames(&keys, g, &bid, first, &ct2))
                 .await
                 .map_err(|e| Error::Backend(e.to_string()))?
-                .map_err(|_| {
-                    Error::Integrity(format!(
-                        "blob {} is damaged; run `locktight check` and `locktight repair`",
-                        crate::format::blob_name(blob_id)
-                    ))
-                })?;
+                .map_err(|_| damaged())?;
             crate::progress::Progress::add(&self.progress.bytes_downloaded, len);
             f(off, &ct)?;
             first = last;
@@ -379,10 +423,18 @@ impl Vault {
     pub(crate) fn parity_removal_cost(&self, blobs: &[[u8; 16]]) -> Result<ParityRemovalCost> {
         let mut cost = ParityRemovalCost::default();
         let size = self.geometry.blob_size;
+        let known = self.damage_known()?;
         for (stripe_id, leaving) in self.group_by_stripe(blobs)? {
             let st = self.catalog.stripe(stripe_id)?.unwrap();
             let members = self.catalog.stripe_members(stripe_id)?;
-            if leaving.len() == members.len() {
+            let more = known.leaving_with(self, stripe_id, &leaving)?.len();
+            if known.spoils(stripe_id, &leaving) && leaving.len() + more < members.len() {
+                cost.stripes_updated += 1;
+                cost.download_bytes += (members.len() - leaving.len() - more) as u64 * size;
+                cost.upload_bytes += st.m as u64 * size;
+                continue;
+            }
+            if leaving.len() + more == members.len() {
                 cost.stripes_dropped += 1;
                 cost.freed_bytes += st.m as u64 * size;
                 continue;
@@ -395,6 +447,18 @@ impl Vault {
             cost.upload_bytes += st.m as u64 * size;
         }
         Ok(cost)
+    }
+
+    /// What the last check found damaged or gone, and no repair has fixed.
+    pub(crate) fn damage_known(&self) -> Result<Known> {
+        let Some(r) = self.last_check_report() else {
+            return Ok(Known::default());
+        };
+        let id = |d: &crate::check::BlobDamage| hex::decode(&d.blob).ok()?.try_into().ok();
+        Ok(Known {
+            blobs: r.damaged_blobs.iter().filter_map(id).collect(),
+            stripes: r.damaged_parity.iter().map(|d| d.stripe_id).collect(),
+        })
     }
 
     pub(crate) fn group_by_stripe(
@@ -414,13 +478,19 @@ impl Vault {
     /// downloaded in full and checked frame by frame first, so damaged bytes never reach parity.
     /// A stripe that loses every member is simply dropped (no download), unless blobs of this
     /// same transaction have joined it: then it stays, with those alone.
+    ///
+    /// What is known to be damaged cannot be folded out. Then the parity is made again from the
+    /// blobs that stay, which are downloaded for it. One of these that is damaged as well leaves
+    /// the stripe, too: repacking puts what is good in it into a new blob that has parity.
     pub(crate) async fn unfold_members(
         &mut self,
         txn: &mut ParityTxn,
         blobs: &[[u8; 16]],
     ) -> Result<()> {
-        for (stripe_id, leaving) in self.group_by_stripe(blobs)? {
+        let known = self.damage_known()?;
+        for (stripe_id, mut leaving) in self.group_by_stripe(blobs)? {
             let members = self.catalog.stripe_members(stripe_id)?;
+            leaving.extend(known.leaving_with(self, stripe_id, &leaving)?);
             if leaving.len() == members.len() {
                 let key = StripeKey::Existing(stripe_id);
                 let Some(s) = txn.get(key).filter(|s| !s.added.is_empty()) else {
@@ -440,8 +510,18 @@ impl Vault {
                     continue;
                 }
             }
-            self.load_stripe(txn, stripe_id).await?;
-            for (blob_id, pos) in leaving {
+            let renew = known.spoils(stripe_id, &leaving);
+            match renew {
+                true => self.empty_stripe(txn, stripe_id)?,
+                false => self.load_stripe(txn, stripe_id).await?,
+            }
+            // Folding in and folding out are the same.
+            let gone = |b: &[u8; 16]| leaving.iter().any(|(l, _)| l == b);
+            let fold: Vec<Leaving> = (members.iter())
+                .filter(|(_, b)| gone(b) != renew)
+                .map(|(pos, b)| (*b, *pos))
+                .collect();
+            for (blob_id, pos) in fold {
                 let row = self.catalog.blob(&blob_id)?.ok_or_else(|| {
                     Error::Integrity(format!(
                         "group member {} has no blob row",
@@ -471,36 +551,57 @@ impl Vault {
                     off += len as u64;
                 }
                 let _ = std::fs::remove_file(&stage);
+            }
+            for (blob_id, pos) in leaving {
                 txn.mark_removed(stripe_id, blob_id, pos);
             }
         }
         Ok(())
     }
 
+    /// Bring a stripe into `txn` as if none of the blobs that were in it before had been folded
+    /// in. Those of this same transaction stay.
+    fn empty_stripe(&mut self, txn: &mut ParityTxn, stripe_id: i64) -> Result<()> {
+        let st = (self.catalog.stripe(stripe_id)?)
+            .ok_or_else(|| Error::Integrity(format!("group {stripe_id} is not in the catalog")))?;
+        if let Some(s) = txn.get(StripeKey::Existing(stripe_id)) {
+            // It is here because this Mac has the parity of all that were in it.
+            let old = self.usable_cache(&st)?.ok_or_else(|| {
+                Error::Integrity(format!("this Mac lost the parity of group {stripe_id}"))
+            })?;
+            return s.files.fold_parity(&old);
+        }
+        let used = self.catalog.stripe_members(stripe_id)?;
+        let used = used.into_iter().map(|(p, _)| p).collect();
+        let stem = txn.next_stem();
+        let files = ParityFiles::create_zeroed(txn.dir(), &stem, st.m, self.geometry.blob_size)?;
+        txn.add_existing(stripe_id, st.k, st.m, used, files, st.open);
+        Ok(())
+    }
+
     /// Upload one unmasked parity file, masked, as a new object with a fresh name. Returns the
     /// object id, its storage id and the SHA-512 of the stored bytes.
-    async fn upload_parity_file(
+    pub(crate) async fn upload_parity_file(
         &self,
         path: &std::path::Path,
     ) -> Result<([u8; 16], String, [u8; 64])> {
         let id = self.keys.names().new_parity_id();
         let key = parity_key(&self.keys, &id);
         let size = self.geometry.blob_size;
-        let mut source = ParityFile {
+        let mut source = ObjectFile {
             file: std::fs::File::open(path)?,
-            key,
+            mask: Some(key),
             sha512: Sha512::new(),
         };
-        let drive_id = send_object(
-            &self.backend,
-            &self.upload_retry(),
-            &id,
-            size,
-            self.settings.upload_chunk,
-            &self.progress,
-            &mut source,
-        )
-        .await?;
+        let parity = NewObject {
+            id: &id,
+            total: size,
+            chunk: self.settings.upload_chunk,
+            beside: &[],
+        };
+        let policy = self.upload_retry();
+        let drive_id =
+            send_object(&self.backend, &policy, parity, &self.progress, &mut source).await?;
         Ok((id, drive_id, source.sha512.finalize().into()))
     }
 

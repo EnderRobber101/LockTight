@@ -219,16 +219,21 @@ fn a12_a_conflict_is_not_called_damage() {
     v.ok(&["put", "-y", &one]);
     v.ok(&["put", "-y", &two, "--to", "/other"]);
 
-    // Real damage still gets the advice.
+    // Real damage is mended, and the next command has nothing to say about it.
     let db = v.vault_dir().join("catalog.db");
     for f in ["catalog.db-wal", "catalog.db-shm"] {
         let _ = std::fs::remove_file(v.vault_dir().join(f));
     }
     std::fs::write(&db, vec![7u8; 64 * 1024]).unwrap();
-    let r = v.run(&["ls", "/"], &[]);
-    assert_eq!(r.code, 1, "{}", r.text);
-    assert!(r.text.contains("looks damaged"), "{}", r.text);
-    assert!(r.text.contains("locktight recover"), "{}", r.text);
+    for damaged in [true, false] {
+        let r = v.run(&["ls", "/"], &[]);
+        assert_eq!(r.code, 0, "{}", r.text);
+        assert!(r.text.contains("report.txt\n"), "{}", r.text);
+        let told = r
+            .text
+            .contains("Note: This Mac's copy of the file list was damaged");
+        assert_eq!(told, damaged, "{}", r.text);
+    }
 }
 
 #[test]

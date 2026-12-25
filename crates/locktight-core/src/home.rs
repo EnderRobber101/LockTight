@@ -4,22 +4,28 @@
 //! config.json                  registered vaults + default
 //! install_id                   random id used as the lease holder name (no hostname leaks)
 //! vaults/<vault_id>/
+//!     place.json               this vault's entry of config.json, for when that is lost
 //!     keyfile.json             MK wrapped with Argon2id(passphrase)        (never uploaded)
 //!     vault.json               cached copy of the Drive vault config
 //!     catalog.db               plaintext SQLite catalog (trusted Mac, FileVault)
+//!     snapshot.last            the file list as it was last signed and published
+//!     snapshot.next            the same for a version whose upload is not finished
 //!     tail.bin                 plaintext of the Active Tail blob
 //!     state.json               uploaded version, rollback high-water mark, tail checksum
-//!     drive_layout.json        cached Drive folder ids
 //! drive/oauth_client.json      BYO OAuth client id/secret (refresh token lives in Keychain)
+//! drive/folder.json            which Google account and Drive folder hold the vaults
 //! ```
 
 use crate::backend::BackendSpec;
 use crate::consts::APP_NAME;
 use crate::error::{Error, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Home {
@@ -31,9 +37,13 @@ pub struct HomeConfig {
     pub default_vault: Option<String>,
     #[serde(default)]
     pub vaults: BTreeMap<String, VaultEntry>,
+    /// The same as in the file `install_id`. A Mac that loses its id is a stranger to its own
+    /// vaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultEntry {
     pub backend: BackendSpec,
     pub created_at: i64,
@@ -67,19 +77,90 @@ impl Home {
         self.root.join("drive")
     }
 
+    /// The vaults on this Mac. If the list is lost or damaged, it is put together again from the
+    /// vaults' own folders.
     pub fn load_config(&self) -> Result<HomeConfig> {
+        let known = self.read_config()?;
+        if let Some(c) = &known
+            && c.vaults.iter().all(|(id, e)| self.has_place(id, e))
+        {
+            return Ok(known.unwrap_or_default());
+        }
+        let _one = self.lock_config();
+        let c = match self.read_config()? {
+            Some(c) => c,
+            None => {
+                let c = self.config_from_folders();
+                if !c.vaults.is_empty() {
+                    tracing::warn!("the list of vaults on this Mac was lost; found them again");
+                    self.save_config(&c)?;
+                }
+                c
+            }
+        };
+        self.save_places(&c)?;
+        Ok(c)
+    }
+
+    fn change_config(&self, change: impl FnOnce(&mut HomeConfig)) -> Result<()> {
+        let found = self.load_config()?;
+        let _one = self.lock_config();
+        let mut c = self.read_config()?.unwrap_or(found);
+        change(&mut c);
+        self.save_config(&c)?;
+        self.save_places(&c)
+    }
+
+    /// Each vault's folder says where the vault is, too.
+    fn save_places(&self, c: &HomeConfig) -> Result<()> {
+        for (id, e) in &c.vaults {
+            if !self.has_place(id, e) && self.root.join("vaults").join(id).is_dir() {
+                save(&self.place(id), e)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `None`: there is none, or it is damaged.
+    fn read_config(&self) -> Result<Option<HomeConfig>> {
         match std::fs::read(self.root.join("config.json")) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HomeConfig::default()),
+            Ok(b) => Ok(from_checked_json(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    pub fn save_config(&self, c: &HomeConfig) -> Result<()> {
-        write_atomic(
-            &self.root.join("config.json"),
-            &serde_json::to_vec_pretty(c)?,
-        )
+    fn place(&self, id: &str) -> PathBuf {
+        self.root.join("vaults").join(id).join(PLACE)
+    }
+
+    fn has_place(&self, id: &str, e: &VaultEntry) -> bool {
+        load(&self.place(id)).is_ok_and(|p: VaultEntry| p == *e)
+    }
+
+    fn config_from_folders(&self) -> HomeConfig {
+        let mut c = HomeConfig::default();
+        for f in std::fs::read_dir(self.root.join("vaults"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let id = f.file_name().to_string_lossy().into_owned();
+            if let (Ok(e), Ok(16)) = (load(&self.place(&id)), hex::decode(&id).map(|b| b.len())) {
+                c.vaults.insert(id, e);
+            }
+        }
+        c.default_vault = c.vaults.keys().next().cloned();
+        c
+    }
+
+    fn save_config(&self, c: &HomeConfig) -> Result<()> {
+        save(&self.root.join("config.json"), c)
+    }
+
+    /// Changes to `config.json` and `install_id`, one process at a time.
+    fn lock_config(&self) -> Option<File> {
+        my_turn(&self.root.join("config.lock"))
     }
 
     pub fn register_vault(
@@ -88,31 +169,31 @@ impl Home {
         backend: BackendSpec,
         created_at: i64,
     ) -> Result<()> {
-        let mut c = self.load_config()?;
+        let entry = VaultEntry {
+            backend,
+            created_at,
+        };
         let id = hex::encode(vault_id);
-        c.vaults.insert(
-            id.clone(),
-            VaultEntry {
-                backend,
-                created_at,
-            },
-        );
-        if c.default_vault.is_none() {
-            c.default_vault = Some(id);
-        }
-        self.save_config(&c)
+        let install_id = self.install_id()?;
+        self.change_config(|c| {
+            c.install_id = Some(install_id);
+            c.vaults.insert(id.clone(), entry);
+            c.default_vault.get_or_insert(id);
+        })
     }
 
     /// Removes a vault from this Mac: its entry in `config.json` and its local state folder.
     /// If it was the default, another vault (if any) becomes the default.
     pub fn forget_vault(&self, vault_id: &[u8; 16]) -> Result<()> {
-        let mut c = self.load_config()?;
         let id = hex::encode(vault_id);
-        c.vaults.remove(&id);
-        if c.default_vault.as_deref() == Some(id.as_str()) {
-            c.default_vault = c.vaults.keys().next().cloned();
-        }
-        self.save_config(&c)?;
+        self.change_config(|c| {
+            c.vaults.remove(&id);
+            if c.default_vault.as_deref() == Some(id.as_str()) {
+                c.default_vault = c.vaults.keys().next().cloned();
+            }
+            // So that the vault does not come back if the list is lost before its folder is gone.
+            let _ = std::fs::remove_file(self.place(&id));
+        })?;
         match std::fs::remove_dir_all(self.vault_dir(vault_id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -150,14 +231,91 @@ impl Home {
         Ok((bytes, entry))
     }
 
+    /// This installation's random id. It says which Mac writes to a vault.
     pub fn install_id(&self) -> Result<String> {
-        let p = self.root.join("install_id");
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            return Ok(s.trim().to_string());
+        let ids = || -> Result<(Option<String>, Option<String>)> {
+            let file = match std::fs::read(self.root.join("install_id")) {
+                Ok(b) => String::from_utf8(b).ok().map(|s| s.trim().to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let usable = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+            Ok((
+                file.filter(usable),
+                self.read_config()?.and_then(|c| c.install_id),
+            ))
+        };
+        // The list has a checksum, so what it says counts.
+        if let (Some(file), Some(listed)) = ids()?
+            && file == listed
+        {
+            return Ok(file);
         }
-        let id = hex::encode(crate::crypto::random_array::<12>());
-        write_atomic(&p, id.as_bytes())?;
+        let _one = self.lock_config();
+        let (file, listed) = ids()?;
+        let id = match listed.clone().or(file.clone()) {
+            Some(id) => id,
+            None => hex::encode(crate::crypto::random_array::<12>()),
+        };
+        if file.as_ref() != Some(&id) {
+            write_atomic(&self.root.join("install_id"), id.as_bytes())?;
+        }
+        if listed.is_none()
+            && let Some(mut c) = self.read_config()?
+        {
+            c.install_id = Some(id.clone());
+            self.save_config(&c)?;
+        }
         Ok(id)
+    }
+}
+
+/// A vault's entry of `config.json`, in the vault's own folder.
+const PLACE: &str = "place.json";
+
+/// What starts the last line of a file with a checksum.
+const SUM: &[u8] = b",\n  \"sum\": \"";
+
+fn sum_line(body: &[u8]) -> Vec<u8> {
+    let sum = hex::encode(&crate::crypto::sha512(body)[..16]);
+    [SUM, sum.as_bytes(), b"\"\n}"].concat()
+}
+
+/// A struct as JSON, with a checksum over the text: a digit that changed on the disk is still a
+/// number. Other versions of LockTight see a field that they do not know.
+pub(crate) fn to_checked_json<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    let mut b = serde_json::to_vec_pretty(v)?;
+    let line = sum_line(&b);
+    debug_assert!(b.ends_with(b"\n}"));
+    b.truncate(b.len() - 2);
+    b.extend(line);
+    Ok(b)
+}
+
+/// What [`to_checked_json`] wrote, or `None` if it is damaged. Older versions of LockTight wrote no
+/// checksum. Then it has to do that the contents can be read.
+pub(crate) fn from_checked_json<T: DeserializeOwned>(b: &[u8]) -> Option<T> {
+    let Some(at) = b.windows(SUM.len()).rposition(|w| w == SUM) else {
+        return serde_json::from_slice(b).ok();
+    };
+    let body = [&b[..at], b"\n}"].concat();
+    if b[at..] != sum_line(&body) {
+        return None;
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+/// Write one of LockTight's small files on this Mac.
+pub fn save<T: Serialize>(path: &Path, v: &T) -> Result<()> {
+    write_atomic(path, &to_checked_json(v)?)
+}
+
+/// Read one. `Err` says why that is not possible.
+pub fn load<T: DeserializeOwned>(path: &Path) -> std::result::Result<T, String> {
+    match std::fs::read(path) {
+        Ok(b) => from_checked_json(&b).ok_or("it is damaged".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("it is missing".into()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -193,6 +351,8 @@ pub fn keep_out_of_time_machine(path: &Path) {
     let _ = path;
 }
 
+/// Give `path` new contents in one step: whoever reads it sees the old ones or the new ones, also
+/// after a power cut and when several processes write it at once.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
@@ -203,18 +363,9 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
             .map(|e| format!("{}.", e.to_string_lossy()))
             .unwrap_or_default()
     ));
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
+    let mut f = own_temp(&tmp)?;
+    std::io::Write::write_all(&mut f, data)?;
+    f.sync_all()?;
     std::fs::rename(&tmp, path)?;
     if let Some(d) = path.parent() {
         keep_names(d);
@@ -222,11 +373,122 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The empty file `tmp`, for this writer alone. Another one is waited for.
+pub(crate) fn own_temp(tmp: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    loop {
+        let f = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(tmp)?;
+        wait_for_lock(&f);
+        // While this one waited, the other may have put this very file in its place.
+        let mine = f.metadata()?;
+        if std::fs::metadata(tmp).is_ok_and(|t| (t.dev(), t.ino()) == (mine.dev(), mine.ino())) {
+            f.set_len(0)?;
+            return Ok(f);
+        }
+    }
+}
+
+/// `mine` was read as `base` and then changed, and `now` is what other processes have made of the
+/// file since. Field by field: what was changed in `mine`, and else what is there now.
+pub(crate) fn merged<T: Serialize + DeserializeOwned>(base: &T, mine: &T, now: &T) -> Result<T> {
+    let fields = |v: &T| -> Result<serde_json::Map<String, serde_json::Value>> {
+        Ok(serde_json::from_value(serde_json::to_value(v)?)?)
+    };
+    let (base, mine, mut now) = (fields(base)?, fields(mine)?, fields(now)?);
+    for k in base.keys().filter(|k| !mine.contains_key(*k)) {
+        now.remove(k); // empty now, so not written
+    }
+    now.extend(mine.into_iter().filter(|(k, v)| base.get(k) != Some(v)));
+    Ok(serde_json::from_value(now.into())?)
+}
+
+/// For a small file that several processes change: read, change and write it while this is held.
+pub(crate) fn my_turn(lock: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock)
+        .ok()?;
+    wait_for_lock(&f);
+    Some(f)
+}
+
+/// Wait until no other process holds `f`. Not every disk can tell, and a process that was stopped
+/// in the middle is not waited for longer than this.
+fn wait_for_lock(f: &File) {
+    use std::os::fd::AsRawFd;
+    for _ in 0..500 {
+        // SAFETY: flock on a file descriptor that is open.
+        let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in local time.
+pub fn local_time(ts: i64) -> String {
+    // SAFETY: localtime_r only writes into the provided tm struct.
+    let tm = unsafe {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
 /// Files that were just made, renamed or replaced in `dir` keep their names through a power cut.
 /// Not every disk can be asked for that (a network folder cannot), and then there is no more to do.
 pub fn keep_names(dir: &Path) {
     if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
         tracing::debug!("cannot flush the names in {}: {e}", dir.display());
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+    struct S {
+        n: u64,
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        list: Vec<u8>,
+    }
+
+    fn s(n: u64, name: &str, list: &[u8]) -> S {
+        let name = (!name.is_empty()).then(|| name.into());
+        let list = list.to_vec();
+        S { n, name, list }
+    }
+
+    #[test]
+    fn each_process_changes_only_its_own_fields() {
+        let base = s(1, "a", &[7]);
+        let m = |mine: S, now: S| merged(&base, &mine, &now).unwrap();
+        assert_eq!(m(base.clone(), s(2, "b", &[8])), s(2, "b", &[8]));
+        assert_eq!(m(s(3, "a", &[7]), s(1, "b", &[])), s(3, "b", &[]));
+        assert_eq!(m(s(1, "", &[]), s(5, "a", &[7])), s(5, "", &[]));
+        assert_eq!(m(s(3, "a", &[7]), s(5, "a", &[7])), s(3, "a", &[7]));
     }
 }
 

@@ -11,14 +11,23 @@
 //!   "LockTight" folder, so an ordinary vault is never in the same folder.
 //! - **The right account.** `LOCKTIGHT_TEST_ACCOUNT` is the permission id of the test account.
 //!   Google is asked for it again before every damage. No answer means no damage.
+//!
+//! `LOCKTIGHT_TEST_FAIL_INSIDE` names a file: while it is there, asking how much room storage has
+//! is a programming error (a panic).
+//!
+//! `LOCKTIGHT_TEST_SETTLE_MS` is how long a change waits, after it took the vault's lease, to see
+//! whether another Mac took it at the same moment. Every change waits for that, so a test with
+//! very many of them sets it.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use locktight_core::backend::drive::DriveBackend;
 use locktight_core::backend::{Backend, BlobUpload, DynBackend, ObjectInfo, ObjectKind};
+use locktight_core::vault::Settings;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 type CoreResult<T> = locktight_core::Result<T>;
 
@@ -53,27 +62,39 @@ pub fn check_sign_in_source() -> Result<()> {
     Ok(())
 }
 
+pub fn lease_settle() -> Duration {
+    let ms = var("LOCKTIGHT_TEST_SETTLE_MS").and_then(|v| v.parse().ok());
+    ms.map_or(Settings::default().lease_settle, Duration::from_millis)
+}
+
 fn manifest() -> Option<PathBuf> {
     var("LOCKTIGHT_TEST_MANIFEST").map(PathBuf::from)
 }
 
 /// `b`, noting every file it creates if this run keeps a manifest.
 pub fn recorded(b: DynBackend) -> DynBackend {
-    match manifest() {
-        Some(path) => Arc::new(Recorded {
-            inner: b,
-            manifest: path,
-        }),
-        None => b,
+    let fail = var("LOCKTIGHT_TEST_FAIL_INSIDE").map(PathBuf::from);
+    let manifest = manifest();
+    if fail.is_none() && manifest.is_none() {
+        return b;
     }
+    Arc::new(Recorded {
+        inner: b,
+        manifest,
+        fail,
+    })
 }
 
 struct Recorded {
     inner: DynBackend,
-    manifest: PathBuf,
+    manifest: Option<PathBuf>,
+    fail: Option<PathBuf>,
 }
 
-fn note(manifest: &PathBuf, id: &str) -> CoreResult<()> {
+fn note(manifest: &Option<PathBuf>, id: &str) -> CoreResult<()> {
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -89,6 +110,17 @@ impl Backend for Recorded {
     }
     async fn prepare(&self) -> CoreResult<()> {
         self.inner.prepare().await
+    }
+    fn lists_lag(&self) -> bool {
+        self.inner.lists_lag()
+    }
+
+    fn local_folder(&self) -> Option<PathBuf> {
+        self.inner.local_folder()
+    }
+
+    fn look_for(&self, name: &str) {
+        self.inner.look_for(name)
     }
     async fn put_named(&self, k: ObjectKind, name: &str, data: bytes::Bytes) -> CoreResult<String> {
         // Writing over a file that was there before does not make it this run's.
@@ -137,14 +169,21 @@ impl Backend for Recorded {
     async fn trash(&self, id: &str) -> CoreResult<()> {
         self.inner.trash(id).await
     }
+    fn about_trash(&self) -> String {
+        self.inner.about_trash()
+    }
     async fn space(&self) -> CoreResult<Option<locktight_core::storage::Space>> {
+        // The vault itself asks for this before an upload, not one of its helper tasks.
+        if self.fail.as_ref().is_some_and(|f| f.exists()) {
+            panic!("the test asked for this");
+        }
         self.inner.space().await
     }
 }
 
 struct RecordedUpload {
     inner: Box<dyn BlobUpload>,
-    manifest: PathBuf,
+    manifest: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]

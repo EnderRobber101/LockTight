@@ -70,10 +70,7 @@ impl BackupKey {
                     "the key file's checksum does not match (a typo or a damaged file)".into(),
                 ));
             }
-            let pass = passphrase.ok_or_else(|| {
-                Error::BadRecoveryKit("this key file is protected with a passphrase".into())
-            })?;
-            return decrypt_payload(&payload, pass);
+            return decrypt_payload(&payload, passphrase.ok_or(Error::KeyPassphraseNeeded)?);
         }
         let from_words = key_words(text)
             .map(|w| {
@@ -225,9 +222,11 @@ fn decrypt_payload(p: &[u8], pass: &[u8]) -> Result<BackupKey> {
         t_cost: n(5),
         p_cost: n(9),
     };
-    let k = kdf.derive(pass, &p[13..29])?;
-    let seed = open_once(&k, AAD_BACKUP_KEYFILE, &p[29..29 + 32 + TAG_LEN])
-        .map_err(|_| Error::BadPassphrase)?;
+    let seed = crate::passphrase::try_spellings(pass, |pass| {
+        let k = kdf.derive(pass, &p[13..29])?;
+        open_once(&k, AAD_BACKUP_KEYFILE, &p[29..29 + 32 + TAG_LEN])
+            .map_err(|_| Error::BadPassphrase)
+    })?;
     SecretKey32::from_slice(&seed)
         .map(BackupKey)
         .ok_or_else(|| Error::BadRecoveryKit("the encrypted key is damaged".into()))
@@ -332,18 +331,7 @@ fn key_words(text: &str) -> Option<Vec<String>> {
 
 /// `YYYY-MM-DD` in local time.
 pub fn local_date(ts: i64) -> String {
-    // SAFETY: localtime_r only writes into the provided tm struct.
-    unsafe {
-        let t = ts as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        format!(
-            "{:04}-{:02}-{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday
-        )
-    }
+    crate::home::local_time(ts)[..10].to_string()
 }
 
 /// Save the key file in `dir` without ever replacing a file: `LockTight Backup Key.txt`, then
@@ -457,13 +445,20 @@ mod tests {
         assert!(text.contains("passphrase"));
         assert!(matches!(
             BackupKey::parse(&text, None),
-            Err(Error::BadRecoveryKit(_))
+            Err(Error::KeyPassphraseNeeded)
         ));
         assert!(matches!(
             BackupKey::parse(&text, Some(b"wrong")),
             Err(Error::BadPassphrase)
         ));
         let back = BackupKey::parse(&text, Some(b"correct horse")).unwrap();
+        assert_eq!(back.public(), k.public());
+        // Chosen as a letter and an accent, typed as one sign.
+        let chosen = "Cafe\u{301}-1".as_bytes();
+        let text = k
+            .file_text(&id, 0, Some((chosen, KdfParams::INSECURE_FAST)))
+            .unwrap();
+        let back = BackupKey::parse(&text, Some("Caf\u{e9}-1".as_bytes())).unwrap();
         assert_eq!(back.public(), k.public());
     }
 

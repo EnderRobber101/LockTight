@@ -3,11 +3,14 @@
 
 use super::db::{FileRec, PieceRec};
 use super::key::{BackupKey, local_date};
+use super::mend::Lists;
 use super::{
     RemoteSettings, VersionIndex, decode_index, envelope_from, open_settings, run_aad, run_keyring,
     settings_name, signer_from,
 };
-use crate::backend::{DynBackend, ObjectInfo, ObjectKind, RetryPolicy, retry};
+use crate::backend::{
+    DynBackend, ObjectInfo, ObjectKind, RetryPolicy, list_whole, read_if_good, retry,
+};
 use crate::crypto::{HybridKemSecret, HybridVerifier, SecretKey32, VaultKeys, hybrid_open};
 use crate::error::{Error, Result};
 use crate::format::{Geometry, decrypt_frames};
@@ -15,10 +18,10 @@ use crate::names::{Names, ObjectName};
 use crate::progress::Progress;
 use serde::Serialize;
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VersionInfo {
@@ -84,14 +87,68 @@ pub struct Chosen {
     pub certain: bool,
 }
 
+/// The files of a backup in a list. There can be several copies of one: a damaged one beside a
+/// good one, for example.
+#[derive(Default)]
+struct Listed {
+    /// By name.
+    blobs: HashMap<String, Vec<ObjectInfo>>,
+    versions: Lists,
+}
+
+impl Listed {
+    fn new(names: &Names, listing: &[ObjectInfo]) -> Listed {
+        let mut all = Listed::default();
+        for o in listing {
+            let o = o.clone();
+            match names.decode(&o.name) {
+                Some(ObjectName::Blob(_)) => all.blobs.entry(o.name.clone()).or_default().push(o),
+                Some(ObjectName::Snapshot(n)) => all.versions.entry(n).or_default().push(o),
+                _ => {}
+            }
+        }
+        all
+    }
+
+    fn newest(&self) -> Option<u64> {
+        self.versions.keys().next_back().copied()
+    }
+}
+
+/// A piece that was asked for: its contents, or what is wrong with it.
+type ReadPiece = std::result::Result<Arc<Vec<u8>>, String>;
+
+/// Why a file was not restored.
+enum Failed {
+    /// It is about this file or its data. The others may be fine.
+    One(Error),
+    /// Every other file would fail as well.
+    All(Error),
+}
+
+impl From<Error> for Failed {
+    fn from(e: Error) -> Failed {
+        match e.is_out_of_reach() || e.is_disk_full() {
+            true => Failed::All(e),
+            false => Failed::One(e),
+        }
+    }
+}
+
+impl From<std::io::Error> for Failed {
+    fn from(e: std::io::Error) -> Failed {
+        Error::from(e).into()
+    }
+}
+
 /// A backup opened with its key.
 pub struct Source {
     backend: DynBackend,
     kem: HybridKemSecret,
     settings: RemoteSettings,
     verifier: HybridVerifier,
-    blobs: HashMap<String, ObjectInfo>,
-    versions: BTreeMap<u64, ObjectInfo>,
+    names: Names,
+    listed: Mutex<Arc<Listed>>,
     geometry: Geometry,
     pub retry: RetryPolicy,
     pub slice_size: usize,
@@ -101,26 +158,54 @@ pub struct Source {
     pub last_made: Option<u64>,
 }
 
+/// The backup's settings, from the copies of them that are there. Some may be damaged. If two
+/// backups were made with one key, it is the first with files in `listing`.
+fn choose_settings(
+    kem: &HybridKemSecret,
+    copies: &[(String, bytes::Bytes)],
+    listing: &[ObjectInfo],
+) -> Result<RemoteSettings> {
+    let mut why = Error::NotFound("the backup's settings file".into());
+    let mut first = None;
+    for (_, data) in copies {
+        let s = match open_settings(kem, data) {
+            Ok(s) => s,
+            Err(e) => {
+                why = e;
+                continue;
+            }
+        };
+        let names = <[u8; 32]>::try_from(s.names_key.as_slice())
+            .map(|k| Names::new(&SecretKey32::from_bytes(&k)));
+        if names.is_ok_and(|n| listing.iter().any(|o| n.decode(&o.name).is_some())) {
+            return Ok(s);
+        }
+        first.get_or_insert(s);
+    }
+    first.ok_or(why)
+}
+
 impl Source {
     pub async fn open(backend: DynBackend, key: &BackupKey) -> Result<Source> {
         let kem = key.kem_secret();
         let public = kem.public();
         let policy = RetryPolicy::default();
-        // Not prepared first: that would make a folder where there is no backup.
-        let listing = retry(&policy, "list the backup folder", || backend.list()).await?;
         let sname = settings_name(&public);
-        if !listing.iter().any(|o| o.name == sname) {
+        backend.look_for(&sname);
+        // Not prepared first: that would make a folder where there is no backup.
+        let has_settings = |l: &[ObjectInfo]| l.iter().any(|o| o.name == sname);
+        let listing = list_whole(&backend, &policy, has_settings).await?;
+        if !has_settings(&listing) {
             return Err(Error::NotFound(format!(
                 "no backup made with this key (Backup ID {}) is in this LockTight folder. Check you're signed in to the right Google account, or that this is the right disk",
                 super::key::backup_id(&public)
             )));
         }
-        let data = retry(&policy, "download the backup settings", || {
-            backend.get_named(ObjectKind::VaultConfig, &sname)
+        let copies = retry(&policy, "download the backup settings", || {
+            backend.get_copies(ObjectKind::VaultConfig, &sname)
         })
-        .await?
-        .ok_or_else(|| Error::NotFound("the backup's settings file".into()))?;
-        let settings = open_settings(&kem, &data)?;
+        .await?;
+        let settings = choose_settings(&kem, &copies, &listing)?;
         let verifier = signer_from(&settings.sig_mldsa_seed, &settings.sig_ed_seed)?.verifier();
         let nk: [u8; 32] = settings
             .names_key
@@ -128,27 +213,15 @@ impl Source {
             .try_into()
             .map_err(|_| Error::Integrity("bad names key".into()))?;
         let names = Names::new(&SecretKey32::from_bytes(&nk));
-        let mut blobs = HashMap::new();
-        let mut versions = BTreeMap::new();
-        for o in listing {
-            match names.decode(&o.name) {
-                Some(ObjectName::Blob(_)) => {
-                    blobs.insert(o.name.clone(), o);
-                }
-                Some(ObjectName::Snapshot(n)) => {
-                    versions.insert(n, o);
-                }
-                _ => {}
-            }
-        }
+        let listed = Listed::new(&names, &listing);
         let geometry = Geometry::new(settings.blob_size)?;
         Ok(Source {
             backend,
             kem,
             settings,
             verifier,
-            blobs,
-            versions,
+            names,
+            listed: Mutex::new(Arc::new(listed)),
             geometry,
             retry: policy,
             slice_size: crate::consts::DEFAULT_SLICE_SIZE,
@@ -161,30 +234,65 @@ impl Source {
         &self.settings.backup_id
     }
 
+    fn listed(&self) -> Arc<Listed> {
+        self.listed.lock().unwrap().clone()
+    }
+
+    /// The files of the backup. The list is asked for again while it lacks something that has to
+    /// be there: a file that was just made can be missing from it at first.
+    async fn list_with(&self, all: impl Fn(&Listed) -> bool) -> Result<Arc<Listed>> {
+        let known = self.listed();
+        if !self.backend.lists_lag() || all(&known) {
+            return Ok(known);
+        }
+        let there = |l: &[ObjectInfo]| all(&Listed::new(&self.names, l));
+        let listing = list_whole(&self.backend, &self.retry, there).await?;
+        let new = Arc::new(Listed::new(&self.names, &listing));
+        *self.listed.lock().unwrap() = new.clone();
+        Ok(new)
+    }
+
+    /// The list with the version that this Mac made last, if it is there.
+    async fn list_to_last(&self) -> Result<Arc<Listed>> {
+        self.list_with(|l| self.last_made.is_none_or(|m| l.newest() >= Some(m)))
+            .await
+    }
+
     async fn open_version(&self, n: u64) -> Result<VersionIndex> {
-        let o = self
-            .versions
-            .get(&n)
-            .ok_or_else(|| Error::NotFound(format!("version {n}")))?;
-        let data = retry(&self.retry, "download backup version", || {
-            self.backend.read_range(&o.id, 0, o.size)
-        })
-        .await?;
-        Progress::add(&self.progress.bytes_downloaded, data.len() as u64);
-        decode_index(
-            &data,
-            n,
-            &self.settings.backup_id,
-            &self.kem,
-            &self.verifier,
-        )
+        let mut why = Error::NotFound(format!("version {n}"));
+        for o in self.listed().versions.get(&n).into_iter().flatten() {
+            let (what, policy) = ("download backup version", &self.retry);
+            let data = read_if_good(&self.backend, policy, what, &o.id, (0, o.size)).await?;
+            let opened = data.and_then(|data| {
+                Progress::add(&self.progress.bytes_downloaded, data.len() as u64);
+                let id = &self.settings.backup_id;
+                decode_index(&data, n, id, &self.kem, &self.verifier)
+            });
+            match opened {
+                Err(e) if e.is_about_the_object() => why = e,
+                r => return r,
+            }
+        }
+        Err(why)
     }
 
     /// Every version on the target, newest first, with any problem found opening it.
     pub async fn versions(&self) -> Vec<VersionInfo> {
         let mut out = Vec::new();
-        for n in self.versions.keys().rev() {
-            match self.open_version(*n).await {
+        // Without storage none of the others can be opened. Each would take as long to fail.
+        let mut lost = self.list_to_last().await.err().map(|e| e.to_string());
+        for n in self.listed().versions.keys().rev() {
+            let r = match &lost {
+                Some(why) => Err(why.clone()),
+                None => self.open_version(*n).await.map_err(|e| {
+                    let why = e.to_string();
+                    if e.is_out_of_reach() {
+                        lost = Some(why.clone());
+                    }
+                    why
+                }),
+            };
+            match r {
                 Ok(idx) => out.push(VersionInfo {
                     version: *n,
                     created_at: Some(idx.created_at),
@@ -199,7 +307,7 @@ impl Source {
                     files: 0,
                     bytes: 0,
                     roots: vec![],
-                    problem: Some(e.to_string()),
+                    problem: Some(e),
                 }),
             }
         }
@@ -211,7 +319,8 @@ impl Source {
     /// can also mean that a newer version's list of files is missing.
     pub async fn loose_data(&self) -> Result<Option<u64>> {
         let mut used: HashSet<String> = HashSet::new();
-        for n in self.versions.keys() {
+        let listed = self.listed();
+        for n in listed.versions.keys() {
             match self.open_version(*n).await {
                 Ok(idx) => used
                     .extend((idx.pieces.into_iter()).flat_map(|p| p.segs.into_iter().map(|s| s.0))),
@@ -222,23 +331,27 @@ impl Source {
             }
         }
         Ok(Some(
-            self.blobs.keys().filter(|b| !used.contains(*b)).count() as u64,
+            (listed.blobs.keys().filter(|b| !used.contains(*b))).count() as u64,
         ))
     }
 
     /// Whether the newest version this Mac made in this place is not there any more.
     pub fn newest_is_missing(&self) -> Option<u64> {
-        let newest = self.versions.keys().next_back().copied().unwrap_or(0);
+        let newest = self.listed().newest().unwrap_or(0);
         self.last_made.filter(|m| *m > newest)
     }
 
     /// The version `sel` means, without restoring anything. "latest" is the newest version in the
     /// list. If this Mac's record has a newer one, no older one is taken for it.
     pub async fn choose(&self, sel: VersionSel) -> Result<Chosen> {
+        let listed = match sel {
+            VersionSel::Number(n) => self.list_with(|l| l.versions.contains_key(&n)).await?,
+            _ => self.list_to_last().await?,
+        };
         if !matches!(sel, VersionSel::Number(_))
             && let Some(m) = self.newest_is_missing()
         {
-            let there: Vec<String> = self.versions.keys().rev().map(u64::to_string).collect();
+            let there: Vec<String> = listed.versions.keys().rev().map(u64::to_string).collect();
             return Err(Error::NotFound(format!(
                 "version {m}, the last backup that this Mac made there, is not in the list. \
                  Nothing was restored. {}",
@@ -252,12 +365,11 @@ impl Source {
                 }
             )));
         }
-        let idx = self.pick(sel).await?;
-        let newest = self.versions.keys().next_back().copied();
+        let idx = self.pick(sel, &listed.versions).await?;
         Ok(Chosen {
             version: idx.version,
             created_at: idx.created_at,
-            certain: matches!(sel, VersionSel::Number(_)) || self.last_made == newest,
+            certain: matches!(sel, VersionSel::Number(_)) || self.last_made == listed.newest(),
         })
     }
 
@@ -274,32 +386,26 @@ impl Source {
 
     /// The version `sel` means, by its place among all that are there. If that one cannot be
     /// opened, no other one is taken for it: the person decides which to restore instead.
-    async fn pick(&self, sel: VersionSel) -> Result<VersionIndex> {
+    async fn pick(&self, sel: VersionSel, there: &Lists) -> Result<VersionIndex> {
         let (n, called) = match sel {
             VersionSel::Number(n) => return self.open_version(n).await,
-            VersionSel::Latest => (self.versions.keys().next_back(), "latest"),
-            VersionSel::Previous => (self.versions.keys().rev().nth(1), "previous"),
+            VersionSel::Latest => (there.keys().next_back(), "latest"),
+            VersionSel::Previous => (there.keys().rev().nth(1), "previous"),
         };
         let Some(&n) = n else {
-            return Err(Error::NotFound(match self.versions.keys().next() {
+            return Err(Error::NotFound(match there.keys().next() {
                 Some(only) => format!("no previous version: only version {only} is there"),
                 None => "this backup has no versions yet".into(),
             }));
         };
         let why = match self.open_version(n).await {
             Ok(idx) => return Ok(idx),
-            // These say nothing about the version.
-            Err(
-                e @ (Error::Network(_)
-                | Error::Transient(_)
-                | Error::SignedOut
-                | Error::Auth(_)
-                | Error::ApiOff),
-            ) => return Err(e),
+            // This says nothing about the version.
+            Err(e) if e.is_out_of_reach() => return Err(e),
             Err(e) => e,
         };
         let mut older = Vec::new();
-        for v in self.versions.range(..n).rev().map(|(v, _)| *v) {
+        for v in there.range(..n).rev().map(|(v, _)| *v) {
             if let Ok(idx) = self.open_version(v).await {
                 older.push(format!("{v} ({})", local_date(idx.created_at)));
             }
@@ -347,40 +453,63 @@ impl Source {
         Ok(ring)
     }
 
-    async fn fetch_piece(&self, pc: &PieceRec, ring: &VaultKeys) -> Result<Vec<u8>> {
+    async fn fetch_piece(
+        &self,
+        pc: &PieceRec,
+        ring: &VaultKeys,
+    ) -> std::result::Result<Vec<u8>, Failed> {
         let mut stored = Vec::new();
         for (blob, off, len) in &pc.segs {
-            let o = self.blobs.get(blob).ok_or_else(|| {
-                Error::Integrity(format!("blob {} is missing from the backup", &blob[..8]))
-            })?;
-            let id: [u8; 16] = *uuid::Uuid::parse_str(blob)
-                .map_err(|_| Error::Integrity("bad blob name".into()))?
-                .as_bytes();
-            let (first, last) = self.geometry.frames_covering(*off, *len);
-            let (ct_off, ct_len) = self.geometry.ct_span(first, last);
-            let ct = retry(&self.retry, "download backup data", || {
-                self.backend.read_range(&o.id, ct_off, ct_len)
-            })
-            .await?;
-            Progress::add(&self.progress.bytes_downloaded, ct.len() as u64);
-            let pt = decrypt_frames(ring, self.geometry, &id, first, &ct).map_err(|_| {
-                Error::Integrity(format!("blob {} is damaged or was changed", &blob[..8]))
-            })?;
-            let (pt_start, _) = self.geometry.pt_span(first, last);
-            let a = (off - pt_start) as usize;
-            stored.extend_from_slice(&pt[a..a + *len as usize]);
+            let mut got = Err(Failed::One(Error::Integrity(format!(
+                "blob {} is missing from the backup",
+                &blob[..8]
+            ))));
+            for o in self.listed().blobs.get(blob).into_iter().flatten() {
+                got = self.fetch_seg(ring, blob, o, (*off, *len)).await;
+                if !matches!(got, Err(Failed::One(_))) {
+                    break;
+                }
+            }
+            stored.extend(got?);
         }
         if pc.zstd {
             Ok(zstd::bulk::decompress(&stored, pc.raw_len as usize)?)
         } else if stored.len() as u64 == pc.raw_len {
             Ok(stored)
         } else {
-            Err(Error::Integrity("a piece has the wrong length".into()))
+            Err(Error::Integrity("a piece has the wrong length".into()).into())
         }
     }
 
+    /// `len` bytes at `off` in a blob's plaintext, from the copy `o` of it.
+    async fn fetch_seg(
+        &self,
+        ring: &VaultKeys,
+        blob: &str,
+        o: &ObjectInfo,
+        (off, len): (u64, u64),
+    ) -> std::result::Result<Vec<u8>, Failed> {
+        let id: [u8; 16] = *uuid::Uuid::parse_str(blob)
+            .map_err(|_| Error::Integrity("bad blob name".into()))?
+            .as_bytes();
+        let (first, last) = self.geometry.frames_covering(off, len);
+        let (span, what) = (self.geometry.ct_span(first, last), "download backup data");
+        let ct = read_if_good(&self.backend, &self.retry, what, &o.id, span)
+            .await
+            .map_err(Failed::All)??;
+        Progress::add(&self.progress.bytes_downloaded, ct.len() as u64);
+        let pt = decrypt_frames(ring, self.geometry, &id, first, &ct).map_err(|_| {
+            Error::Integrity(format!("blob {} is damaged or was changed", &blob[..8]))
+        })?;
+        let (pt_start, _) = self.geometry.pt_span(first, last);
+        let a = (off - pt_start) as usize;
+        Ok(pt[a..a + len as usize].to_vec())
+    }
+
     /// Restore `paths` (or everything) from a version into `dest`. Every file's SHA-512 is
-    /// checked before it is put in place; existing files are kept unless `overwrite`.
+    /// checked before it is put in place; existing files are kept unless `overwrite`. A damaged
+    /// file does not stop the others. A lost connection does: what was restored by then stays, and
+    /// doing it again goes on with the rest.
     pub async fn restore(
         &self,
         sel: VersionSel,
@@ -422,6 +551,11 @@ impl Source {
             )));
         }
         let idx = self.open_version(chosen.version).await?;
+        let used: HashSet<&String> = (idx.pieces.iter())
+            .flat_map(|pc| pc.segs.iter().map(|s| &s.0))
+            .collect();
+        self.list_with(|l| used.iter().all(|b| l.blobs.contains_key(*b)))
+            .await?;
         let mut rep = RestoreReport {
             version: idx.version,
             created_at: idx.created_at,
@@ -493,8 +627,9 @@ impl Source {
             )
         });
         let mut rings = HashMap::new();
-        let mut cache: Vec<(i64, Arc<Vec<u8>>)> = Vec::new();
+        let mut cache = Vec::new();
         let mut dirs = Vec::new();
+        let mut stopped = None;
         // Two names this disk sees as one: the second gets a number, whatever the storage order.
         let mut names = crate::restore_names::RestoreNames::new(
             root.ignores_case(),
@@ -569,10 +704,14 @@ impl Source {
                             rep.bytes_restored += f.size;
                         }
                         // Appeared after the check above: kept, never replaced.
-                        Err(Error::Exists(_)) if !overwrite => {
+                        Err(Failed::One(Error::Exists(_))) if !overwrite => {
                             rep.skipped_existing.push(f.path.clone())
                         }
-                        Err(e) => rep.problems.push(format!("{}: {e}", f.path)),
+                        Err(Failed::One(e)) => rep.problems.push(format!("{}: {e}", f.path)),
+                        Err(Failed::All(e)) => {
+                            stopped = Some(e);
+                            break;
+                        }
                     }
                     Progress::add(&p.files_done, 1);
                 }
@@ -585,7 +724,10 @@ impl Source {
             let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(mtime.max(0) as u64);
             let _ = root.set_dir_meta(&d, mode, t);
         }
-        Ok(rep)
+        match stopped {
+            Some(e) => Err(e),
+            None => Ok(rep),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -598,8 +740,8 @@ impl Source {
         overwrite: bool,
         pieces: &HashMap<i64, &PieceRec>,
         rings: &mut HashMap<u64, Arc<VaultKeys>>,
-        cache: &mut Vec<(i64, Arc<Vec<u8>>)>,
-    ) -> Result<()> {
+        cache: &mut Vec<(i64, ReadPiece)>,
+    ) -> std::result::Result<(), Failed> {
         let want = hex::decode(&f.sha512)
             .map_err(|_| Error::Integrity("the backup index has a bad SHA-512".into()))?;
         // A unique private temp file; dropped on any error below, which removes it.
@@ -615,14 +757,23 @@ impl Source {
                             .get(pid)
                             .ok_or_else(|| Error::Integrity(format!("piece {pid} is missing")))?;
                         let ring = self.keyring(idx, pc.run, rings)?;
-                        let d = Arc::new(self.fetch_piece(pc, &ring).await?);
+                        // Many files can share a piece. One that is damaged is asked for once.
+                        let d = match self.fetch_piece(pc, &ring).await {
+                            Ok(d) => Ok(Arc::new(d)),
+                            Err(Failed::One(Error::Integrity(why) | Error::NotFound(why))) => {
+                                Err(why)
+                            }
+                            Err(Failed::One(e)) => Err(e.to_string()),
+                            Err(all) => return Err(all),
+                        };
                         cache.push((*pid, d.clone()));
                         if cache.len() > 2 {
-                            cache.remove(0);
+                            let _ = cache.remove(0);
                         }
                         d
                     }
                 };
+                let data = data.map_err(Error::Integrity)?;
                 let slice = data
                     .get(*off as usize..(*off + *len) as usize)
                     .ok_or_else(|| Error::Integrity("extent is outside its piece".into()))?;
@@ -631,14 +782,14 @@ impl Source {
                 Progress::add(&self.progress.bytes_read, *len);
             }
             if h.finalize()[..] != want[..] {
-                return Err(Error::Integrity(
-                    "restored content doesn't match its SHA-512".into(),
-                ));
+                let why = "restored content doesn't match its SHA-512";
+                return Err(Error::Integrity(why.into()).into());
             }
         }
         // Read back from disk and checked again, then published with one rename.
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(f.mtime_ns.max(0) as u64);
-        tmp.publish(Some(&want), f.mode | 0o600, t, &f.attrs, overwrite)
+        tmp.publish(Some(&want), f.mode | 0o600, t, &f.attrs, overwrite)?;
+        Ok(())
     }
 }
 

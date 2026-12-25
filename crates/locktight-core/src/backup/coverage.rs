@@ -63,8 +63,14 @@ pub struct OldBackup {
     pub versions: Vec<(u64, i64)>,
     /// Files that are only in it, as far as this Mac knows.
     pub only_there: Option<u64>,
-    /// Some of them, by their place on this Mac.
+    /// How many of them were deleted on this Mac. They do not keep it from going.
+    #[serde(default)]
+    pub deleted: u64,
+    /// Some of the files that are only in it, by their place on this Mac, the deleted ones last.
     pub examples: Vec<String>,
+    /// Its version that is pinned.
+    #[serde(default)]
+    pub pinned: Option<u64>,
     /// Why it is kept.
     pub why: String,
 }
@@ -217,10 +223,14 @@ impl Backup {
             return Ok(true);
         }
         for r in &self.state.retired {
-            for (_, place) in self.old_files(r)?.into_iter().flatten() {
-                if place.is_none_or(|p| under(&p, &at)) {
-                    return Ok(true);
-                }
+            let had = match self.old_db(r) {
+                Ok(None) => false,
+                Ok(Some(db)) => (Self::old_files(&db, r)?.iter())
+                    .any(|(_, place)| place.as_ref().is_none_or(|p| under(p, &at))),
+                Err(_) => true, // damaged: nobody knows
+            };
+            if had {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -378,22 +388,24 @@ impl Backup {
 
     // ------------------------------------------------------------- the backup of an earlier key
 
-    fn old_db(&self, r: &Retired) -> Result<Option<IndexDb>> {
+    /// This Mac's record of the backup of an earlier key, if there is one. `Err` if it is damaged.
+    fn old_db(&self, r: &Retired) -> std::result::Result<Option<IndexDb>, String> {
         let Some(p) = r.index.as_ref().map(|n| self.dir.join(n)) else {
             return Ok(None);
         };
         if !p.is_file() {
             return Ok(None);
         }
-        IndexDb::open(&p).map(Some)
+        let db = IndexDb::open(&p).map_err(|e| e.to_string())?;
+        match db.damage().map_err(|e| e.to_string())? {
+            None => Ok(Some(db)),
+            Some(why) => Err(why),
+        }
     }
 
-    /// Every file that the backup of an earlier key has, with its place on this Mac if that is
-    /// certain. `None` if this Mac has no record of it.
-    fn old_files(&self, r: &Retired) -> Result<Option<Vec<OldFile>>> {
-        let Some(db) = self.old_db(r)? else {
-            return Ok(None);
-        };
+    /// Every file in this record of an earlier key's backup, with its place on this Mac if that is
+    /// certain.
+    fn old_files(db: &IndexDb, r: &Retired) -> Result<Vec<OldFile>> {
         let mut out = Vec::new();
         let mut had = HashSet::new();
         for v in db.versions()?.iter().rev() {
@@ -410,7 +422,7 @@ impl Backup {
                 }
             }
         }
-        Ok(Some(out))
+        Ok(out)
     }
 
     fn coverage(&self) -> Result<Option<Coverage>> {
@@ -438,49 +450,63 @@ impl Backup {
         }))
     }
 
-    /// Why the backup of an earlier key is still needed, if it is.
-    fn needed(&self, r: &Retired, now: Option<&Coverage>) -> Result<Option<OldBackup>> {
-        let mut versions = Vec::new();
-        if let Some(db) = self.old_db(r)? {
-            versions.extend(
-                db.versions()?
-                    .iter()
-                    .rev()
-                    .map(|v| (v.version, v.created_at)),
-            );
-        }
+    /// What only the backup of an earlier key has, and whether it is still needed.
+    fn look_at(&self, r: &Retired, now: Option<&Coverage>) -> Result<(OldBackup, bool)> {
         let mut old = OldBackup {
             backup_id: r.backup_id.clone(),
-            versions,
+            versions: Vec::new(),
             only_there: None,
+            deleted: 0,
             examples: vec![],
+            pinned: r.pinned,
             why: String::new(),
         };
-        let files = self.old_files(r)?;
+        let db = match self.old_db(r) {
+            Ok(db) => db,
+            Err(e) => {
+                tracing::warn!("the record of an earlier backup is damaged: {e}");
+                old.why = "this Mac's list of its files is damaged, so LockTight cannot tell \
+                           whether the new backup has all of them"
+                    .into();
+                return Ok((old, true));
+            }
+        };
+        let mut files = None;
+        if let Some(db) = &db {
+            old.versions = (db.versions()?.iter().rev())
+                .map(|v| (v.version, v.created_at))
+                .collect();
+            files = Some(Self::old_files(db, r)?);
+        }
         let Some(now) = now else {
             old.only_there = files.as_ref().map(|f| f.len() as u64);
             old.why = "no backup has been made with the new key yet".into();
-            return Ok(Some(old));
+            return Ok((old, true));
         };
+        old.why = "the new backup has every file of it".into();
         match files {
             Some(files) => {
-                let left: Vec<String> = files
-                    .into_iter()
-                    .filter(|(_, p)| p.as_ref().is_none_or(|p| !now.accounts_for(p)))
-                    .map(|(f, p)| p.unwrap_or(f.path))
-                    .collect();
-                old.only_there = Some(left.len() as u64);
+                let (mut left, mut deleted) = (Vec::new(), Vec::new());
+                for (f, place) in files {
+                    match place {
+                        Some(p) if now.files.contains(&p) => {}
+                        Some(p) if now.accounts_for(&p) => deleted.push(p),
+                        p => left.push(p.unwrap_or(f.path)),
+                    }
+                }
+                old.only_there = Some((left.len() + deleted.len()) as u64);
+                old.deleted = deleted.len() as u64;
+                old.examples = left.iter().chain(&deleted).take(5).cloned().collect();
+                if !deleted.is_empty() {
+                    old.why.push_str(" that is still on this Mac");
+                }
                 if !left.is_empty() {
-                    old.why = format!(
-                        "{} are only in it: their folder could not be read, or it is not backed \
-                         up any more",
-                        match left.len() {
-                            1 => "1 file".into(),
-                            n => format!("{n} files"),
-                        }
-                    );
-                    old.examples = left.into_iter().take(5).collect();
-                    return Ok(Some(old));
+                    let files = match left.len() {
+                        1 => "1 file is only in it: its folder".into(),
+                        n => format!("{n} files are only in it: their folder"),
+                    };
+                    old.why = format!("{files} could not be read, or it is not backed up any more");
+                    return Ok((old, true));
                 }
             }
             // Its record is gone, so everything must have been read.
@@ -489,15 +515,14 @@ impl Backup {
                     "this Mac has no list of its files, and {} could not be read",
                     now.gaps.join(", ")
                 );
-                return Ok(Some(old));
+                return Ok((old, true));
             }
             None => {}
         }
         if let Some(v) = r.pinned {
             old.why = format!("it has version {v}, which you pinned");
-            return Ok(Some(old));
         }
-        Ok(None)
+        Ok((old, r.pinned.is_some()))
     }
 
     /// The newest version as storage has it now: its settings, its index and every blob it uses.
@@ -505,10 +530,7 @@ impl Backup {
         let Some(v) = self.db.versions()?.pop() else {
             return Err(Error::NotFound("no version is there".into()));
         };
-        let listing = retry(&self.params.retry, "list the backup folder", || {
-            self.backend.list()
-        })
-        .await?;
+        let listing = self.list_known(&self.params.retry).await?;
         let mut there: HashMap<&str, Vec<&ObjectInfo>> = HashMap::new();
         for o in &listing {
             there.entry(o.name.as_str()).or_default().push(o);
@@ -517,8 +539,10 @@ impl Backup {
         let settings = settings_name(&self.state.public);
         let mut ok = false;
         for o in there.get(settings.as_str()).into_iter().flatten() {
-            let sum = hex::encode(sha512(&self.read_small(&o.id, o.size).await?));
-            ok |= self.state.settings_sums.contains(&sum);
+            if let Ok(data) = self.read_if_good(o).await? {
+                let sum = hex::encode(sha512(&data));
+                ok |= self.state.settings_sums.contains(&sum);
+            }
         }
         if !ok {
             return Err(gone("the new backup's settings file"));
@@ -526,11 +550,7 @@ impl Backup {
         let mut ok = false;
         for o in there.get(v.object_name.as_str()).into_iter().flatten() {
             ok |= o.size == index.len() as u64
-                && retry(&self.params.retry, "read the new backup's list", || {
-                    self.backend.read_range(&o.id, 0, o.size)
-                })
-                .await?[..]
-                    == *index;
+                && (self.read_if_good(o).await?).is_ok_and(|data| data[..] == *index);
         }
         if !ok {
             return Err(gone("the new backup's list of files"));
@@ -565,29 +585,24 @@ impl Backup {
             return Ok(());
         }
         let now = self.coverage()?;
-        let mut kept = Vec::new();
+        let mut looked = Vec::new();
         for r in &self.state.retired {
-            kept.push(self.needed(r, now.as_ref())?);
+            looked.push(self.look_at(r, now.as_ref())?);
         }
-        if kept.iter().any(Option::is_none)
+        if looked.iter().any(|(_, needed)| !needed)
             && let Err(e) = self.check_newest(index).await
         {
-            for (k, r) in kept.iter_mut().zip(&self.state.retired) {
-                k.get_or_insert_with(|| OldBackup {
-                    backup_id: r.backup_id.clone(),
-                    versions: vec![],
-                    only_there: Some(0),
-                    examples: vec![],
-                    why: format!("the new backup could not be checked ({e})"),
-                });
+            for (old, needed) in looked.iter_mut().filter(|(_, needed)| !needed) {
+                old.why = format!("the new backup could not be checked ({e})");
+                *needed = true;
             }
         }
-        let go: HashSet<String> = (self.state.retired.iter().zip(&kept))
-            .filter(|(_, k)| k.is_none())
+        let go: HashSet<String> = (self.state.retired.iter().zip(&looked))
+            .filter(|(_, (_, needed))| !needed)
             .map(|(r, _)| r.settings_name.clone())
             .collect();
-        for (r, k) in self.state.retired.iter_mut().zip(&kept) {
-            r.kept = k.clone();
+        for (r, (old, needed)) in self.state.retired.iter_mut().zip(looked) {
+            r.kept = needed.then_some(old);
         }
         let failed = self.trash_old(&go, rep).await?;
         if failed > 0 {
@@ -608,7 +623,9 @@ impl Backup {
                     backup_id: r.backup_id.clone(),
                     versions: r.versions.iter().rev().map(|v| (*v, 0)).collect(),
                     only_there: None,
+                    deleted: 0,
                     examples: vec![],
+                    pinned: r.pinned,
                     why: "the next backup decides whether it is still needed".into(),
                 })
             })
@@ -619,15 +636,7 @@ impl Backup {
     pub fn old_backups_now(&self) -> Result<Vec<OldBackup>> {
         let now = self.coverage()?;
         (self.state.retired.iter())
-            .map(|r| {
-                Ok(self.needed(r, now.as_ref())?.unwrap_or_else(|| OldBackup {
-                    backup_id: r.backup_id.clone(),
-                    versions: vec![],
-                    only_there: Some(0),
-                    examples: vec![],
-                    why: "the new backup has every file of it".into(),
-                }))
-            })
+            .map(|r| Ok(self.look_at(r, now.as_ref())?.0))
             .collect()
     }
 
@@ -700,7 +709,7 @@ impl Backup {
         // The keys first: a record that is left over does no harm, a missing one would.
         self.save()?;
         for p in records {
-            IndexDb::remove(&p);
+            crate::checked_db::remove(&p);
         }
         Ok(failed)
     }

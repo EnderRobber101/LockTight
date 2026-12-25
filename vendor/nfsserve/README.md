@@ -15,8 +15,18 @@ This is nfsserve 0.11.0 (BSD 3-Clause, see LICENSE) with these LockTight changes
 * Writes are answered as unstable unless they were put on the disk, and `COMMIT` is implemented
   (`NFSFileSystem::commit()`). Upstream called every write stable and refused `COMMIT`.
 * `NFSFileSystem::space()`: `FSSTAT` reports real free space (upstream always said 1 TiB).
+* Folders of any length: `READDIR` goes on after the last entry of the answer before
+  (`NFSFileSystem::readdir_simple()` has `start_after`). Upstream began at the first entry every time, so a
+  folder that did not fit into one answer never ended. If not even one entry fits, the answer is `TOOSMALL`.
+* A request that fails inside (a panic) gets an I/O error as its answer (`nfs_handlers::failure()`). Without an
+  answer the client waits, and the program with it, for minutes.
+* Error replies have all the parts that RFC 1813 asks for. A `SETATTR` whose guard does not hold changes nothing.
+* `MKDIR` passes on the attributes that the client sent (`NFSFileSystem::mkdir()`).
+* `LINK` and `MKNOD` are answered with "not supported" and not with "no such procedure".
+* `ACCESS` does not offer EXECUTE for a file that has no execute bit.
+* `PATHCONF` says how long names can be (255 letters of UTF-16, counted in bytes) and that there are no hard links.
 
-`Cargo.toml` asks tokio for its `time` feature, which the last two need. Everything else is unchanged upstream code.
+`Cargo.toml` asks tokio for its `time` feature, which the time limits need. Everything else is unchanged upstream code.
 
 ---
 

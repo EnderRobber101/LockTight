@@ -11,10 +11,12 @@
 //! pass for "nothing is waiting".
 
 use crate::ino::OVERLAY_BASE;
+use crate::stage::{COPY, LIST};
 use locktight_core::attrs::Attrs;
 use locktight_core::catalog::{Catalog, NodeType};
 use locktight_core::consts::is_macos_clutter;
 use locktight_core::safe_write::{DestRoot, check_restore_room};
+use locktight_core::spelling::same;
 use locktight_core::{Error, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -119,14 +121,18 @@ pub fn inventory(vault_dir: &Path, cat: &Catalog) -> Result<Pending> {
 
 /// How many entries wait, without the vault's own list of files. For a hint, not for a decision.
 pub fn count(vault_dir: &Path) -> usize {
-    let l = rows(&vault_dir.join("stage/stage.db"))
-        .unwrap_or_default()
-        .rows;
+    let stage = vault_dir.join("stage");
+    let l = rows(&stage.join(LIST)).or_else(|_| rows(&stage.join(COPY)));
+    let l = l.unwrap_or_default().rows;
     l.iter().filter(|r| !is_macos_clutter(&r.name)).count()
 }
 
 fn read(stage: &Path, cat: &Catalog) -> Result<Pending> {
-    let db = stage.join("stage.db");
+    let db = stage.join(LIST);
+    // The next unlock mends it.
+    if let Some(why) = crate::stage::damage_at(stage)? {
+        return Err(Error::Invalid(format!("the list is damaged: {why}")));
+    }
     let files = data_files(&stage.join("data"))?;
     let rows = match std::fs::symlink_metadata(&db) {
         Ok(_) => rows(&db)?,
@@ -149,6 +155,8 @@ struct Staged {
     rows: Vec<Row>,
     why: HashMap<u64, String>,
     cleared: Vec<u64>,
+    /// Contents that were to be deleted.
+    given_up: HashSet<u64>,
 }
 
 fn rows(db: &Path) -> Result<Staged> {
@@ -157,10 +165,6 @@ fn rows(db: &Path) -> Result<Staged> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let check: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    if check != "ok" {
-        return Err(Error::Invalid(format!("the list is damaged: {check}")));
-    }
     // Older versions had fewer tables. A list without `rows` is not one of ours.
     let has = |t: &str| -> Result<bool> {
         Ok(db.query_row(
@@ -202,6 +206,12 @@ fn rows(db: &Path) -> Result<Staged> {
         let mut st = db.prepare("SELECT key FROM cleared ORDER BY key")?;
         for r in st.query_map([], |r| r.get::<_, i64>(0))? {
             out.cleared.push(r? as u64);
+        }
+    }
+    if has("given_up")? {
+        let mut st = db.prepare("SELECT key FROM given_up")?;
+        for r in st.query_map([], |r| r.get::<_, i64>(0))? {
+            out.given_up.insert(r? as u64);
         }
     }
     Ok(out)
@@ -268,16 +278,26 @@ impl Reader<'_> {
 
     /// The key of `name` in folder `dir`, as Finder shows it.
     fn lookup(&self, dir: u64, name: &str) -> Result<Option<u64>> {
-        let mut l = self.rows.rows.iter();
-        if let Some(r) = l.find(|r| !r.deleted && r.parent == dir && r.name == name) {
-            return Ok(Some(r.key));
+        let row = |fits: &dyn Fn(&str) -> bool| {
+            let mut l = self.rows.rows.iter();
+            l.find(|r| !r.deleted && r.parent == dir && fits(&r.name))
+                .map(|r| r.key)
+        };
+        if let Some(k) = row(&|n| n == name) {
+            return Ok(Some(k));
         }
-        if dir >= OVERLAY_BASE {
-            return Ok(None);
-        }
-        let n = self.cat.child(dir as i64, name)?;
-        Ok(n.map(|n| n.node_id as u64)
-            .filter(|k| !self.by_key.contains_key(k)))
+        let vault = match dir < OVERLAY_BASE {
+            true => self.cat.alike(dir as i64, name)?,
+            false => Vec::new(),
+        };
+        let mut vault = vault
+            .iter()
+            .filter(|n| !self.by_key.contains_key(&(n.node_id as u64)));
+        let there = vault.next();
+        Ok(match there.filter(|n| n.name == name) {
+            Some(n) => Some(n.node_id as u64),
+            None => row(&|n| same(n, name)).or(there.map(|n| n.node_id as u64)),
+        })
     }
 
     /// The tags that Finder shows for an item, where they are not the vault's.
@@ -413,7 +433,9 @@ impl Reader<'_> {
                 });
             }
         }
-        for (name, size) in std::mem::take(&mut self.files) {
+        let given_up = |name: &str| name.parse().is_ok_and(|k| self.rows.given_up.contains(&k));
+        let left = std::mem::take(&mut self.files).into_iter();
+        for (name, size) in left.filter(|(name, _)| !given_up(name)) {
             items.push(Item {
                 path: format!("/{UNNAMED}/{name}"),
                 what: What::Unnamed,
