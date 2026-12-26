@@ -14,7 +14,7 @@ At the end the vault is deleted: its files go to the Drive trash. Nothing else i
 touched, and that is checked. The passphrase is random; it and the recovery words stay in this
 program's memory. Uploads about 450 MiB and downloads about 300 MiB.
 """
-import hashlib, json, os, plistlib, secrets, shutil, socket, subprocess, sys, tempfile, time
+import collections, hashlib, json, os, plistlib, secrets, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -109,7 +109,7 @@ class Mount:
         raise SystemExit("timed out waiting for the upload")
 
     def files(self):
-        """Every file in the LockTight folder on Drive: {name: (size, belongs to this vault)}."""
+        """Every file in the LockTight folder on Drive, as in `listing`."""
         r = self.ctl(cmd="inspect")
         assert r["ok"], r
         return listing(r["data"])
@@ -131,8 +131,13 @@ class Mount:
 
 
 def listing(d):
-    """{name: (size, whether it belongs to the test vault)}"""
-    return {r["name"]: (r["size"], r["ours"]) for r in d["items"]}
+    """{(name, which copy): (size, whether it belongs to the test vault)}. Some files are there
+    twice under one name, such as the newest file list."""
+    files, seen = {}, collections.Counter()
+    for r in sorted(d["items"], key=lambda r: (r["name"], r["size"])):
+        seen[r["name"]] += 1
+        files[r["name"], seen[r["name"]]] = (r["size"], r["ours"])
+    return files
 
 
 def others(files):

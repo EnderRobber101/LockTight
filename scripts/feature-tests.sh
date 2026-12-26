@@ -87,6 +87,12 @@ obj() {
     fi
     echo "$n"
 }
+# Every copy of the file $1. The second one on a disk is called NAME~2.
+copies() { find "$D" -maxdepth 1 \( -name "$1" -o -name "$1~*" \); }
+both() { [ "$(copies "$1" | wc -l | tr -d ' ')" = 2 ]; }
+remove_all() { copies "$1" | while IFS= read -r f; do rm "$f"; done; }
+# The name of the newest file list.
+newest_list() { "$LT" inspect | awk '/catalog snapshot v/ { v = $NF; sub("v", "", v); if (v + 0 > max) { max = v + 0; n = $1 } } END { print n }'; }
 # Data blobs of parity group $1, in slot order.
 members() { "$LT" inspect 2>/dev/null | awk -v g="(group $1," '/ blob \(group / && index($0, g) { print $1 }'; }
 flip() { # flip FILE OFFSET: invert one bit at OFFSET
@@ -352,8 +358,9 @@ save_clean
 section "2. Encryption: what Google could see"
 
 scenario "the Drive folder"
+# On Google Drive a second copy has the same name. A disk needs another one.
 NON_UUID=$(find "$D" -maxdepth 1 -type f ! -name '.*' | xargs -n1 basename |
-    grep -cvE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+    grep -cvE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(~2)?$')
 expect "every name is random (UUID-shaped): $(count_drive) files" [ "$NON_UUID" = 0 ]
 SUBDIRS=$(find "$D" -mindepth 1 -type d ! -name Trash | wc -l | tr -d ' ')
 expect "no subfolders" [ "$SUBDIRS" = 0 ]
@@ -560,10 +567,20 @@ expect "repair restores it from this Mac's copy" rc_ok
 LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
 expect "a second Mac can then read every file" env LOCKTIGHT_HOME="$W/home2" bash -c "$(declare -f all_match); LT='$LT' W='$W' all_match"
 
+recover2() {
+    rm -rf "$W/home2"
+    LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
+}
+second_mac_reads_all() { env LOCKTIGHT_HOME="$W/home2" bash -c "$(declare -f all_match); LT='$LT' W='$W' all_match"; }
+
 scenario "catalog rolled back (newest catalog snapshot deleted from Drive)"
 restore_clean
-NEWEST=$("$LT" inspect | awk '/catalog snapshot v/ { v = $NF; sub("v", "", v); if (v + 0 > max) { max = v + 0; n = $1 } } END { print n }')
+NEWEST=$(newest_list)
+expect "there are two copies of the newest file list" both "$NEWEST"
 rm "$D/$NEWEST"
+recover2
+expect "one of them is enough for a new Mac" second_mac_reads_all
+remove_all "$NEWEST"
 N0=$(count_drive)
 lt ls /
 expect "this Mac refuses to use the older catalog" has "rollback detected"
@@ -584,19 +601,19 @@ lt ls /
 expect "the vault opens again" rc_ok
 lt verify --full
 expect "and a full verify is clean" has "^OK"
-rm -rf "$W/home2"
-LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
+expect "there are two copies again" both "$NEWEST"
+recover2
 expect "a new Mac recovers from it" rc_ok
 
 scenario "newest catalog snapshot tampered with"
 restore_clean
-NEWEST=$("$LT" inspect | awk '/catalog snapshot v/ { v = $NF; sub("v", "", v); if (v + 0 > max) { max = v + 0; n = $1 } } END { print n }')
+NEWEST=$(newest_list)
 flip "$D/$NEWEST" 5000
-recover2() {
-    rm -rf "$W/home2"
-    LOCKTIGHT_HOME="$W/home2" LOCKTIGHT_RECOVERY_WORDS="$WORDS" lt recover --backend "local:$W/drive" --kdf-memory-mib 8
-}
-second_mac_reads_all() { env LOCKTIGHT_HOME="$W/home2" bash -c "$(declare -f all_match); LT='$LT' W='$W' all_match"; }
+lt verify
+expect "this Mac notices that one of the two copies is damaged" has "is fine, but 1 damaged copy"
+recover2
+expect "a new Mac uses the other one" second_mac_reads_all
+flip "$D/$NEWEST~2" 6000
 lt verify
 expect "this Mac notices, although it works from its own copy" has "catalog snapshot v.* is damaged"
 recover2
@@ -611,8 +628,10 @@ expect "and reads every file bit-exact" second_mac_reads_all
 
 scenario "two catalog snapshots swapped"
 restore_clean
-read -r S1 S2 < <("$LT" inspect | awk '/catalog snapshot v/ { printf "%s ", $1 }')
-mv "$D/$S1" "$W/tmp.snap" && mv "$D/$S2" "$D/$S1" && mv "$W/tmp.snap" "$D/$S2"
+read -r S1 S2 < <("$LT" inspect | awk '/catalog snapshot v/ && !seen[$1]++ { printf "%s ", $1 }')
+for n in "" "~2"; do
+    mv "$D/$S1$n" "$W/tmp.snap" && mv "$D/$S2$n" "$D/$S1$n" && mv "$W/tmp.snap" "$D/$S2$n"
+done
 lt verify
 expect "this Mac notices (the newest name holds the older version)" has "contains version"
 recover2
@@ -624,7 +643,12 @@ expect "then a new Mac recovers and reads every file" second_mac_reads_all
 
 scenario "vault settings file (sealed to the recovery kit) damaged"
 restore_clean
-flip "$D/$(obj "vault config")" 3000
+CONFIG=$(obj "vault config")
+expect "there are two copies" both "$CONFIG"
+flip "$D/$CONFIG" 3000
+recover2
+expect "one good copy is enough for a new Mac" second_mac_reads_all
+flip "$D/$CONFIG~2" 4000
 lt verify
 expect "this Mac notices" has "settings file .* is damaged"
 recover2
@@ -637,13 +661,19 @@ expect "then a new Mac recovers and reads every file" second_mac_reads_all
 
 scenario "vault settings file deleted"
 restore_clean
-rm "$D/$(obj "vault config")"
+remove_all "$CONFIG"
 lt verify
 expect "this Mac notices" has "settings file .* is missing"
 lt repair -y
 expect "repair uploads a fresh copy" has "re-uploaded"
 recover2
 expect "then a new Mac recovers and reads every file" second_mac_reads_all
+remove_all "$CONFIG"
+lt mkdir /after-the-loss -y
+expect "without a repair the next change writes it again, and says so" has "LockTight wrote it again"
+expect "twice" both "$CONFIG"
+recover2
+expect "and a new Mac recovers and reads every file" second_mac_reads_all
 
 scenario "lease (lock file) damaged"
 restore_clean
