@@ -732,9 +732,11 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   review also asked for tests of power cuts, sleep and the app's windows. These and random histories of backups and of
   the Finder folder found 22 more problems, which are changed too. A package for an outside cryptographer is in
   [CRYPTO_REVIEW.md](CRYPTO_REVIEW.md).
-- **2026-12-25:** tests in unusual situations, asked for by the owner. Files on this Mac that are damaged or set back in time, late
+- **2026-12-24 to 26:** tests in unusual situations, asked for by the owner. Files on this Mac that are damaged or set back in time, late
   lists and lost answers of Google Drive, disks that are full or pulled out, several programs and Macs at once, names in
-  other spellings, 100,000 files, and files of more than 4 GiB. They found about 120 problems. All are changed but one that
+  other spellings, 100,000 files, and files of more than 4 GiB. They found about 130 problems. All are changed but one that
   did not come back (DESIGN.md §19). The main ones: a damaged file list on this Mac can no longer reach the vault; Finder
   changes and backups survive damage to LockTight's own notes; a Mac that was set back does not delete newer backups; a file
-  opens in Finder while its data is moved; and an upload into a large vault needs a tenth of the memory.
+  opens in Finder while its data is moved; and an upload into a large vault needs a tenth of the memory. The two small
+  files that a new Mac needs first, the settings and the newest file list, now have two copies each, and each upload looks
+  after them.

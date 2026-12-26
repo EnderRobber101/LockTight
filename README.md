@@ -51,10 +51,10 @@ What that means for its security:
   (of commit `322c135`) 21. The fifth, a release review of 2026-12-24, ran the changes for these and reported 4 more
   problems, three of which could lose data. All have been changed since, and each has a test. The reviewer has
   not checked these last changes yet.
-- Tests with random histories, power cuts and sleep then found 22 more problems. A second round (2026-12-24 and 25)
+- Tests with random histories, power cuts and sleep then found 22 more problems. A second round (2026-12-24 to 26)
   tried damaged files on the Mac, every failure that Google documents, full disks, several programs at once and other
-  unusual situations. It found about 120 more, some of which could lose data. All but one, which did not come back, are
-  changed, and nearly all have a test ([the list](docs/DESIGN.md#tests-in-unusual-situations-2026-12-24-and-25)). That
+  unusual situations. It found about 130 more, some of which could lose data. All but one, which did not come back, are
+  changed, and nearly all have a test ([the list](docs/DESIGN.md#tests-in-unusual-situations-2026-12-24-to-26)). That
   so many were left after five reviews is a reason to keep another copy of anything that cannot be replaced.
 - The security audit of 2026-12-23 was done by the same AI that wrote the code. It found and fixed 12
   problems, but it does not count as an independent review.

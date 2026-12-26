@@ -55,7 +55,7 @@ scripts/feature-tests.sh
 ```
 
 Each check prints ✓ or ✗, and the last line is the total, for example
-`Result: 181 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
+`Result: 191 passed, 0 failed`. `KEEP=1 scripts/feature-tests.sh` keeps the temporary folder so
 you can look at what the "Drive" folder holds.
 
 What it covers:
