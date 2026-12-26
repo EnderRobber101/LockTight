@@ -5,8 +5,9 @@
 //! after every step. Simulated crashes (every backend call failing from a random point on) must
 //! leave the vault in exactly the before- or the after-state, never anything in between, and the
 //! next operation must recover cleanly. Now and then stored objects are lost or damaged, as many
-//! as the parity can rebuild, and a repair (cut off too, at times) must bring them back. At the end, GC must leave no orphaned blobs and a fresh
-//! Mac must recover everything from the 24 words alone.
+//! as the parity can rebuild, and a repair (cut off too, at times) must bring them back. So are the
+//! settings and the newest file list, in one copy or in all of them. At the end, GC must leave no
+//! orphaned blobs and a fresh Mac must recover everything from the 24 words alone.
 //!
 //! Reproduce a failure with:
 //!   CHAOS_SEED=<seed> CHAOS_OPS=<n> cargo test -p locktight-core --test chaos -- --nocapture chaos_seed_1
@@ -18,11 +19,14 @@ use locktight_core::catalog::{BlobState, NodeType, ROOT_ID};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::Geometry;
 use locktight_core::home::Home;
+use locktight_core::names::config_name;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
+use locktight_core::writer::{CatalogRecovery, UnlockWith};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use sha2::{Digest, Sha256};
 use small_disk::{SmallDisk, Tight};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use storage::{End, Kind, Storage};
@@ -47,6 +51,10 @@ fn settings() -> Settings {
         download_concurrency: 4,
         ..Default::default()
     }
+}
+
+fn sum(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
 }
 
 fn under(path: &str, prefix: &str) -> bool {
@@ -99,6 +107,16 @@ struct World {
     log: Vec<String>,
     crashes: u32,
     repairs: u32,
+    /// How often the settings or the newest file list were harmed.
+    harms: u32,
+    /// Uploads that could not see that no copy of the settings was good.
+    hidden: u32,
+    /// How often that happened while an upload was unfinished.
+    unfinished: u32,
+    /// Since the last repair.
+    harmed: bool,
+    /// What harm left behind. A copy of a small file is good if it is none of these.
+    spoiled: HashSet<String>,
     crash_before: u32,
     crash_after: u32,
     // Bookkeeping applied only once we know whether the op took effect.
@@ -165,6 +183,11 @@ impl World {
             log: vec![],
             crashes: 0,
             repairs: 0,
+            harms: 0,
+            hidden: 0,
+            unfinished: 0,
+            harmed: false,
+            spoiled: HashSet::new(),
             crash_before: 0,
             crash_after: 0,
             pending_undo: None,
@@ -520,6 +543,12 @@ impl World {
             "corrupt files {:?}",
             rep.files_corrupt
         );
+        assert!(
+            self.harmed || rep.control_problems.is_empty(),
+            "{}",
+            self.describe_failure(&format!("{:?}", rep.control_problems))
+        );
+        let v = self.vault.as_mut().unwrap();
         if !may_orphan && !rep.orphan_blobs.is_empty() {
             // A late list can still have a file that was deleted. One that is up to date has not.
             self.storage.prompt(true);
@@ -609,6 +638,213 @@ impl World {
             panic!("{}", self.describe_failure(&format!("not repaired: {e}")));
         }
         self.repairs += 1;
+        self.harmed = false;
+    }
+
+    /// The recovery words alone must open the vault on another Mac, with all that is in it. Without
+    /// the newest list that Mac cannot know that there was one, and has what an earlier one says.
+    async fn opens_on_a_new_mac(&mut self) -> locktight_core::Result<()> {
+        self.storage.trouble(false);
+        self.storage.prompt(true);
+        let name = self.next("new-mac");
+        let dir = self.tmp.join(name);
+        let r = Vault::recover(
+            &Home::new(&dir).unwrap(),
+            self.storage.spec(),
+            self.storage.open_elsewhere(),
+            &self.words,
+            b"other mac",
+            KdfParams::INSECURE_FAST,
+            settings(),
+        )
+        .await;
+        self.storage.prompt(false);
+        self.storage.trouble(true);
+        let _ = std::fs::remove_dir_all(dir);
+        let (there, here) = (r?, self.v().version());
+        if there.version() < here {
+            let said = format!("it has version {} instead of {here}", there.version());
+            return Err(locktight_core::Error::Rollback(said));
+        }
+        let all = there.catalog().subtree(ROOT_ID, false).unwrap();
+        let mut files: Vec<String> = (all.into_iter())
+            .filter(|(_, n)| n.node_type == NodeType::File)
+            .map(|(p, _)| p)
+            .collect();
+        files.sort();
+        assert!(files.iter().eq(self.model.keys()), "a new Mac has others");
+        Ok(())
+    }
+
+    /// Lose or damage the settings or the newest file list: one copy of it, or every one.
+    ///
+    /// One is enough for a new Mac. Without any, only this Mac can put the file back: the settings
+    /// with its next upload, and the list when the person asks for it.
+    async fn harm_small_files(&mut self) {
+        let v = self.vault.as_ref().unwrap();
+        let (list, settings) = (
+            v.object_names().snapshot(v.version()),
+            config_name(&v.config.recovery_public),
+        );
+        let is_list = self.rng.random_bool(0.5);
+        let name = if is_list { &list } else { &settings };
+        let ids = self.storage.named(name);
+        if ids.is_empty() {
+            return;
+        }
+        self.harm(ids, if is_list { "file lists" } else { "settings" });
+        // Copies that were harmed earlier may be among those that are left.
+        let lists = self.good_copies(&list);
+        let opens = self.opens_on_a_new_mac().await;
+        match opens {
+            Ok(()) => assert!(lists > 0 && !self.no_settings(), "it opens without them"),
+            Err(e) if lists > 0 && !self.no_settings() => {
+                let said = format!("one good copy is not enough: {e}");
+                panic!("{}", self.describe_failure(&said));
+            }
+            Err(_) => {}
+        }
+        if lists == 0 {
+            self.put_list_back().await;
+        }
+    }
+
+    /// This Mac was cut off before it had published its newest list, or before it knew that it had.
+    /// Now harm is done to the newest list that storage has, or to the settings. This Mac still has
+    /// everything, so it opens the vault and goes on with the upload.
+    async fn harm_an_unfinished_upload(&mut self) {
+        let v = self.vault.as_ref().unwrap();
+        let (names, settings) = (v.object_names(), config_name(&v.config.recovery_public));
+        let is_list = self.rng.random_bool(0.8);
+        let lists = (1..=v.version()).rev().map(|n| names.snapshot(n));
+        let ids = match is_list {
+            true => lists
+                .map(|n| self.storage.named(&n))
+                .find(|l| !l.is_empty()),
+            false => Some(self.storage.named(&settings)),
+        };
+        let Some(ids) = ids.filter(|l| !l.is_empty()) else {
+            return;
+        };
+        self.harm(ids, if is_list { "file lists" } else { "settings" });
+        if self.rng.random_bool(0.7) {
+            self.reopen().await;
+        }
+        // One good copy is enough to see that the upload was finished.
+        let newest = names.snapshot(self.v().version());
+        assert!(
+            !self.v().is_published() || self.good_copies(&newest) > 0,
+            "{}",
+            self.describe_failure("it counts as published, and no copy is good")
+        );
+    }
+
+    /// Lose or damage one of these files, or all.
+    fn harm(&mut self, mut ids: Vec<String>, what: &str) {
+        let there = ids.len();
+        if self.rng.random_bool(0.5) {
+            ids = vec![ids.swap_remove(self.rng.random_range(0..there))];
+        }
+        let mut said = Vec::new();
+        for id in &ids {
+            let mut d = self.storage.read(id);
+            let i = self.rng.random_range(0..d.len());
+            said.push(match self.rng.random_range(0..3) {
+                0 => {
+                    self.storage.remove(id);
+                    "lost"
+                }
+                1 => {
+                    d[i] ^= 1 << self.rng.random_range(0..8);
+                    self.spoiled.insert(sum(&d));
+                    self.storage.write(id, d);
+                    "changed"
+                }
+                _ => {
+                    d.truncate(i);
+                    self.spoiled.insert(sum(&d));
+                    self.storage.write(id, d);
+                    "cut short"
+                }
+            });
+        }
+        self.log.push(format!(
+            "   HARM to {} of the {there} {what}: {}",
+            ids.len(),
+            said.join(", ")
+        ));
+        self.harms += 1;
+        self.harmed = true;
+    }
+
+    /// How many copies of a small file there are in storage that no harm was done to.
+    fn good_copies(&self, name: &str) -> usize {
+        let ids = self.storage.named(name);
+        let good = |id: &&String| !self.spoiled.contains(&sum(&self.storage.read(id)));
+        ids.iter().filter(good).count()
+    }
+
+    /// No copy of the settings is good, so no new Mac can open the vault.
+    fn no_settings(&self) -> bool {
+        let config = &self.vault.as_ref().unwrap().config;
+        self.good_copies(&config_name(&config.recovery_public)) == 0
+    }
+
+    /// Opening never publishes: an unfinished upload waits for a reviewed resume, which is what the
+    /// person does next.
+    async fn resume(&mut self) {
+        let v = self.vault.as_mut().unwrap();
+        if !v.pending_work().unwrap().is_empty() {
+            let plan = v.plan_resume().await.unwrap();
+            if !plan.is_empty() {
+                v.execute_resume(plan.token).await.unwrap();
+                self.log.push("   resumed the unfinished upload".into());
+            }
+        }
+    }
+
+    /// Storage has no good copy of the newest list. The same process repairs that, or another one.
+    async fn put_list_back(&mut self) {
+        let again = self.rng.random_bool(0.5);
+        let crash = self.rng.random_bool(0.4);
+        if crash {
+            self.crash_within(40);
+        }
+        let mut r = Err(locktight_core::Error::Invalid("another process".into()));
+        if !again {
+            r = self.repair().await;
+        }
+        self.storage.back();
+        if let Err(e) = r {
+            self.log.push(format!("   the list is not back: {e}"));
+            // Without any list a repair refers to this second way.
+            let second = e.to_string().contains("Restore File List");
+            let said = self.describe_failure("not repaired");
+            assert!(again || crash || second, "{said}");
+            self.vault = None;
+            let key = UnlockWith::Passphrase(PW);
+            let storage = self.storage.open();
+            self.storage.prompt(true);
+            let mut rec =
+                CatalogRecovery::open(&self.home, self.id, storage, key, settings()).unwrap();
+            let plan = rec.plan().await.unwrap();
+            if plan.allowed {
+                rec.publish(plan.token).await.unwrap();
+                self.log.push("   put back from this Mac".into());
+            }
+            drop(rec);
+            self.storage.prompt(false);
+            self.reopen().await;
+            self.may_have_orphans = true;
+            // A Mac whose disk was full could not note that the upload was done. Then it is still to
+            // do, and the plan above says so.
+            self.resume().await;
+        }
+        if let Err(e) = self.opens_on_a_new_mac().await
+            && !self.no_settings()
+        {
+            panic!("{}", self.describe_failure(&format!("a new Mac: {e}")));
+        }
     }
 
     /// The storage fails for good within that many calls.
@@ -734,6 +970,8 @@ async fn run_chaos(seed: u64, ops: usize, kind: Kind, tight: Tight) {
         }
         let before = w.model.clone();
         let late = w.storage.late_lists();
+        let version = w.v().version();
+        let (no_settings, unfinished) = (w.no_settings(), w.unfinished);
         let which = w.rng.random_range(0..100);
         let (desc, expected, result) = match which {
             0..30 => w.op_put_new().await,
@@ -784,16 +1022,13 @@ async fn run_chaos(seed: u64, ops: usize, kind: Kind, tight: Tight) {
             } else {
                 w.log.push("   the same process goes on".into());
             }
-            // Opening never publishes: an unfinished upload waits for a reviewed resume, which
-            // is what the person does next.
-            let v = w.v();
-            if !v.pending_work().unwrap().is_empty() {
-                let plan = v.plan_resume().await.unwrap();
-                if !plan.is_empty() {
-                    v.execute_resume(plan.token).await.unwrap();
-                    w.log.push("   resumed the unfinished upload".into());
-                }
+            if !w.v().is_published() && w.rng.random_bool(0.4) {
+                w.harm_an_unfinished_upload().await;
+                w.unfinished += 1;
             }
+            w.resume().await;
+            // What they say is for the step in which it happened.
+            w.v().take_notes();
         }
         let got = w.vault_contents().await;
         let took_effect = if got == expected {
@@ -837,6 +1072,32 @@ async fn run_chaos(seed: u64, ops: usize, kind: Kind, tight: Tight) {
         if desc == "gc" && result.is_ok() && w.storage.late_lists() == late {
             w.may_have_orphans = false;
         }
+        // Every upload looks after the settings, and says so. One that was cut off can have done it.
+        if no_settings {
+            let uploaded = result.is_ok() && w.v().version() > version;
+            let notes = w.v().take_notes();
+            let said = notes.iter().any(|n| n.contains("LockTight wrote it again"));
+            // The harm is not in a late list, and the next upload sees it.
+            let hidden = w.storage.late_lists() > late;
+            let fixed = !w.no_settings();
+            assert!(
+                !uploaded || (fixed && said) || (!fixed && hidden),
+                "{}",
+                w.describe_failure(&format!(
+                    "the settings were not there: fixed {fixed}, late list {hidden}, {notes:?}"
+                ))
+            );
+            if fixed && let Err(e) = w.opens_on_a_new_mac().await {
+                panic!("{}", w.describe_failure(&format!("a new Mac: {e}")));
+            }
+            w.hidden += u32::from(uploaded && !fixed);
+        }
+        if w.unfinished > unfinished
+            && !w.no_settings()
+            && let Err(e) = w.opens_on_a_new_mac().await
+        {
+            panic!("{}", w.describe_failure(&format!("a new Mac: {e}")));
+        }
         // CHAOS_FULL=1 checks parity after every step, which names the step at fault.
         let full = step % 10 == 9 || std::env::var_os("CHAOS_FULL").is_some();
         w.check_invariants(full).await;
@@ -850,10 +1111,20 @@ async fn run_chaos(seed: u64, ops: usize, kind: Kind, tight: Tight) {
                 w.describe_failure("the repair changed what the vault holds")
             );
         }
+        if w.rng.random_bool(0.06) {
+            w.harm_small_files().await;
+            w.check_invariants(true).await;
+            assert!(w.vault_contents().await == w.model);
+        }
     }
 
-    // Final: GC everything, then there must be no orphans and nothing pending.
+    // Final: GC everything, then there must be no orphans and nothing pending. A damaged copy next to
+    // a good one stays until a repair.
     w.storage.trouble(false);
+    if w.harmed {
+        w.repair().await.unwrap();
+        w.harmed = false;
+    }
     let v = w.v();
     let plan = v.plan_gc(None).await.unwrap();
     v.execute_gc(plan).await.unwrap();
@@ -950,14 +1221,17 @@ async fn run_chaos(seed: u64, ops: usize, kind: Kind, tight: Tight) {
         w.storage.seen.assert_one_content_per_key()
     );
     eprintln!(
-        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {}, {} repairs",
+        "chaos seed {seed}: {ops} ops, {} files ({} bytes), {} crashes ({} rolled back, {} took effect), {}, {} repairs, {} harms to small files ({} not in a late list, {} in an unfinished upload)",
         w.model.len(),
         w.model.values().map(|v| v.len()).sum::<usize>(),
         w.crashes,
         w.crash_before,
         w.crash_after,
         w.storage.failures(),
-        w.repairs
+        w.repairs,
+        w.harms,
+        w.hidden,
+        w.unfinished
     );
 }
 

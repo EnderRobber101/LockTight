@@ -131,6 +131,15 @@ pub async fn current_holder(
         .map(|r| (r.holder, r.expires_at)))
 }
 
+/// Which install wrote last, whether its lease still counts or not. `None` if that is not known.
+pub async fn last_holder(
+    backend: &DynBackend,
+    codec: &LockCodec,
+    policy: &RetryPolicy,
+) -> Result<Option<String>> {
+    Ok(read_lock(backend, codec, policy).await?.map(|r| r.holder))
+}
+
 const TAKEN_OVER: &str = "another Mac began to change this vault while this one was at it, asleep \
                           or offline, so nothing was published here";
 const LEASE_GONE: &str = "the file in the storage that says which Mac is changing this vault is \

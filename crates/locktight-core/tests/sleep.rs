@@ -2,6 +2,8 @@
 //! happens in between, but the world has moved on: connections are gone, the lease has run out,
 //! and another Mac may have taken the vault over.
 
+mod copies;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -257,14 +259,9 @@ async fn a_mac_that_wakes_up_never_replaces_what_another_one_published() {
         assert!(fx.b.read_to_memory("/late.txt").await.is_err(), "{what}");
         let rep = fx.b.verify(true).await.unwrap();
         assert!(rep.is_clean(), "{what}: {rep:?}");
-        let mut lists: Vec<String> = Vec::new();
-        for o in fx.storage.list().await.unwrap() {
-            lists.push(o.name);
-        }
-        let all = lists.len();
-        lists.sort();
-        lists.dedup();
-        assert_eq!(all, lists.len(), "{what}: two files with one name");
+        // Both copies of its list are B's.
+        let small = copies::small_files(&fx.b, &fx.storage).await;
+        assert_eq!((small.settings, small.newest_list), (2, 2), "{what}");
         // A sees B's version too, and is read-only now.
         fx.a.sync_down(false).await.unwrap();
         assert_eq!(fx.a.version(), theirs, "{what}");
@@ -280,7 +277,8 @@ async fn a_mac_that_wakes_up_never_replaces_what_another_one_published() {
     }
 }
 
-/// Nobody else touched the vault meanwhile: the upload goes on and ends well, with one file list.
+/// Nobody else touched the vault meanwhile: the upload goes on and ends well, and its file list is
+/// there no more often than it should be.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mac_that_wakes_up_goes_on_with_its_upload() {
     for at in [At::Start, At::Lost, At::Answered] {
@@ -301,14 +299,8 @@ async fn a_mac_that_wakes_up_goes_on_with_its_upload() {
         ));
         assert_eq!(fx.b.read_to_memory("/late.txt").await.unwrap(), b"from A");
         assert!(fx.b.verify(true).await.unwrap().is_clean());
-        let mut names: Vec<String> = Vec::new();
-        for o in fx.storage.list().await.unwrap() {
-            names.push(o.name);
-        }
-        let all = names.len();
-        names.sort();
-        names.dedup();
-        assert_eq!(all, names.len(), "{at:?}: two files with one name");
+        let small = copies::small_files(&fx.a, &fx.storage).await;
+        assert_eq!((small.settings, small.newest_list), (2, 2), "{at:?}");
         put(&mut fx.a, &dir, "next.txt", b"next").await.unwrap();
     }
 }

@@ -10,7 +10,7 @@ use locktight_core::backend::{BackendSpec, DynBackend};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Folder,
     Drive,
@@ -238,6 +238,13 @@ impl Storage {
         };
         let l = self.files().into_iter().map(|(id, _)| id);
         l.filter(is).collect()
+    }
+
+    pub fn name_of(&self, id: &str) -> String {
+        match &self.place {
+            Place::Folder { .. } => id.split('~').next().unwrap().to_string(),
+            Place::Drive { fake, .. } => fake.0.lock().unwrap().files[id].name.clone(),
+        }
     }
 
     pub fn read(&self, id: &str) -> Vec<u8> {

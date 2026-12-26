@@ -4,6 +4,8 @@
 //! None of it is the only copy of anything. So whatever happens to it, the work goes on, nothing
 //! is reported that is not so, and nothing is left behind.
 
+mod copies;
+
 use Damage::*;
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
@@ -612,7 +614,7 @@ fn the_record_of_a_repair_can_be_damaged() {
 
 /// How many large objects are on storage besides the blobs and parity the vault knows. All of them
 /// must be there.
-fn others(p: &Place, v: &Vault) -> usize {
+fn every_blob_once(p: &Place, v: &Vault) {
     let c = v.catalog();
     let blobs = c.blobs().unwrap().into_iter().map(|b| b.blob_id);
     let mut known: Vec<String> = blobs.map(|id| blob_name(&id)).collect();
@@ -629,9 +631,8 @@ fn others(p: &Place, v: &Vault) -> usize {
         .map(|f| f.file_name().to_string_lossy().into_owned())
         // A file that was being written when the process was killed is removed a week later.
         .filter(|n| !n.starts_with('.'));
-    let (ours, others): (Vec<_>, Vec<_>) = large.partition(|n| known.contains(n));
+    let ours: Vec<_> = large.filter(|n| known.contains(n)).collect();
     assert_eq!(ours.len(), known.len());
-    others.len()
 }
 
 /// The next repair after one that was cut off. Afterwards nothing is on storage that the vault
@@ -651,11 +652,15 @@ async fn repaired(p: &Place, v: &mut Vault, want: &Model) {
     healthy(v, want).await;
     let plan = v.plan_gc(None).await.unwrap();
     assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    every_blob_once(p, v);
+    let small = copies::small_files(v, &p.storage()).await;
     assert_eq!(
-        others(p, v),
-        4,
-        "two file lists, the settings and the sealed keys"
+        (small.settings, small.newest_list, small.others),
+        (2, 2, 0),
+        "{small:?}"
     );
+    // The process can have been killed before it wrote the second one.
+    assert!((1..=2).contains(&small.earlier_lists), "{small:?}");
     // The next write of any kind removes what a killed repair left on this Mac.
     v.mkdir("/one more").await.unwrap();
     assert!(p.files("repair").is_empty());

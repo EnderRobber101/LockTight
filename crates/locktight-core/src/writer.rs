@@ -13,7 +13,7 @@
 //!   Mac's last verified copy instead, after showing its version and date and checking what
 //!   storage holds.
 
-use crate::backend::{DynBackend, ObjectKind};
+use crate::backend::DynBackend;
 use crate::catalog::{Catalog, NodeType, ROOT_ID};
 use crate::crypto::{SecretKey32, sha512};
 use crate::error::{Error, Result};
@@ -22,6 +22,7 @@ use crate::lease::current_holder;
 use crate::names::ObjectName;
 use crate::preflight::{ChangeSet, FileChange, Overwrite, Rename};
 use crate::vault::{Settings, SyncOutcome, Vault};
+use crate::write_gate::WriteGate;
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -219,7 +220,7 @@ impl Vault {
         }
         // No `--force-unlock` here: a live lease means the other Mac is still working.
         let force = std::mem::replace(&mut self.settings.force_unlock, false);
-        let r = self.acquire_lease().await;
+        let r = self.look_and_lock().await;
         self.settings.force_unlock = force;
         if let Err(e) = r {
             let _ = self.release().await;
@@ -232,9 +233,7 @@ impl Vault {
         }
         let r = async {
             if let SyncOutcome::LocalAheadReadOnly(v) = self.sync_down(false).await? {
-                return Err(Error::PendingUpload(format!(
-                    "catalog v{v} on this Mac was never published"
-                )));
+                return Err(self.unfinished_upload(v));
             }
             if self.takeover_token()? != token {
                 return Err(Error::Stale(
@@ -259,8 +258,12 @@ impl Vault {
         Ok(v)
     }
 
-    /// Work an interruption left behind, from local state only.
+    /// Work an interruption left behind, from local state only. While another program on this Mac
+    /// changes the vault, what is not finished is its work.
     pub fn pending_work(&self) -> Result<PendingWork> {
+        if !self.has_gate() && WriteGate::is_held(&self.dir) {
+            return Ok(PendingWork::default());
+        }
         let publish_version =
             (self.version() > self.state.uploaded_version).then(|| self.version());
         // Another Mac's list is that Mac's to finish.
@@ -292,15 +295,16 @@ impl Vault {
         let publish_version = (l > self.state.uploaded_version).then_some(l);
         let mut changes = ChangeSet::new("resume an unfinished upload");
         if publish_version.is_some() {
-            let old = if r > 0 {
-                Some(Catalog::from_serialized(&self.download_snapshot(r).await?)?)
-            } else {
-                None
-            };
+            let old = self.list_before(l, &remote).await?;
             diff_catalogs(old.as_ref(), &self.catalog, &mut changes)?;
-            changes.notes.push(format!(
-                "publishes catalog v{l} from this Mac (storage has v{r})"
-            ));
+            let there = match r {
+                0 => "storage has none".to_string(),
+                _ if r == l => "what arrived of it is damaged".to_string(),
+                _ => format!("storage has v{r}"),
+            };
+            changes
+                .notes
+                .push(format!("publishes catalog v{l} from this Mac ({there})"));
         }
         let mut ids: Vec<String> = Vec::new();
         let mut removal_bytes = 0u64;
@@ -340,6 +344,22 @@ impl Vault {
         })
     }
 
+    /// The newest file list before `l` that storage has, to show what `l` changes. This Mac kept a
+    /// copy of the last one it published. One that is damaged there and not kept here is skipped.
+    async fn list_before(&self, l: u64, remote: &[u64]) -> Result<Option<Catalog>> {
+        for v in remote.iter().rev().filter(|v| **v < l) {
+            let list = match self.signed_copy(*v) {
+                Some(c) => Ok(c.sqlite),
+                None => self.download_snapshot(*v).await,
+            };
+            match list {
+                Err(Error::Integrity(why)) => tracing::warn!("the file list before v{l}: {why}"),
+                list => return Catalog::from_serialized(&list?).map(Some),
+            }
+        }
+        Ok(None)
+    }
+
     /// Finish what [`Vault::plan_resume`] showed: publish the pending catalog and delete the
     /// queued objects. Refuses with [`Error::Stale`] (writing nothing to the vault) if anything
     /// differs from the preview.
@@ -361,6 +381,8 @@ impl Vault {
                 self.upload_snapshot().await?; // also deletes the queued objects
                 rep.published = Some(v);
             } else {
+                // As in the upload that was cut off: first the second copy of the list.
+                self.second_list_again().await;
                 self.process_pending_gc().await?;
             }
             rep.removed = plan.removals;
@@ -531,8 +553,7 @@ impl Vault {
                 return Err(Error::Invalid(plan.reason));
             }
             let v = plan.local_version;
-            let signed = self.signed_copy(v);
-            if signed.is_some() != plan.signed_copy {
+            if self.signed_copy(v).is_some() != plan.signed_copy {
                 return Err(Error::Stale(
                     "this Mac's copy changed since the preview; review Restore File List again"
                         .into(),
@@ -540,17 +561,8 @@ impl Vault {
             }
             self.check_writer()?;
             self.claim_writer = false;
-            let (data, sig) = match signed {
-                Some(c) => (c.data, c.signature),
-                None => self.sign_catalog(v).await?,
-            };
             let damaged = self.snapshot_copies(v).await?.bad;
-            let name = self.keys.names().snapshot(v);
-            let id = self
-                .add_copy(ObjectKind::Catalog, &name, data.clone())
-                .await?;
-            self.catalog.set_snapshot_uploaded(v, &sig, &id)?;
-            self.keep_signed(v, &data);
+            self.put_list_back(v).await?;
             self.state.uploaded_version = v;
             self.state.high_water = self.state.high_water.max(v);
             self.save_state()?;

@@ -533,6 +533,7 @@ impl Vault {
                 strays_trashed += 1;
             }
         }
+        self.second_list_again().await;
         Ok(GcReport {
             purged_nodes: plan.purge.len(),
             blobs_deleted: plan.blobs.len(),

@@ -341,10 +341,10 @@ async fn destroy_trashes_one_vault_and_can_be_undone() {
         .unwrap()
         .into_iter()
         .filter(|(_, w)| w.is_some())
-        .map(|(o, _)| o.name)
+        .map(|(o, _)| o.id)
         .collect();
     assert!(
-        a_files.len() >= 4,
+        a_files.len() >= 6,
         "config, lease, snapshot(s) and a blob: {a_files:?}"
     );
     let before = regular_files(&lt);
@@ -410,15 +410,12 @@ async fn destroy_trashes_one_vault_and_can_be_undone() {
     assert!(a2.verify(true).await.unwrap().is_clean());
 }
 
-/// Name on storage of the object `inspect_remote` describes with `what`.
-async fn object_named(v: &Vault, what: &str) -> String {
-    v.inspect_remote()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|(_, d)| d.as_deref().is_some_and(|d| d.contains(what)))
+/// The files on storage that `inspect_remote` describes with `what`.
+async fn objects_named(v: &Vault, what: &str) -> Vec<String> {
+    (v.inspect_remote().await.unwrap().into_iter())
+        .filter(|(_, d)| d.as_deref().is_some_and(|d| d.contains(what)))
         .map(|(o, _)| o.id)
-        .unwrap_or_else(|| panic!("no object described as {what:?}"))
+        .collect()
 }
 
 fn flip(path: &Path, off: u64) {
@@ -512,9 +509,9 @@ async fn damage_is_attributed_to_exactly_the_files_it_touches() {
     assert!(v.read_to_memory("/b-big.bin").await.is_err());
 }
 
-/// The vault settings file and the newest catalog snapshot: damage is noticed by this Mac
-/// (which works from its own copies), a new Mac refuses with a clear message and leaves nothing
-/// half set up, and `repair` uploads fresh copies from this Mac so recovery works again.
+/// The vault settings file and the newest catalog snapshot, both copies of them: damage is noticed
+/// by this Mac (which works from its own copies), a new Mac refuses with a clear message and leaves
+/// nothing half set up, and `repair` uploads fresh copies from this Mac so recovery works again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn damaged_settings_and_catalog_are_detected_and_reuploaded() {
     let tmp = tempfile::tempdir().unwrap();
@@ -526,18 +523,25 @@ async fn damaged_settings_and_catalog_are_detected_and_reuploaded() {
     write(&src.join("notes.txt"), b"keep me");
     let plan = v.plan_put(&[src.join("notes.txt")], "/").unwrap();
     v.execute_put(plan).await.unwrap();
-    let newest = format!("catalog snapshot v{}", v.version());
 
     for (what, damage) in [
         ("vault config", "flip"),
         ("vault config", "delete"),
-        (newest.as_str(), "flip"),
+        ("catalog snapshot", "flip"),
     ] {
-        let name = object_named(&v, what).await;
-        if damage == "flip" {
-            flip(&lt.join(&name), 5000);
-        } else {
-            std::fs::remove_file(lt.join(&name)).unwrap();
+        // Settings that were made again are in a newer list: the other Macs know them by it.
+        let what = match what {
+            "catalog snapshot" => format!("{what} v{}", v.version()),
+            _ => what.to_string(),
+        };
+        let both = objects_named(&v, &what).await;
+        assert_eq!(both.len(), 2, "{what}");
+        for name in both {
+            if damage == "flip" {
+                flip(&lt.join(&name), 5000);
+            } else {
+                std::fs::remove_file(lt.join(&name)).unwrap();
+            }
         }
         let rep = v.verify(false).await.unwrap();
         assert_eq!(rep.control_problems.len(), 1, "{what} {damage}: {rep:?}");
@@ -566,7 +570,7 @@ async fn damaged_settings_and_catalog_are_detected_and_reuploaded() {
         drop(v2);
     }
     // Damaged copies went to the trash, not deleted.
-    assert!(std::fs::read_dir(lt.join("Trash")).unwrap().count() >= 2);
+    assert_eq!(std::fs::read_dir(lt.join("Trash")).unwrap().count(), 4);
 }
 
 /// "Recently Deleted" in the app: each deleted file or folder appears once (not everything inside

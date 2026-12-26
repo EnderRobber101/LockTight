@@ -418,7 +418,7 @@ impl Vault {
                     control.push(p);
                 }
                 Err(why) => unrepairable.push(Unrepairable {
-                    object: p.to_string(),
+                    object: p.file().to_string(),
                     reason: why,
                     files: vec![],
                 }),
@@ -435,12 +435,11 @@ impl Vault {
             );
         }
         for u in &unrepairable {
-            changes.notes.push(format!(
-                "cannot repair {}: {} ({} file(s) affected)",
-                u.object,
-                u.reason,
-                u.files.len()
-            ));
+            let files = match u.files.len() {
+                0 => String::new(),
+                n => format!(" ({n} file(s) affected)"),
+            };
+            (changes.notes).push(format!("cannot repair {}: {}{files}", u.object, u.reason));
         }
         let interrupted = journal_exists(&self.dir);
         if interrupted {
@@ -490,14 +489,7 @@ impl Vault {
             return Err(e);
         }
         let r = async {
-            let settled = self.settle_repair_journal().await?;
-            if settled.is_some() && plan.stripes.is_empty() && plan.tail.is_none() {
-                return Ok::<_, Error>(RepairReport {
-                    version: self.version(),
-                    failed: plan.unrepairable.clone(),
-                    ..Default::default()
-                });
-            }
+            self.settle_repair_journal().await?;
             let mut rep = if plan.stripes.is_empty() && plan.tail.is_none() {
                 RepairReport {
                     version: self.version(),
@@ -511,7 +503,18 @@ impl Vault {
                 // Look again: rebuilding blobs above may already have uploaded a newer snapshot.
                 let still = self.check_control_files().await?;
                 rep.control_fixed = self.fix_control_files(&still).await?;
+                // The other Macs know the settings file by its checksum in the file list.
+                if !self.config_is_known_to_all()? && self.is_published() {
+                    self.txn_begin()?;
+                    if let Err(e) = self.txn_commit() {
+                        self.txn_rollback();
+                        return Err(e);
+                    }
+                    self.upload_snapshot().await?;
+                    rep.version = self.version();
+                }
             }
+            self.second_copies().await;
             Ok::<_, Error>(rep)
         }
         .await;

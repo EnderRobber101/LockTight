@@ -4,6 +4,8 @@
 //! permissions and dates go both ways (A19), changes to the file list can be reviewed (A20), and
 //! folders count when they are deleted (A21).
 
+mod copies;
+
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{
@@ -337,8 +339,7 @@ async fn a5_a_replacement_can_be_cut_off_anywhere() {
             for cut in 0..60 {
                 let case = format!("{record:?}, confirming: {confirming}, cut {cut}");
                 let (fx, old) = Fx::raw().await;
-                let stranger = strangers(&fx.drive()).len();
-                let count = fx.stored().len();
+                let strangers = strangers(&fx.drive()).len();
                 let Fx { tmp, id, v } = fx;
                 drop(v);
                 let drive = tmp.path().join("drive");
@@ -383,9 +384,10 @@ async fn a5_a_replacement_can_be_cut_off_anywhere() {
                 fx.clean().await;
                 let (_other, mut v) = new_mac(&drive, &shown).await.unwrap();
                 assert_eq!(v.read_to_memory("/a.txt").await.unwrap(), b"a", "{case}");
-                // No settings file is left over: a blob and a second file list came, no more.
-                assert!(fx.stored().len() <= count + 2, "{case}");
-                assert_eq!(stranger, 2);
+                // No settings file for other words is left over, whoever has seen those or not.
+                let small = copies::small_files(&fx.v, fx.v.backend()).await;
+                assert_eq!(small.settings, 2, "{case}");
+                assert_eq!(small.others, strangers, "{case}");
                 if finished {
                     break;
                 }

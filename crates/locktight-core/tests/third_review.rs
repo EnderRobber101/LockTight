@@ -3,6 +3,8 @@
 //! have its recovery words, whatever happened to this Mac's record of it (R4). An approval to put
 //! the file list back is for what was shown, not for as many missing files of other names (R7).
 
+mod copies;
+
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{
     Backend, BackendSpec, BlobUpload, DynBackend, ObjectInfo, ObjectKind, RetryPolicy,
@@ -601,7 +603,6 @@ async fn the_earlier_words_work_until_the_new_ones_are_shown() {
     for keep_the_old in [true, false] {
         let (mac, old) = Mac::with_the_older_versions_vault();
         let files = mac.restore(&old).await.unwrap();
-        let count = mac.stored().len();
         let mut v = mac.open().await;
         // Asked for twice: the first of the new kits was lost as well.
         let lost = v.new_recovery_kit(true).await.unwrap().to_words();
@@ -620,12 +621,13 @@ async fn the_earlier_words_work_until_the_new_ones_are_shown() {
         v.confirm_recovery_kit(shown).await.unwrap();
         mac.put(&mut v, "a.txt", b"a").await;
         assert!(v.check_control_files().await.unwrap().is_empty());
+        let small = copies::small_files(&v, v.backend()).await;
+        assert_eq!((small.settings, small.others), (2, 0), "settings are left");
         drop(v);
         assert_eq!(mac.open().await.kit_state(), KitState::Confirmed);
         assert_eq!(mac.restore(shown).await.unwrap().len(), files.len() + 1);
         assert!(mac.restore(given_up).await.is_err());
         assert!(mac.restore(&lost).await.is_err());
-        assert!(mac.stored().len() <= count + 2, "a settings file is left");
     }
 }
 
@@ -699,7 +701,9 @@ async fn an_approval_to_restore_the_file_list_is_for_the_files_it_showed() {
         blobs.len() >= 3 && parity.len() >= 2,
         "{blobs:?} {parity:?}"
     );
-    std::fs::remove_file(folder.join(newest)).unwrap();
+    for f in copies::with_copies(&folder.join(newest)) {
+        std::fs::remove_file(f).unwrap();
+    }
 
     for kind in [blobs, parity] {
         // One preview for each object that can be the missing one.

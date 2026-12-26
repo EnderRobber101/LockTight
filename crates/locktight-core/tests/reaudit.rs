@@ -3,6 +3,9 @@
 //! vault takes no files before someone shows that they have its recovery words (F3), an upload
 //! sends the reviewed version of a file or none (F4), and a full verify reads storage (F5).
 
+mod copies;
+
+use copies::with_copies;
 use locktight_core::Error;
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
@@ -134,7 +137,8 @@ impl Fx {
             .collect()
     }
 
-    /// The catalog snapshots on storage, oldest version first.
+    /// The catalog snapshots on storage, oldest version first. There can be two copies of each,
+    /// see [`with_copies`].
     fn snapshots(&self, v: &Vault) -> Vec<(u64, PathBuf)> {
         (1..=v.version())
             .map(|n| (n, self.drive().join(v.object_names().snapshot(n))))
@@ -167,6 +171,19 @@ fn flip(path: &Path) {
     std::fs::write(path, b).unwrap();
 }
 
+/// Every copy of it.
+fn flip_all(path: &Path) {
+    for f in with_copies(path) {
+        flip(&f);
+    }
+}
+
+fn remove_all(path: &Path) {
+    for f in with_copies(path) {
+        std::fs::remove_file(f).unwrap();
+    }
+}
+
 async fn all_there(v: &mut Vault) {
     assert_eq!(v.read_to_memory("/one.txt").await.unwrap(), b"one");
     assert!(v.read_to_memory("/two.bin").await.unwrap() == pattern(1_500_000));
@@ -187,11 +204,9 @@ async fn a_new_process_puts_a_lost_file_list_back() {
         let newest = snaps.last().unwrap().1.clone();
         let original = std::fs::read(&newest).unwrap();
         match case {
-            "newest missing" => std::fs::remove_file(&newest).unwrap(),
-            "all missing" => snaps
-                .iter()
-                .for_each(|(_, p)| std::fs::remove_file(p).unwrap()),
-            _ => flip(&newest),
+            "newest missing" => remove_all(&newest),
+            "all missing" => snaps.iter().for_each(|(_, p)| remove_all(p)),
+            _ => flip_all(&newest),
         }
         let before = fx.stored();
         // An ordinary unlock still refuses to go back in time.
@@ -219,7 +234,8 @@ async fn a_new_process_puts_a_lost_file_list_back() {
         let now = fx.stored();
         assert!(now.values().any(|b| *b == original), "{case}");
         for (name, b) in &before {
-            if *name != lock && (case != "newest damaged" || !newest.ends_with(name)) {
+            let replaced = case == "newest damaged" && newest.ends_with(name.replace("~2", ""));
+            if *name != lock && !replaced {
                 assert!(now.get(name) == Some(b), "{case}: {name}");
             }
         }
@@ -262,7 +278,7 @@ async fn storage_that_cannot_be_read_is_not_called_damaged() {
     }
     // The same while the outage comes between the preview and the confirmation.
     let v = fx.unlock().await.unwrap();
-    std::fs::remove_file(&fx.snapshots(&v).last().unwrap().1).unwrap();
+    remove_all(&fx.snapshots(&v).last().unwrap().1);
     drop(v);
     f.set_crash_after(None);
     let mut rec = fx.recovery(f.clone());
@@ -335,7 +351,7 @@ async fn recovery_checks_this_macs_copy_and_names_what_is_missing() {
         .name
         .clone();
     drop(v);
-    std::fs::remove_file(&newest).unwrap();
+    remove_all(&newest);
     let aside = fx.tmp.path().join("aside");
     std::fs::rename(fx.drive().join(&gone), &aside).unwrap();
     let plan = fx.recovery(fx.storage()).plan().await.unwrap();
@@ -377,7 +393,7 @@ async fn recovery_checks_this_macs_copy_and_names_what_is_missing() {
     drop(v);
 
     // Only the working file is left (as after an update from an older LockTight).
-    std::fs::remove_file(&newest).unwrap();
+    remove_all(&newest);
     std::fs::remove_file(&signed).unwrap();
     let mut rec = fx.recovery(fx.storage());
     let plan = rec.plan().await.unwrap();
@@ -388,9 +404,9 @@ async fn recovery_checks_this_macs_copy_and_names_what_is_missing() {
     all_there(&mut fx.new_mac().await.unwrap()).await;
 }
 
-/// Both files a new Mac needs are damaged, and the repair is cut off after every possible number
-/// of storage calls. A damaged file never goes before a good one is there, and the next process
-/// finishes the job.
+/// Both files a new Mac needs are damaged, in every copy, and the repair is cut off after every
+/// possible number of storage calls. A damaged file never goes before a good one is there, and the
+/// next process finishes the job.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_cut_off_at_any_point_can_be_finished() {
     let mut finished = false;
@@ -407,8 +423,8 @@ async fn a_repair_cut_off_at_any_point_can_be_finished() {
         }
         let config = config.unwrap();
         drop(v);
-        flip(&snap);
-        flip(&config);
+        flip_all(&snap);
+        flip_all(&config);
         let damaged = [
             std::fs::read(&snap).unwrap(),
             std::fs::read(&config).unwrap(),
@@ -469,27 +485,37 @@ async fn a_repair_cut_off_at_any_point_can_be_finished() {
 /// The replacement is damaged on its way: the file that was there stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_that_does_not_read_back_replaces_nothing() {
-    let fx = Fx::new().await;
-    let v = fx.unlock().await.unwrap();
-    let snap = fx.snapshots(&v).last().unwrap().1.clone();
-    drop(v);
-    flip(&snap);
-    let damaged = std::fs::read(&snap).unwrap();
-    let f = fx.faulty();
-    let mut v = Vault::unlock(&fx.home(), fx.id, f.clone(), PASS, settings())
-        .await
-        .unwrap();
-    let plan = v.plan_repair().await.unwrap();
-    f.set_damage_created(true);
-    let e = v.execute_repair(plan).await.unwrap_err();
-    assert!(matches!(e, Error::Integrity(_)), "{e:?}");
-    assert_eq!(std::fs::read(&snap).unwrap(), damaged);
-    let copies = v.check_control_files().await.unwrap();
-    assert_eq!(copies.len(), 1, "{copies:?}");
-    f.set_damage_created(false);
-    let plan = v.plan_repair().await.unwrap();
-    v.execute_repair(plan).await.unwrap();
-    assert!(v.verify(true).await.unwrap().is_clean());
+    for one_is_good in [false, true] {
+        let fx = Fx::new().await;
+        let v = fx.unlock().await.unwrap();
+        let snap = fx.snapshots(&v).last().unwrap().1.clone();
+        drop(v);
+        match one_is_good {
+            true => flip(&snap),
+            false => flip_all(&snap),
+        }
+        let left = || -> Vec<_> {
+            let all = with_copies(&snap).into_iter();
+            all.map(|f| std::fs::read(f).unwrap()).collect()
+        };
+        let before = left();
+        let f = fx.faulty();
+        let mut v = Vault::unlock(&fx.home(), fx.id, f.clone(), PASS, settings())
+            .await
+            .unwrap();
+        let plan = v.plan_repair().await.unwrap();
+        f.set_damage_created(true);
+        let e = v.execute_repair(plan).await.unwrap_err();
+        assert!(matches!(e, Error::Integrity(_)), "{e:?}");
+        assert!(left() == before);
+        let problems = v.check_control_files().await.unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        f.set_damage_created(false);
+        let plan = v.plan_repair().await.unwrap();
+        v.execute_repair(plan).await.unwrap();
+        assert!(v.verify(true).await.unwrap().is_clean());
+        assert_eq!(left().len(), 2);
+    }
 }
 
 // ---------------------------------------------------------------- F3: the recovery kit comes first

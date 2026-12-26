@@ -2165,7 +2165,7 @@ impl Backup {
                 _ => {}
             }
         }
-        self.mend_settings(&listing, &mut rep).await?;
+        let only_settings = self.mend_settings(&listing, &mut rep).await?;
         let last_there = remote_versions.keys().last().copied().unwrap_or(0);
         let bad_lists = self
             .mend_lists(&mut remote_versions, &remote_blobs, &mut rep)
@@ -2678,6 +2678,9 @@ impl Backup {
             damaged: newly_damaged,
             about,
         })?;
+        if let Some(id) = &only_settings {
+            self.second_settings(id).await;
+        }
 
         // Retire old versions and free what nothing uses any more.
         p.set_phase("cleaning up");

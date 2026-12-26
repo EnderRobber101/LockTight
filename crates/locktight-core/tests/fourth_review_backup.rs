@@ -928,7 +928,7 @@ async fn a16_a_missing_target_is_no_finished_delete() {
     std::fs::remove_dir_all(&disk).unwrap();
     std::fs::rename(&aside, &disk).unwrap();
     let r = mac.open("main").delete_remote(&mac.home).await.unwrap();
-    assert_eq!(r.files, 3);
+    assert_eq!(r.files, 4, "the settings twice, a list and a blob");
     assert!(stored(&disk).is_empty());
     assert!(backup::list_sets(&mac.home).unwrap().is_empty());
 }
@@ -1009,10 +1009,10 @@ async fn a16_the_report_counts_each_key() {
             (id, g.current, g.files, g.versions.clone())
         })
         .collect();
-    // Settings only; and settings, a blob and two versions.
+    // Settings only; and the settings twice, a blob and two versions.
     assert_eq!(
         parts,
-        [(second, true, 1, vec![]), (first, false, 4, vec![2, 1])]
+        [(second, true, 1, vec![]), (first, false, 5, vec![2, 1])]
     );
     assert_eq!(r.bytes, r.generations.iter().map(|g| g.bytes).sum::<u64>());
     assert!(r.notes.is_empty());
@@ -1028,7 +1028,7 @@ async fn a16_a_delete_that_was_killed_is_finished_later() {
     drop(b);
     // Nothing moved yet, but the list of what is to go is on record.
     let faulty = Arc::new(FaultyBackend::new(at(&disk), 0.0, 6));
-    faulty.set_crash_after(Some(2));
+    faulty.set_crash_after(Some(3));
     let b = Backup::open(&mac.home, "main", faulty, params()).unwrap();
     assert!(b.delete_remote(&mac.home).await.is_err());
     assert!(mac.open("main").status().unwrap().delete_pending);
@@ -1050,7 +1050,7 @@ async fn a16_a_delete_that_was_killed_is_finished_later() {
     }
     cp(&dir, &copy);
     let all = mac.open("main").delete_remote(&mac.home).await.unwrap();
-    assert_eq!(all.files, 3);
+    assert_eq!(all.files, 4);
     // Everything is in the trash, and the record is as it was before.
     cp(&copy, &dir);
     // Another folder in its place could hide the files.
@@ -1076,8 +1076,8 @@ async fn a16_a_failed_listing_or_move_keeps_the_record() {
     b.run().await.unwrap();
     drop(b);
     let before = stored(&disk);
-    // The listing, the look at the settings, and the first move.
-    for calls in 0..3 {
+    // The listing, the look at both copies of the settings, and the first move.
+    for calls in 0..4 {
         let faulty = Arc::new(FaultyBackend::new(at(&disk), 0.0, 6));
         faulty.set_crash_after(Some(calls));
         let b = Backup::open(&mac.home, "main", faulty, params()).unwrap();
@@ -1115,7 +1115,7 @@ async fn a16_settings_of_another_backup_with_the_same_key_stay() {
     }
     assert_eq!(versions(&disk, &key).await, [1]);
     let r = b.delete_remote(&mac.home).await.unwrap();
-    assert_eq!(r.files as usize, mine.len() - 1);
+    assert_eq!(r.files as usize, mine.len() - 2, "all but the settings");
     assert_eq!(r.notes.len(), 1, "{r:?}");
     assert_eq!(stored(&disk), stored(&other), "the second backup is whole");
 
@@ -1450,7 +1450,11 @@ async fn a17_missing_settings_next_to_the_backup_are_repaired() {
     let (mut b, key) = mac.init("main", &disk).await;
     let settings = stored(&disk).into_keys().next().unwrap();
     b.run().await.unwrap();
-    std::fs::remove_file(disk.join("LockTight").join(settings)).unwrap();
+    // Without one of the two copies nothing is wrong.
+    for copy in [settings.clone(), format!("{settings}~2")] {
+        assert_eq!(versions(&disk, &key).await, [1]);
+        std::fs::remove_file(disk.join("LockTight").join(copy)).unwrap();
+    }
     assert!(versions(&disk, &key).await.is_empty());
     let r = mac.run("main").await.unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("settings")));

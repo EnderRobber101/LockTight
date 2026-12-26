@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
+mod copies;
 mod fake;
 use fake::*;
 
@@ -1163,7 +1164,7 @@ async fn clean_up_trashes_strays_and_leaves_other_files_alone() {
             .any(|e| e.name == "notes.txt" && e.kind == "other" && !e.ours)
     );
     assert_eq!(entries.iter().filter(|e| e.kind == "orphan").count(), 1);
-    assert_eq!(entries.iter().filter(|e| e.kind == "recovery").count(), 1);
+    assert_eq!(entries.iter().filter(|e| e.kind == "recovery").count(), 2);
     assert_eq!(entries.iter().filter(|e| e.kind == "stray").count(), 3);
     let holders: Vec<_> = entries
         .iter()
@@ -1205,7 +1206,7 @@ async fn clean_up_trashes_strays_and_leaves_other_files_alone() {
     assert!(
         entries
             .iter()
-            .any(|e| e.kind == "catalog" && e.role.contains("copy in use"))
+            .any(|e| e.kind == "catalog" && e.role.contains("version in use"))
     );
 
     let plan = v.plan_gc(None).await.unwrap();
@@ -1380,11 +1381,11 @@ fn names_on(fake: &Shared) -> Vec<String> {
     n
 }
 
-fn assert_no_duplicates(fake: &Shared) {
-    let mut n = names_on(fake);
-    let all = n.len();
-    n.dedup();
-    assert_eq!(n.len(), all, "two files with one name on Drive");
+/// The settings and the newest file list are there twice, and nothing else is.
+async fn assert_no_duplicates(v: &Vault) {
+    let small = copies::small_files(v, v.backend()).await;
+    assert_eq!((small.settings, small.newest_list), (2, 2), "{small:?}");
+    assert!(small.earlier_lists <= 2, "{small:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1433,7 +1434,7 @@ async fn an_upload_waits_for_a_new_sign_in_and_continues() {
     v.progress.control.end();
     assert_eq!(v.version(), version + 1);
     assert!(v.read_to_memory("/big.bin").await.unwrap() == data);
-    assert_no_duplicates(&fake);
+    assert_no_duplicates(&v).await;
     // Every object was started once: nothing already sent was sent again.
     let started = fake.0.lock().unwrap().stats.sessions_started - started;
     let made = names_on(&fake).len() - before;
@@ -1574,7 +1575,7 @@ async fn an_upload_google_dropped_is_sent_again_without_a_second_copy() {
     v.execute_put(plan).await.unwrap();
     let st = fake.0.lock().unwrap().stats.clone();
     assert_eq!(st.dropped, 4, "the test never dropped an upload");
-    assert_no_duplicates(&fake);
+    assert_no_duplicates(&v).await;
     let made = names_on(&fake).len() - before;
     let started = (st.sessions_started - started) as usize;
     assert!(
@@ -1608,7 +1609,7 @@ async fn an_upload_that_arrived_wrong_never_counts() {
         let st = fake.0.lock().unwrap().stats.clone();
         assert_eq!(st.garbled, 4, "{st:?}");
         assert_eq!(st.asked_checksum > 0, no_checksum.is_some(), "{st:?}");
-        assert_no_duplicates(&fake);
+        assert_no_duplicates(&v).await;
         let rep = v.verify(true).await.unwrap();
         assert!(rep.is_clean() && rep.orphan_blobs.is_empty(), "{rep:?}");
 
@@ -1789,7 +1790,10 @@ async fn a_backup_needs_room_and_waits_for_a_new_sign_in() {
     progress.control.end();
     assert!(r.unfixable.is_empty(), "{:?}", r.unfixable);
     assert_eq!(r.blobs_deleted, 0);
-    assert_no_duplicates(&fake);
+    let mut names = names_on(&fake);
+    let all = names.len();
+    names.dedup();
+    assert_eq!(names.len(), all - 1, "only the settings are there twice");
 }
 
 /// Not a test: the fake Google Drive as a server of its own, for `scripts/live-repair-selftest.sh`.

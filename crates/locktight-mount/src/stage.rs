@@ -1146,6 +1146,10 @@ impl Overlay {
     }
 
     pub fn add_note(&mut self, text: String) -> Result<()> {
+        // What is wrong with the vault is said at each unlock until it is put right.
+        if self.m.notes.contains(&text) {
+            return Ok(());
+        }
         self.db
             .execute("INSERT INTO notes (text) VALUES (?1)", [&text])?;
         self.m.notes.push(text);
@@ -2175,6 +2179,7 @@ mod tests {
         let mut ov = Overlay::open(d.path()).unwrap();
         ov.add_note("one".into()).unwrap();
         ov.add_note("two".into()).unwrap();
+        ov.add_note("one".into()).unwrap(); // the same again is nothing new
         drop(ov);
         let mut ov = Overlay::open(d.path()).unwrap();
         assert_eq!(ov.notes(), ["one", "two"]);

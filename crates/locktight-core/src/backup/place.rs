@@ -595,11 +595,15 @@ impl Backup {
             if let Some((g, what)) = self.own(&gens, &others, o).await? {
                 ours.push((what, g, o));
             } else if gens.iter().any(|g| g.settings_name == o.name) {
-                notes.push(format!(
+                let note = format!(
                     "{} has the name of this backup's settings, but this Mac did not write it. It \
                      was left where it is",
                     o.name
-                ));
+                );
+                // There are usually two copies.
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
             }
         }
         // Without one file of its own, the place proves nothing, unless this delete emptied it.

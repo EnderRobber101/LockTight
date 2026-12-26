@@ -57,27 +57,37 @@ pub(super) fn version_index(
 impl Backup {
     /// Write the settings again if no whole copy is among `there`. What is there stays: it could
     /// be of another backup that uses the same key.
+    ///
+    /// There are two copies. A Mac that was lost cannot write them again, and a backup is for that
+    /// day above all. If there is only one, this returns its object. The second is written when
+    /// the run has made its version ([`Backup::second_settings`]), because a run that fails should
+    /// leave the storage as it was.
     pub(super) async fn mend_settings(
         &mut self,
         there: &[ObjectInfo],
         rep: &mut RunReport,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let g = self.generations()?.remove(0);
         // An older LockTight did not note what it wrote.
-        let mut whole = g.settings_sums.is_empty()
+        let unknown = g.settings_sums.is_empty()
             && there.iter().any(|o| {
                 let same_size = o.size == SMALL_OBJECT_SIZE;
                 same_size && o.name == g.settings_name
             });
+        let mut whole = Vec::new();
         for o in there {
-            whole = whole || self.wrote(&g, o).await?;
+            if self.wrote(&g, o).await? {
+                whole.push(o);
+            }
         }
-        if whole {
-            return Ok(());
+        match whole[..] {
+            [] if !unknown => {}
+            [one] => return Ok(Some(one.id.clone())),
+            _ => return Ok(None),
         }
         let was_there = there.iter().any(|o| o.name == g.settings_name);
         let mut state = self.state.clone();
-        self.create_settings(&mut state, true).await?;
+        let id = self.create_settings(&mut state, true).await?;
         self.state = state;
         self.save()?;
         rep.warnings.push(format!(
@@ -85,6 +95,31 @@ impl Backup {
              It was written again",
             if was_there { "damaged" } else { "missing" }
         ));
+        Ok(Some(id))
+    }
+
+    /// Put a copy of the settings beside the good ones in the object `id`. One is enough for this
+    /// run, so it does not fail because of the second. The next run tries again.
+    pub(super) async fn second_settings(&self, id: &str) {
+        if let Err(e) = self.copy_settings(id).await {
+            tracing::warn!("a second copy of the backup's settings: {e}");
+        }
+    }
+
+    async fn copy_settings(&self, id: &str) -> Result<()> {
+        let data = self.read_small(id, SMALL_OBJECT_SIZE).await?;
+        if !(self.state.settings_sums).contains(&hex::encode(sha512(&data))) {
+            return Ok(()); // the next run looks at them again
+        }
+        let name = settings_name(&self.state.public);
+        let copy = retry(&self.params.retry, "upload backup settings", || {
+            self.backend
+                .create_named(ObjectKind::VaultConfig, &name, data.clone())
+        })
+        .await?;
+        if self.read_small(&copy, SMALL_OBJECT_SIZE).await? != data {
+            self.take_back(&copy).await;
+        }
         Ok(())
     }
 

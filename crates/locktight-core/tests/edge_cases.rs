@@ -715,9 +715,9 @@ async fn a_backup_pauses_continues_and_stops() {
     p.control.end();
     let r = r.unwrap();
     assert_eq!((r.version, r.files_total), (1, 2));
-    // The settings, one version, and its blobs.
+    // The settings twice, one version, and its blobs.
     let added = (fx.stored().await.len() - before) as u64;
-    assert_eq!(added, r.blobs_written + 2);
+    assert_eq!(added, r.blobs_written + 3);
     let src = Source::open(fx.line.clone(), &key).await.unwrap();
     let out = fx.path("restored");
     let rep = src

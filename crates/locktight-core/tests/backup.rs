@@ -214,8 +214,10 @@ fn assert_opaque(drive: &Path, needles: &[&str]) {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
-        assert_eq!(name.len(), 36, "name {name}");
-        assert!(uuid::Uuid::parse_str(&name).is_ok(), "name {name}");
+        // On a disk a second file cannot have the same name.
+        let id = name.strip_suffix("~2").unwrap_or(&name);
+        assert_eq!(id.len(), 36, "name {name}");
+        assert!(uuid::Uuid::parse_str(id).is_ok(), "name {name}");
         let data = std::fs::read(e.path()).unwrap();
         let n = data.len() as u64;
         assert!(
@@ -449,20 +451,16 @@ async fn swapped_or_changed_versions_are_refused() {
     let src = Source::open(fx.backend.clone(), &fx.key()).await.unwrap();
     let names: Vec<u64> = src.versions().await.iter().map(|v| v.version).collect();
     assert_eq!(names, vec![2, 1]);
-    // Find the two version objects (the settings file is the third small object) and swap
+    // Find the two version objects (the other small ones are the settings, twice) and swap
     // their contents: each name now holds the other version.
-    let mut versions = Vec::new();
-    for p in &small {
-        let before = std::fs::read(p).unwrap();
-        std::fs::write(p, b"x").unwrap();
-        let broken = Source::open(fx.backend.clone(), &fx.key()).await;
-        let is_settings = broken.is_err();
-        std::fs::write(p, &before).unwrap();
-        if !is_settings {
-            versions.push((p.clone(), before));
-        }
-    }
-    assert_eq!(versions.len(), 2);
+    let twice = |p: &Path| {
+        let name = p.to_str().unwrap();
+        name.ends_with("~2") || small.contains(&PathBuf::from(format!("{name}~2")))
+    };
+    let versions: Vec<(PathBuf, Vec<u8>)> = (small.iter().filter(|p| !twice(p)))
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect();
+    assert_eq!((small.len(), versions.len()), (4, 2));
     std::fs::write(&versions[0].0, &versions[1].1).unwrap();
     std::fs::write(&versions[1].0, &versions[0].1).unwrap();
     let src = Source::open(fx.backend.clone(), &fx.key()).await.unwrap();

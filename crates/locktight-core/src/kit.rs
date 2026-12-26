@@ -280,15 +280,23 @@ impl Vault {
             ours.then(|| (config, hex::encode(sha512(b))))
         });
         let Some((config, sum)) = opened else {
-            return Err(if public == self.config.recovery_public {
-                Error::Integrity(
+            return Err(
+                if public == self.config.recovery_public && !self.kit_was_replaced()? {
+                    Error::Integrity(
                     "the words are right, but the vault's settings file on storage is missing or \
                      damaged. Repair the vault, then confirm the words again"
                         .into(),
                 )
-            } else {
-                Error::BadRecoveryKit("these words do not belong to this vault".into())
-            });
+                } else if self.known_kits()?.contains(&name) {
+                    Error::BadRecoveryKit(
+                    "these are earlier recovery words of this vault. Newer ones took their place, \
+                     and only those open it now"
+                        .into(),
+                )
+                } else {
+                    Error::BadRecoveryKit("these words do not belong to this vault".into())
+                },
+            );
         };
         if public != self.config.recovery_public {
             let other = config_name(&self.config.recovery_public);
@@ -328,7 +336,7 @@ impl Vault {
             }
         }
         self.check_writer()?;
-        if let Err(e) = self.acquire_lease().await {
+        if let Err(e) = self.look_and_lock().await {
             let _ = self.release().await;
             return Err(e);
         }
@@ -431,6 +439,70 @@ impl Vault {
         Ok(names)
     }
 
+    /// Which of the settings files that are known here, of all kits, are in `there`.
+    pub(crate) fn kits_among(&self, there: &[ObjectInfo]) -> Result<BTreeSet<String>> {
+        let mut known = self.known_kits()?;
+        known.insert(config_name(&self.config.recovery_public));
+        known.extend((self.listed_config()?).map(|l| config_name(&l.config.recovery_public)));
+        let names = there.iter().map(|o| &o.name);
+        Ok(names.filter(|n| known.contains(*n)).cloned().collect())
+    }
+
+    /// Whether another Mac has made new recovery words since this one got the vault's settings, and
+    /// the file for the earlier ones is gone. They must never work again, so this Mac may not write
+    /// that file, as it would do with one that was lost.
+    pub(crate) fn kit_was_replaced(&self) -> Result<bool> {
+        let own = config_name(&self.config.recovery_public);
+        let Some(there) = self.kits_there.as_ref().filter(|t| !t.contains(&own)) else {
+            return Ok(false);
+        };
+        let made = self.kit_record()?.unwrap_or_default().names;
+        let listed = self.listed_config()?;
+        let mut later = (made.into_iter().skip_while(|n| *n != own))
+            .chain(listed.map(|l| config_name(&l.config.recovery_public)));
+        // This Mac knows better which of those that it made itself are to work.
+        Ok(later.any(|n| n != own && there.contains(&n) && !self.state.old_configs.contains(&n)))
+    }
+
+    /// Take over the settings with the new words of another Mac. Whoever has shown the earlier ones
+    /// on this Mac has shown nothing about the new ones, so the vault takes no files from here
+    /// until these are confirmed.
+    pub(crate) fn follow_new_kit(&mut self) -> Result<()> {
+        if !self.kit_was_replaced()? {
+            return Ok(());
+        }
+        // Another program on this Mac may have made them, or know them already.
+        self.look_at_state()?;
+        let vault_json = self.dir.join("vault.json");
+        let now = crate::home::load::<VaultConfig>(&vault_json).ok();
+        if let Some(c) = now.filter(|c| c.verify(&self.keys).is_ok()) {
+            self.config = c;
+        }
+        if !self.kit_was_replaced()? {
+            return Ok(());
+        }
+        if self.state.kit_confirmed.take().is_some() {
+            self.notes.push(
+                "New recovery words were made for this vault on another Mac. The earlier ones do \
+                 not open it any more."
+                    .into(),
+            );
+        }
+        let there = self.kits_there.clone().unwrap_or_default();
+        let listed = self.listed_config()?.filter(|l| {
+            let name = config_name(&l.config.recovery_public);
+            l.config.recovery_public != self.config.recovery_public && there.contains(&name)
+        });
+        if let Some(l) = listed {
+            crate::home::save(&vault_json, &l.config)?;
+            self.config = l.config;
+            self.state.config_sha512 = Some(l.sha512);
+            self.state.config_sha256 = None;
+            self.state.config_replacement = None;
+        }
+        self.save_state()
+    }
+
     /// Move the settings files of the kits that are given up to the trash, and look whether they
     /// are gone. Only files whose names are on record are touched. Whatever else could be one is
     /// left alone, and the answer says so.
@@ -449,7 +521,7 @@ impl Vault {
         // A Mac that only reads may not remove anything, and says so.
         let some = there.iter().any(|o| names.contains(&o.name));
         if some && !matches!(self.refuse_reader().await, Err(Error::ReadOnly(_))) {
-            if let Err(e) = self.acquire_lease().await {
+            if let Err(e) = self.look_and_lock().await {
                 let _ = self.release().await;
                 return Err(e);
             }

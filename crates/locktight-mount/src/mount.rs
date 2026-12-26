@@ -2277,9 +2277,7 @@ pub async fn commit_staged(
             }
         }
         SyncOutcome::LocalAheadReadOnly(v) => {
-            return Err(Error::PendingUpload(format!(
-                "catalog v{v} on this Mac was never published. Review it with Resume Upload first"
-            )));
+            return Err(vault.unfinished_upload(v));
         }
         _ => {}
     }

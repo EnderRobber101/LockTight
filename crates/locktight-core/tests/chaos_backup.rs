@@ -344,12 +344,19 @@ impl World {
         self.storage.named(&self.settings_name)
     }
 
-    /// Without its settings no version can be opened.
-    fn damage_settings(&mut self) {
-        for id in self.settings() {
-            self.harm(&id, "the settings file");
+    /// Without its settings no version can be opened. One whole copy of them is enough.
+    async fn damage_settings(&mut self) {
+        let mut all = self.settings();
+        let mut rng = StdRng::seed_from_u64(self.seed << 32 | self.log.len() as u64);
+        if all.len() > 1 && rng.random_bool(0.5) {
+            all = vec![all.swap_remove(rng.random_range(0..all.len()))];
         }
-        self.settings_hurt = true;
+        for id in all {
+            self.harm(&id, "a settings file");
+        }
+        self.storage.prompt(true);
+        self.settings_hurt = self.open().await.is_err();
+        self.storage.prompt(false);
     }
 
     fn harm(&mut self, id: &str, what: &str) {
@@ -625,7 +632,7 @@ async fn run_chaos(seed: u64, rounds: usize, kind: Kind, tight: Tight) {
             w.log.push(what);
         }
         if !w.peace && w.rng.random_bool(0.08) {
-            w.damage_settings();
+            w.damage_settings().await;
         }
         let crash = w.rng.random_bool(0.35);
         let mut how = None;

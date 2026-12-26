@@ -17,8 +17,9 @@ use locktight_core::crypto::KdfParams;
 use locktight_core::format::{Geometry, UploadChunk};
 use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BLOB: u64 = 1024 * 1024;
@@ -35,6 +36,8 @@ struct Throttled {
     down_per_stream: f64,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    /// The files that were downloaded.
+    read: Mutex<Vec<String>>,
 }
 
 impl Throttled {
@@ -45,11 +48,17 @@ impl Throttled {
             down_per_stream: 4.0 * MIB,
             active: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
+            read: Mutex::default(),
         }
     }
 
-    fn reset_peak(&self) {
+    fn reset(&self) {
         self.peak.store(0, Ordering::SeqCst);
+        self.read.lock().unwrap().clear();
+    }
+
+    fn read(&self) -> Vec<String> {
+        self.read.lock().unwrap().clone()
     }
 
     fn peak(&self) -> usize {
@@ -81,8 +90,14 @@ impl Backend for Throttled {
     async fn get_named(&self, kind: ObjectKind, name: &str) -> Result<Option<Bytes>> {
         self.inner.get_named(kind, name).await
     }
+    /// With the checksums that Google gives.
     async fn list(&self) -> Result<Vec<ObjectInfo>> {
-        self.inner.list().await
+        let mut all = self.inner.list().await?;
+        for o in &mut all {
+            let data = self.inner.read_range(&o.id, 0, o.size).await?;
+            o.sha256 = Some(hex::encode(Sha256::digest(&data)));
+        }
+        Ok(all)
     }
     async fn begin_blob(&self, blob_id: &[u8; 16], total: u64) -> Result<Box<dyn BlobUpload>> {
         Ok(Box::new(ThrottledUpload {
@@ -93,6 +108,7 @@ impl Backend for Throttled {
         }))
     }
     async fn read_range(&self, id: &str, offset: u64, len: u64) -> Result<Bytes> {
+        self.read.lock().unwrap().push(id.to_string());
         transfer(&self.active, &self.peak, len as usize, self.down_per_stream).await;
         self.inner.read_range(id, offset, len).await
     }
@@ -201,7 +217,7 @@ async fn upload(fx: &mut Fx, name: &str, blobs: usize, uploads: usize) -> f64 {
         .unwrap();
     }
     fx.v.settings.upload_concurrency = uploads;
-    fx.net.reset_peak();
+    fx.net.reset();
     let plan = fx.v.plan_put(std::slice::from_ref(&dir), "/").unwrap();
     let t = Instant::now();
     fx.v.execute_put(plan).await.unwrap();
@@ -211,7 +227,7 @@ async fn upload(fx: &mut Fx, name: &str, blobs: usize, uploads: usize) -> f64 {
 /// Download one file with `downloads` at once; seconds taken.
 async fn download(fx: &mut Fx, path: &str, downloads: usize) -> f64 {
     fx.v.settings.download_concurrency = downloads;
-    fx.net.reset_peak();
+    fx.net.reset();
     let dest = fx.out.join(format!("d{downloads}"));
     std::fs::create_dir_all(&dest).unwrap();
     let t = Instant::now();
@@ -223,12 +239,16 @@ async fn download(fx: &mut Fx, path: &str, downloads: usize) -> f64 {
 async fn uploads_overlap_when_the_mode_allows_it() {
     let mut fx = fixture().await;
     let one = upload(&mut fx, "one", 8, 1).await;
-    let one_peak = fx.net.peak();
+    let (one_peak, one_read) = (fx.net.peak(), fx.net.read());
     let eight = upload(&mut fx, "eight", 8, 8).await;
-    let eight_peak = fx.net.peak();
+    let (eight_peak, eight_read) = (fx.net.peak(), fx.net.read());
     eprintln!(
         "8 blobs: one at a time {one:.2}s (peak {one_peak}), 8 at a time {eight:.2}s (peak {eight_peak})"
     );
+    // The first upload makes a second copy of the settings file, and reads it back. Nothing else is
+    // downloaded, and above all not the file list, which can be large.
+    assert!(one_read.len() <= 2, "{one_read:?}");
+    assert!(eight_read.is_empty(), "{eight_read:?}");
     assert_eq!(one_peak, 1, "one upload at a time must stay one at a time");
     assert!(eight_peak >= 4, "only {eight_peak} uploads ran at once");
     assert!(

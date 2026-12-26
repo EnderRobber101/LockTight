@@ -88,6 +88,9 @@ pub(crate) struct LocalState {
     /// the storage copy can be detected without the recovery words.
     #[serde(default)]
     pub(crate) config_sha512: Option<String>,
+    /// SHA-256 of the same, which Google gives for each file.
+    #[serde(default)]
+    pub(crate) config_sha256: Option<String>,
     /// SHA-512 of a sealed config that is replacing a damaged one, noted before its upload.
     #[serde(default)]
     pub(crate) config_replacement: Option<String>,
@@ -177,6 +180,9 @@ pub struct Vault {
     set_up_again: bool,
     pub(crate) notes: Vec<String>,
     pub follower: Option<Follower>,
+    /// The settings files of this vault, for all recovery words that are known here, that storage
+    /// had at the last look.
+    pub(crate) kits_there: Option<BTreeSet<String>>,
 }
 
 /// Read one of the files without which this Mac cannot open the vault.
@@ -554,6 +560,9 @@ impl Vault {
     async fn opened(mut self) -> Result<Vault> {
         self.sync_down(false).await?;
         self.keep_local_name()?;
+        if let Err(e) = self.note_lost_config().await {
+            tracing::warn!("looking for the vault's settings file: {e}");
+        }
         Ok(self)
     }
 
@@ -661,7 +670,9 @@ impl Vault {
         .await?;
         if copies.is_empty() {
             return Err(Error::NotFound(format!(
-                "no vault for these recovery words was found in {}",
+                "no vault for these recovery words was found in {}. If the words and the place are \
+                 right, the vault's settings file may have been deleted. Look in the trash for a \
+                 file called {name}, put it back, and try again",
                 backend.describe()
             )));
         }
@@ -850,6 +861,7 @@ impl Vault {
             set_up_again: false,
             notes: Vec::new(),
             follower: None,
+            kits_there: None,
         })
     }
 
@@ -939,12 +951,18 @@ impl Vault {
         self.gate.is_some()
     }
 
-    pub(crate) async fn acquire_lease(&mut self) -> Result<()> {
-        // This Mac first (before anything is written to storage), then the other Macs.
+    /// No other program on this Mac changes the vault from here on, until [`Vault::release`].
+    fn take_gate(&mut self) -> Result<()> {
         if self.gate.is_none() {
             self.gate = Some(crate::write_gate::WriteGate::try_acquire(&self.dir)?);
             self.look_at_state()?;
         }
+        Ok(())
+    }
+
+    pub(crate) async fn acquire_lease(&mut self) -> Result<()> {
+        // This Mac first (before anything is written to storage), then the other Macs.
+        self.take_gate()?;
         if self.lease.is_none() {
             self.lease = Some(
                 Lease::acquire(
@@ -981,29 +999,71 @@ impl Vault {
         if self.kit_pending() && !self.setting_up {
             return Err(Error::KitPending);
         }
-        self.begin_write_without_kit(allow_pending).await
+        self.begin_write_without_kit(allow_pending).await?;
+        // Another Mac may have made new words since.
+        match self.kit_pending() && !self.setting_up {
+            true => Err(Error::KitPending),
+            false => Ok(()),
+        }
     }
 
     /// The same for work that adds no files, and that must not wait for the recovery kit.
     pub(crate) async fn begin_write_without_kit(&mut self, allow_pending: bool) -> Result<()> {
         self.refuse_reader().await?;
+        if let Some(found) = self.look_before_lock().await? {
+            self.may_write(found, allow_pending)?;
+        }
         self.acquire_lease().await?;
         // Whole blobs that a repair left here when it was killed.
         let _ = std::fs::remove_dir_all(self.repair_dir());
-        let synced = self.sync_down(false).await?;
+        let found = self.sync_down(false).await?;
+        self.may_write(found, allow_pending)?;
+        self.check_writer()?;
+        Ok(())
+    }
+
+    /// Until this Mac takes the lock, the lock file says which Mac wrote last. With an unfinished
+    /// upload that can matter (`own_list_is_damaged`), so then storage is looked at first.
+    pub(crate) async fn look_before_lock(&mut self) -> Result<Option<SyncOutcome>> {
+        // An upload by another program on this Mac is not an unfinished one.
+        self.take_gate()?;
+        self.use_current_list()?;
+        match self.is_published() {
+            true => Ok(None),
+            false => self.sync_down(false).await.map(Some),
+        }
+    }
+
+    /// [`Vault::acquire_lease`] for work on a vault that has a file list.
+    pub(crate) async fn look_and_lock(&mut self) -> Result<()> {
+        self.look_before_lock().await?;
+        self.acquire_lease().await
+    }
+
+    fn may_write(&self, synced: SyncOutcome, allow_pending: bool) -> Result<()> {
         if self.mended {
             return Err(list_was_damaged());
         }
-        if let SyncOutcome::LocalAheadReadOnly(v) = synced
-            && !allow_pending
-        {
-            return Err(Error::PendingUpload(format!(
+        match synced {
+            SyncOutcome::LocalAheadReadOnly(v) if !allow_pending => Err(self.unfinished_upload(v)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Why nothing can change after [`SyncOutcome::LocalAheadReadOnly`]. If another program on this
+    /// Mac is uploading at this moment, its list is not published yet either, but that is no
+    /// unfinished upload.
+    pub fn unfinished_upload(&self, v: u64) -> Error {
+        let other = match self.has_gate() {
+            true => None,
+            false => crate::write_gate::WriteGate::try_acquire(&self.dir).err(),
+        };
+        other.unwrap_or_else(|| {
+            Error::PendingUpload(format!(
                 "catalog v{v} on this Mac was never published. Review it with Resume Upload \
                  (`locktight resume`) before making other changes"
-            )));
-        }
-        self.check_writer()?;
-        Ok(())
+            ))
+        })
     }
 
     /// Run several mutating steps as one exclusive operation: take the gate and the lease and
@@ -1074,12 +1134,15 @@ impl Vault {
         &self,
         whole: impl Fn(&[ObjectInfo]) -> bool,
     ) -> Result<Vec<(ObjectName, ObjectInfo)>> {
-        let names = self.keys.names();
         let list = list_whole(&self.backend, &self.settings.retry, whole).await?;
-        Ok(list
-            .into_iter()
-            .filter_map(|o| names.decode(&o.name).map(|n| (n, o)))
-            .collect())
+        Ok(self.decode(&list))
+    }
+
+    fn decode(&self, list: &[ObjectInfo]) -> Vec<(ObjectName, ObjectInfo)> {
+        let names = self.keys.names();
+        list.iter()
+            .filter_map(|o| names.decode(&o.name).map(|n| (n, o.clone())))
+            .collect()
     }
 
     /// The files in storage, to find out what of `c` is missing there. So the list is asked for
@@ -1267,7 +1330,7 @@ impl Vault {
             if o.name == cfg {
                 e.kind = "recovery";
                 e.what = "vault config (sealed to the recovery kit)".into();
-                e.role = "The vault's keys, sealed so that only your 24-word recovery kit can open them (post-quantum ML-KEM-1024 together with X25519). A new Mac reads it to recover the vault; day to day this Mac uses its own copy.".into();
+                e.role = "The vault's keys, sealed so that only your 24-word recovery kit can open them (post-quantum ML-KEM-1024 together with X25519). A new Mac reads it to recover the vault; day to day this Mac uses its own copy. There are two of these, because no new Mac can open the vault without one.".into();
                 out.push(e);
                 continue;
             }
@@ -1411,7 +1474,7 @@ impl Vault {
                     e.what = format!("catalog snapshot v{v}");
                     e.role = if v == version {
                         format!(
-                            "The file list, version {v}: every file and folder name, size, checksum and where each file's pieces are, encrypted and signed (ML-DSA-87 with Ed25519) so any change to it is noticed. This is the copy in use."
+                            "The file list, version {v}: every file and folder name, size, checksum and where each file's pieces are, encrypted and signed (ML-DSA-87 with Ed25519) so any change to it is noticed. This is the version in use. There are two copies of it, so that a new Mac can open the vault although one is damaged."
                         )
                     } else if v > version {
                         format!(
@@ -1489,6 +1552,11 @@ impl Vault {
     /// leaves a vault that `destroy` can finish (the local state is removed last).
     pub async fn destroy(mut self, home: &Home, approved: &[ObjectInfo]) -> Result<DestroyReport> {
         self.refuse_reader().await?;
+        self.take_gate()?;
+        if !self.is_published() {
+            // As in `look_before_lock`. A damaged list keeps nobody from deleting the vault.
+            self.recheck_destroy(approved).await?;
+        }
         self.acquire_lease().await?;
         let ours = match self.recheck_destroy(approved).await {
             Ok(o) => o,
@@ -1592,12 +1660,10 @@ impl Vault {
     }
 
     pub(crate) async fn remote_versions(&self) -> Result<Vec<u64>> {
-        Ok(self
-            .remote_snapshots()
-            .await?
-            .into_iter()
-            .map(|(v, _)| v)
-            .collect())
+        let all = self.remote_snapshots().await?.into_iter();
+        let mut versions: Vec<u64> = all.map(|(v, _)| v).collect();
+        versions.dedup();
+        Ok(versions)
     }
 
     pub(crate) async fn download_snapshot(&self, r: u64) -> Result<Vec<u8>> {
@@ -1610,8 +1676,37 @@ impl Vault {
         self.valid_copies(r).await.map(|mut l| l.swap_remove(0))
     }
 
-    /// Every valid copy of snapshot `r`, at least one, as in [`Vault::fetch_snapshot`]. More than
-    /// one is there only when a Mac was cut off right after it found that another was faster.
+    /// The same if it is in the list `there`. Usually the copies are equal, as Google's checksums
+    /// say, and then one of them is enough.
+    async fn fetch_listed(
+        &self,
+        r: u64,
+        there: &[(ObjectName, ObjectInfo)],
+    ) -> Result<(Bytes, Vec<u8>)> {
+        let copies = || (there.iter()).filter(|(n, _)| *n == ObjectName::Snapshot(r));
+        if let Some((_, o)) = copies().next()
+            && o.sha256.is_some()
+            && copies().all(|(_, c)| c.sha256 == o.sha256)
+        {
+            let (policy, what) = (&self.settings.retry, "download catalog");
+            let read = read_if_good(&self.backend, policy, what, &o.id, (0, o.size)).await?;
+            if let Ok(data) = read {
+                let (keys, d) = (self.keys.clone(), data.clone());
+                let decoded = tokio::task::spawn_blocking(move || decode_snapshot(&keys, &d))
+                    .await
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                if let Ok((info, sqlite)) = decoded
+                    && info.version == r
+                {
+                    return Ok((data, sqlite));
+                }
+            }
+        }
+        self.fetch_snapshot(r).await
+    }
+
+    /// Every valid copy of snapshot `r`, at least one, as in [`Vault::fetch_snapshot`]. They are
+    /// the same, unless a Mac was cut off right after it found that another was faster.
     async fn valid_copies(&self, r: u64) -> Result<Vec<(Bytes, Vec<u8>)>> {
         let snap_name = self.keys.names().snapshot(r);
         let policy = &self.settings.retry;
@@ -1623,6 +1718,7 @@ impl Vault {
         let there = |c: &Vec<(String, Bytes)>| !c.is_empty();
         let copies = look_again(&self.backend, policy, look, there).await?;
         let (mut valid, mut why) = (Vec::new(), None);
+        let count = copies.len();
         for (_, data) in copies {
             let keys = self.keys.clone();
             let (data, decoded) = tokio::task::spawn_blocking(move || {
@@ -1647,9 +1743,25 @@ impl Vault {
         let Some(why) = why else {
             return Err(Error::NotFound(format!("catalog snapshot v{r}")));
         };
+        // An older list is never taken without asking. Who has no other way can choose it.
+        let before = self.remote_versions().await.unwrap_or_default();
+        let which = match count {
+            1 => format!("the file {snap_name}"),
+            n => format!("the {n} files whose names begin with {snap_name}"),
+        };
+        let way_out = match before.into_iter().rfind(|v| *v < r) {
+            Some(v) => format!(
+                ". If there is no such Mac any more, move {which} from the LockTight folder to the \
+                 trash and try again. LockTight then uses the list before it (v{v}). What was \
+                 uploaded last is lost then, and so is everything in the blobs that the last \
+                 upload replaced"
+            ),
+            None => String::new(),
+        };
         Err(Error::Integrity(format!(
-            "catalog snapshot v{r} on storage is damaged ({why}). On a Mac that still has \
-             this vault, `locktight check` and then `locktight repair` upload a fresh copy"
+            "catalog snapshot v{r} on storage is damaged ({why}). On a Mac that still has this \
+             vault, Check & Repair (`locktight check`, then `locktight repair`) uploads a fresh \
+             copy{way_out}"
         )))
     }
 
@@ -1662,11 +1774,20 @@ impl Vault {
         let names = self.keys.names();
         let known = self.state.high_water.max(self.state.uploaded_version);
         let has_it = |o: &ObjectInfo| matches!(names.decode(&o.name), Some(ObjectName::Snapshot(v)) if v >= known);
-        let there = self.decoded(|l| known == 0 || l.iter().any(has_it)).await?;
+        let list = list_whole(&self.backend, &self.settings.retry, |l| {
+            known == 0 || l.iter().any(has_it)
+        })
+        .await?;
+        let there = self.decode(&list);
         let outcome = match damaged {
             true => self.start_from_storage(&there).await?,
             false => self.follow_storage(writable, had, &there).await?,
         };
+        self.kits_there = Some(self.kits_among(&list)?);
+        // The vault can be read without this, and it takes no files before the words are shown.
+        if let Err(e) = self.follow_new_kit() {
+            tracing::warn!("taking over the new recovery words of another Mac: {e}");
+        }
         if matches!(outcome, SyncOutcome::UpToDate | SyncOutcome::Downloaded(_))
             && let Err(e) = self.forget_done_deletes(&there)
         {
@@ -1710,7 +1831,7 @@ impl Vault {
             )));
         }
         let unfinished = self.catalog.newest_commit().unwrap_or(0) > self.state.uploaded_version;
-        let (signed, sqlite) = self.fetch_snapshot(r).await?;
+        let (signed, sqlite) = self.fetch_listed(r, there).await?;
         self.adopt_remote(&signed, &sqlite, r)?;
         self.mended = true;
         self.list_was_replaced(unfinished);
@@ -1730,7 +1851,12 @@ impl Vault {
             // Our commit v{l} was never confirmed as uploaded (crash between upload and state
             // save, or before the upload). Drive's v{l} is either ours or another Mac's.
             let ours = self.catalog.meta_get("commit_id")?;
-            let mut lists = self.valid_copies(r).await?;
+            let mut lists = match self.valid_copies(r).await {
+                Err(Error::Integrity(_)) if self.wrote_last().await? => {
+                    return self.publish_later(writable).await;
+                }
+                lists => lists?,
+            };
             // Both: this Mac was cut off before it could take its own back. The other one counts.
             let other = lists.iter().position(|(_, c)| {
                 Catalog::meta_from_bytes(c, "commit_id").is_ok_and(|id| id.is_some() && id != ours)
@@ -1756,17 +1882,13 @@ impl Vault {
                     self.state.high_water
                 )));
             }
-            let (signed, sqlite) = self.fetch_snapshot(r).await?;
+            let (signed, sqlite) = self.fetch_listed(r, there).await?;
             self.adopt_remote(&signed, &sqlite, r)?;
             return Ok(SyncOutcome::Downloaded(r));
         }
         if r < l {
             if self.state.uploaded_version < l {
-                if !writable {
-                    return Ok(SyncOutcome::LocalAheadReadOnly(l));
-                }
-                self.upload_snapshot().await?;
-                return Ok(SyncOutcome::UploadedPending(l));
+                return self.publish_later(writable).await;
             }
             if r == 0 {
                 return Err(Error::Rollback(format!(
@@ -1804,7 +1926,7 @@ impl Vault {
         if r > 0 && !self.has_signed(r) {
             // From before this Mac kept it, or it could not be written, or it was lost. Opening
             // does not depend on it: damage to storage's copy is for `check` to report.
-            match self.fetch_snapshot(r).await {
+            match self.fetch_listed(r, there).await {
                 Ok((signed, _)) => {
                     self.keep_signed(r, &signed);
                     self.save_state()?;
@@ -1819,6 +1941,35 @@ impl Vault {
             true => SyncOutcome::UpToDate,
             false => SyncOutcome::Downloaded(r),
         })
+    }
+
+    /// This Mac's newest list still has to be published.
+    async fn publish_later(&mut self, writable: bool) -> Result<SyncOutcome> {
+        let l = self.version();
+        if !writable {
+            return Ok(SyncOutcome::LocalAheadReadOnly(l));
+        }
+        self.upload_snapshot().await?;
+        Ok(SyncOutcome::UploadedPending(l))
+    }
+
+    /// Storage has a list `v` that this Mac was publishing when it was cut off, and what arrived of
+    /// it is damaged. This Mac still has the whole list, so that upload is only unfinished.
+    ///
+    /// If another Mac wrote after this one, the list may be that Mac's. Then it must not be
+    /// replaced: there would be two vaults, and each would undo what the other one uploads.
+    async fn own_list_is_damaged(&self, v: u64) -> Result<bool> {
+        match self.valid_copies(v).await {
+            Err(Error::Integrity(_)) => self.wrote_last().await,
+            lists => lists.map(|_| false),
+        }
+    }
+
+    /// Whether this Mac was the last one to take the lock. What is not known counts as no.
+    async fn wrote_last(&self) -> Result<bool> {
+        let (codec, policy) = (self.lock_codec(), &self.settings.retry);
+        let last = crate::lease::last_holder(&self.backend, &codec, policy).await?;
+        Ok(last.as_deref() == Some(self.holder.as_str()))
     }
 
     /// Replace the local catalog with a verified remote snapshot of version `r`.
@@ -1918,16 +2069,20 @@ impl Vault {
             l.confirm().await?;
         }
         let version = self.version();
+        let there = self.list_with_config().await?;
         // Single-writer check: nobody else may have published a newer snapshot meanwhile.
-        if let Some(&newest) = self.remote_versions().await?.last()
-            && newest >= version
+        let newest = newest_list(&self.decode(&there));
+        if newest >= version
             && self.state.uploaded_version < newest
+            && (newest > version || !self.own_list_is_damaged(version).await?)
         {
             return Err(Error::Locked(format!(
                 "another Mac published version {newest} of the file list meanwhile, so nothing \
                  was published here"
             )));
         }
+        // Before the list is signed, which gets the checksum of the settings file.
+        self.keep_config(&there).await;
         let (data, sig) = self.sign_catalog(version).await?;
         self.keep_unpublished(&data);
         let id = self.publish(version, &data).await?;
@@ -1937,7 +2092,14 @@ impl Vault {
         self.state.high_water = self.state.high_water.max(version);
         self.save_state()?;
         self.show_change().await;
+        // What this list replaces is deleted now, and with it the last way back to the list before.
+        // For a new Mac all depends on this one from here on, so there are two of it.
+        let twice = self.second_list(version, &data).await;
         self.process_pending_gc().await?;
+        if !twice {
+            // On a full storage there is room only now.
+            self.second_list(version, &data).await;
+        }
         // Snapshot retention.
         let keep_from = version.saturating_sub(self.settings.snapshot_retention.max(1) as u64 - 1);
         for (v, o) in self.remote_snapshots().await? {

@@ -564,26 +564,23 @@ async fn a_version_that_is_lost_does_not_count() {
 
 const HARMS: [&str; 4] = ["a flipped bit", "a page of zeros", "cut short", "empty"];
 
-/// The file without which nothing opens.
-async fn settings_file(s: &Set) -> PathBuf {
-    let aside = s.tmp.path().join("aside");
-    for p in stored(s).into_iter().filter(|p| is_small(p)) {
-        std::fs::rename(&p, &aside).unwrap();
-        let closed = Source::open(s.backend.clone(), &s.key).await.is_err();
-        std::fs::rename(&aside, &p).unwrap();
-        if closed {
-            return p;
-        }
-    }
-    panic!("no settings in storage");
+/// The settings, without which nothing opens: the only file that is there twice, with the copies
+/// that were damaged earlier.
+fn settings_files(s: &Set) -> Vec<PathBuf> {
+    let all = stored(s);
+    let name = |p: &Path| p.to_str().unwrap().split('~').next().unwrap().to_string();
+    let second = all.iter().find(|p| p.to_str().unwrap().contains('~'));
+    let settings = name(second.expect("the settings are there only once"));
+    all.into_iter().filter(|p| name(p) == settings).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn damaged_settings_are_written_again() {
     let mut s = Set::new(18).await;
     for kind in HARMS.into_iter().chain(["gone"]) {
-        let p = settings_file(&s).await;
-        harm(&mut s.rng, &p, kind);
+        for p in settings_files(&s) {
+            harm(&mut s.rng, &p, kind);
+        }
         assert!(s.restored(VersionSel::Latest).await.is_err(), "{kind}");
         s.write();
         let (v, _, told) = made(&s).await;
@@ -625,8 +622,11 @@ async fn a_damaged_list_is_written_again() {
 async fn a_restore_takes_the_good_one_of_two_copies() {
     let mut s = Set::new(20).await;
     let (_, now) = s.versions.pop_last().unwrap();
-    for p in stored(&s) {
+    let mut names = stored(&s);
+    names.retain(|p| !p.to_str().unwrap().contains('~'));
+    for p in names {
         let second = PathBuf::from(format!("{}~2", p.display()));
+        let always_twice = second.exists();
         let good = std::fs::read(&p).unwrap();
         for (damaged, whole) in [(&p, &second), (&second, &p)] {
             for kind in HARMS {
@@ -639,7 +639,10 @@ async fn a_restore_takes_the_good_one_of_two_copies() {
             }
         }
         std::fs::write(&p, &good).unwrap();
-        std::fs::remove_file(&second).unwrap();
+        match always_twice {
+            true => std::fs::write(&second, &good).unwrap(),
+            false => std::fs::remove_file(&second).unwrap(),
+        }
     }
 }
 

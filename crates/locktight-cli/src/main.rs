@@ -2341,6 +2341,7 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("  {}: {}", l.path, l.reason);
                     }
                 }
+                print_notes(&mut v);
             }
         }
         Cmd::Get { path, dest, force } => {
@@ -2380,6 +2381,7 @@ async fn run(cli: Cli) -> Result<()> {
             if review(&plan.changes, c)? {
                 let ver = v.execute_rm(plan).await?;
                 println!("Deleted (recoverable with `undelete` until `gc`). Catalog v{ver}.");
+                print_notes(&mut v);
             }
         }
         Cmd::Undelete { path, confirm: c } => {
@@ -2387,6 +2389,7 @@ async fn run(cli: Cli) -> Result<()> {
             let plan = v.plan_undelete(path)?;
             if review(&plan.changes, c)? {
                 println!("Restored {}", v.execute_edit(plan).await?);
+                print_notes(&mut v);
             }
         }
         Cmd::Mkdir { path, confirm: c } => {
@@ -2394,6 +2397,7 @@ async fn run(cli: Cli) -> Result<()> {
             let plan = v.plan_mkdir(path)?;
             if review(&plan.changes, c)? {
                 println!("Created {}/", v.execute_edit(plan).await?);
+                print_notes(&mut v);
             }
         }
         Cmd::Mv {
@@ -2405,6 +2409,7 @@ async fn run(cli: Cli) -> Result<()> {
             let plan = v.plan_mv(src, dst)?;
             if review(&plan.changes, c)? {
                 println!("Moved {src} -> {}", v.execute_edit(plan).await?);
+                print_notes(&mut v);
             }
         }
         Cmd::Gc {
@@ -2421,6 +2426,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "GC done: {} entries purged, {} blob(s) and {} orphan(s) deleted from Drive, {} stray file(s) moved to its trash. Catalog v{}.",
                     r.purged_nodes, r.blobs_deleted, r.orphans_deleted, r.strays_trashed, r.version
                 );
+                print_notes(&mut v);
             }
         }
         Cmd::Defrag {
@@ -2441,6 +2447,7 @@ async fn run(cli: Cli) -> Result<()> {
                     r.blobs_freed,
                     r.version
                 );
+                print_notes(&mut v);
             }
         }
         Cmd::Verify { full } => {
@@ -2697,6 +2704,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(p) => println!("Published catalog v{p}; removed {} object(s).", rep.removed),
                 None => println!("Removed {} object(s).", rep.removed),
             }
+            print_notes(&mut v);
         }
         Cmd::Writer {
             cmd: WriterCmd::Status,
@@ -2771,6 +2779,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let ver = v.take_over_writer(plan.token, true).await?;
             println!("This Mac is now the writer (catalog v{ver}).");
+            print_notes(&mut v);
         }
         Cmd::Repair {
             confirm: c,
@@ -3156,12 +3165,10 @@ async fn run(cli: Cli) -> Result<()> {
                 let mut v = open_vault(&cli, &home).await?;
                 // Read-only: an unfinished upload waits for `locktight resume`.
                 match v.sync_down(false).await? {
-                    SyncOutcome::LocalAheadReadOnly(n) => println!(
-                        "Catalog v{n} on this Mac was never published. Review it with \
-                         `locktight resume`."
-                    ),
+                    SyncOutcome::LocalAheadReadOnly(n) => println!("{}", v.unfinished_upload(n)),
                     o => println!("{o:?}"),
                 }
+                print_notes(&mut v);
             }
         }
     }

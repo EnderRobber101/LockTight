@@ -1,6 +1,8 @@
 //! Two Macs sharing one vault: lease exclusion and recovery from a commit that never reached
 //! Drive while the other Mac published its own.
 
+mod copies;
+
 use locktight_core::Error;
 use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
@@ -270,13 +272,13 @@ async fn uploads_of_another_mac_do_not_make_a_check_fail() {
     let mut lists = t.a.inspect_remote().await.unwrap();
     lists.retain(|(_, what)| what.as_ref().is_some_and(|w| w.contains("snapshot")));
     let old = Some(format!("catalog snapshot v{began}"));
-    assert!(lists.len() == 2 && lists.iter().all(|(_, what)| *what != old));
+    // The newest one and the one before, twice each.
+    assert!(lists.len() == 4 && lists.iter().all(|(_, what)| *what != old));
     assert_eq!(t.b.check_control_files().await.unwrap(), []);
     // If none of the newer ones can be read, it is a problem.
     for (o, _) in lists {
-        let bad = vec![7; o.size as usize].into();
-        let r = t.backend_b.put_named(ObjectKind::Catalog, &o.name, bad);
-        r.await.unwrap();
+        let file = t.tmp.path().join("drive/LockTight").join(&o.id);
+        std::fs::write(file, vec![7; o.size as usize]).unwrap();
     }
     assert_eq!(t.b.check_control_files().await.unwrap().len(), 1);
 }
@@ -529,7 +531,9 @@ async fn a_missing_current_catalog_is_recovered_from_this_macs_copy() {
     // The newest catalog snapshot disappears from storage.
     let name = t.a.object_names().snapshot(v);
     let drive = t.tmp.path().join("drive/LockTight");
-    std::fs::remove_file(drive.join(&name)).unwrap();
+    for f in copies::with_copies(&drive.join(&name)) {
+        std::fs::remove_file(f).unwrap();
+    }
     // Ordinary rollback checks stop every write.
     let err = put_file(&mut t.a, &t.files, "w.bin", b"x")
         .await
@@ -547,7 +551,7 @@ async fn a_missing_current_catalog_is_recovered_from_this_macs_copy() {
         Err(Error::Stale(_))
     ));
     assert_eq!(t.a.recover_catalog_from_local(plan.token).await.unwrap(), v);
-    assert!(drive.join(&name).exists());
+    assert_eq!(copies::with_copies(&drive.join(&name)).len(), 2);
     put_file(&mut t.a, &t.files, "w.bin", b"x").await.unwrap();
     t.b.sync_down(false).await.unwrap();
     assert_eq!(t.b.read_to_memory("/y.bin").await.unwrap(), b"latest");
