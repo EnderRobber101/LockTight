@@ -747,6 +747,13 @@ public struct Unrepairable: Codable, Equatable, Sendable, Identifiable {
     public var reason: String
     public var files: [String]
     public var id: String { object }
+
+    /// One line for the person. The name of a blob is long and says nothing, so its beginning is enough.
+    public var line: String {
+        let name = UUID(uuidString: object) == nil ? object : object.prefix(12) + "…"
+        let count = files.isEmpty ? "" : " (\(files.count) file\(files.count == 1 ? "" : "s"))"
+        return "Can't repair \(name): \(reason)\(count)"
+    }
 }
 
 public struct RepairPlanReply: Codable, Equatable, Sendable {

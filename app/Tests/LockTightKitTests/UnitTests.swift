@@ -1008,4 +1008,15 @@ final class AutoUploadScheduleTests: XCTestCase {
         XCTAssertTrue(AutoUploadPolicy.needsReview(changes(51), askAbove: 50))
         XCTAssertFalse(AutoUploadPolicy.needsReview(changes(500), askAbove: nil))
     }
+
+    /// What cannot be repaired: a blob by the beginning of its name, anything else by what it is.
+    func testUnrepairableLine() {
+        let blob = "4004d8a8-3a27-e8f5-ccfa-d8c67b675af1"
+        func line(_ object: String, _ files: [String]) -> String {
+            Unrepairable(object: object, reason: "too much is lost", files: files).line
+        }
+        XCTAssertEqual(line(blob, ["/a", "/b"]), "Can't repair 4004d8a8-3a2…: too much is lost (2 files)")
+        XCTAssertEqual(line(blob, ["/a"]), "Can't repair 4004d8a8-3a2…: too much is lost (1 file)")
+        XCTAssertEqual(line("catalog snapshot v63", []), "Can't repair catalog snapshot v63: too much is lost")
+    }
 }

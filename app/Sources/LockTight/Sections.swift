@@ -609,14 +609,16 @@ struct CheckView: View {
                         Label("Nothing needs repair.", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(Tint.mint.base)
                     } else {
-                        Text(rp.summary).font(.headline)
-                        Text("Downloads \(Fmt.bytes(rp.downloadBytes)), uploads \(Fmt.bytes(rp.uploadBytes)). Damaged blobs go to \(model.trash.name), never deleted outright.")
-                            .foregroundStyle(.secondary)
-                        Text(rp.diff).font(.caption.monospaced()).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if !rp.empty {
+                            Text(rp.summary).font(.headline)
+                            Text("Downloads \(Fmt.bytes(rp.downloadBytes)), uploads \(Fmt.bytes(rp.uploadBytes)). Damaged blobs go to \(model.trash.name), never deleted outright.")
+                                .foregroundStyle(.secondary)
+                            Text(rp.diff).font(.caption.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(rp.unrepairable) { u in
-                            Text("Can't repair \(u.object.prefix(12))…: \(u.reason) (\(u.files.count) files)")
-                                .foregroundStyle(Tint.rose.base)
+                            Text(u.line).foregroundStyle(Tint.rose.base)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     HStack {
@@ -635,6 +637,9 @@ struct CheckView: View {
                         Spacer()
                         Button("Repair…") { Task { await planRepair() } }.disabled(busy || model.jobRunning)
                     }
+                }
+                // A lost list is not for a repair, which then points here.
+                if repair?.unrepairable.isEmpty != true {
                     HStack {
                         Text("Drive lost the vault's newest file list? Publish this Mac's checked copy.")
                             .font(.caption).foregroundStyle(.secondary)

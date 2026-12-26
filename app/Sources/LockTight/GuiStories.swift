@@ -175,14 +175,19 @@ extension SelfTest {
         try await jobEnds(main, model, "the upload ends")
         try await lock(main)
         // A file list is padded to 1 MiB, and a blob to 4 MiB here.
-        let new = try files.contentsOfDirectory(atPath: store.path).filter { !old.contains($0) }
-        for n in new {
-            let u = store.appendingPathComponent(n)
-            if try u.resourceValues(forKeys: [.fileSizeKey]).fileSize == 1 << 20 {
-                try files.moveItem(at: u, to: folder(t, "lost").appendingPathComponent(n))
-            }
+        let lists = try files.contentsOfDirectory(atPath: store.path).filter { n in
+            let size = try store.appendingPathComponent(n).resourceValues(forKeys: [.fileSizeKey]).fileSize
+            return !old.contains(n) && size == 1 << 20
         }
-        try step(main, "Drive lost one file", files.contentsOfDirectory(atPath: folder(t, "lost").path).count == 1)
+        try step(main, "there are two copies of the new file list", lists.count == 2)
+        func lose(_ n: String) throws {
+            try files.moveItem(at: store.appendingPathComponent(n), to: folder(t, "lost").appendingPathComponent(n))
+        }
+        try lose(lists[0])
+        try await unlock(main, passphrase)
+        try step(main, "one of them is enough", await wait("the vault to be open") { model.status?.readOnly == false })
+        try await lock(main)
+        try lose(lists[1])
         try await type(main, passphrase, as: "the passphrase")
         try await press(main, "Unlock")
         try await see(main, "Drive lost the newest file list", within: 60)
@@ -196,6 +201,21 @@ extension SelfTest {
         try await press(main, "Full Check…")
         try await press(main, "Start Check")
         try await see(main, "Everything checked is intact: 3 files", within: 60)
+
+        print("== The same while the vault is open")
+        for n in lists { try files.removeItem(at: store.appendingPathComponent(n)) }
+        try await press(main, "Repair…")
+        try await see(main, "puts this Mac's copy back", within: 60)
+        try step(main, "a repair is not offered", !(await main.press("Repair", within: 1)))
+        try await press(main, "Restore File List…")
+        try await press(main, "Put This Mac's Copy Back", within: 60)
+        try step(main, "both copies are there again", await wait("both copies") {
+            lists.allSatisfy { files.fileExists(atPath: store.appendingPathComponent($0).path) }
+        })
+        try await press(main, "Full Check…", within: 60)
+        try await press(main, "Start Check")
+        try await jobEnds(main, model, "the check ends")
+        try step(main, "all is well", model.status?.lastJob?.ok == true)
     }
 
     /// Finder changes that were never uploaded: discard them, and what Delete Vault does about them.

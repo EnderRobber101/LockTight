@@ -110,7 +110,12 @@ final class IntegrationTests: XCTestCase {
             newest = (n, String(line.split(separator: " ")[0]))
         }
         XCTAssertGreaterThan(newest.version, 0)
-        try FileManager.default.removeItem(at: drive.appendingPathComponent("LockTight/\(newest.name)"))
+        // There are two of it. On a disk the second one is called NAME~2.
+        let folder = drive.appendingPathComponent("LockTight")
+        let both = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0 == newest.name || $0.hasPrefix(newest.name + "~") }
+        XCTAssertEqual(both.count, 2)
+        for f in both { try FileManager.default.removeItem(at: folder.appendingPathComponent(f)) }
 
         let refused = try await cli.run(["ls", "/"], vault: v, secrets: pass)
         XCTAssertEqual(refused.status, CLIResult.fileListLostStatus)
