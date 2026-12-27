@@ -280,7 +280,7 @@ fn has_pages(dir: &Path) -> bool {
 }
 
 /// The pages in one of the folders, with their sizes.
-fn files_in(dir: &Path) -> HashMap<PageId, u64> {
+pub(crate) fn files_in(dir: &Path) -> HashMap<PageId, u64> {
     let mut there = HashMap::new();
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(m) = f.metadata() else { continue };

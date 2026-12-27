@@ -7,7 +7,7 @@ use crate::commit::{self, Prepared};
 use crate::control::{self, MountInfo, Request, Response};
 use crate::data::Store;
 use crate::fs::{MountFs, NfsFs, State, Unnoted};
-use crate::stage::{InVault, Overlay};
+use crate::stage::Overlay;
 use locktight_core::consts::APP_NAME;
 use locktight_core::maintenance::{DefragPlan, GcPlan};
 use locktight_core::own_places::{Mounted, mounts};
@@ -1986,15 +1986,7 @@ pub async fn build_fs(vault: &mut Vault, opts: &MountOptions) -> Result<Arc<Moun
     )?);
     store.set_speed(opts.speed);
     let cat = vault.catalog_copy()?;
-    let has = |key| {
-        let n = cat.node(key as i64).ok().flatten()?;
-        Some(InVault {
-            name: n.name,
-            size: n.size_bytes,
-            sha512: n.sha512,
-        })
-    };
-    let ov = Overlay::open_for(&vault_dir.join("stage"), &has)?;
+    let ov = Overlay::open_for(&vault_dir.join("stage"), &crate::stage::in_list(&cat))?;
     let mut st = State::new(cat, ov);
     let published = vault.is_published();
     // On a full disk this can end anywhere, and then it is as if nobody had opened it.

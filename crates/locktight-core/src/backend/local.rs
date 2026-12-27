@@ -28,7 +28,7 @@ impl LocalBackend {
     }
 
     /// Whether the LockTight folder is there.
-    fn is_here(&self) -> Result<()> {
+    pub fn is_here(&self) -> Result<()> {
         match std::fs::metadata(&self.root) {
             Ok(m) if m.is_dir() => Ok(()),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),

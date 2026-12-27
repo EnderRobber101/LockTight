@@ -3,6 +3,7 @@
 //! ```text
 //! config.json                  registered vaults + default
 //! install_id                   random id used as the lease holder name (no hostname leaks)
+//! vaults/<vault_id>.removed/   a vault that is being removed from this Mac
 //! vaults/<vault_id>/
 //!     place.json               this vault's entry of config.json, for when that is lost
 //!     keyfile.json             MK wrapped with Argon2id(passphrase)        (never uploaded)
@@ -55,7 +56,9 @@ impl Home {
         std::fs::create_dir_all(&root)?;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         keep_out_of_time_machine(&root);
-        Ok(Home { root })
+        let home = Home { root };
+        home.finish_removals();
+        Ok(home)
     }
 
     /// `$LOCKTIGHT_HOME`, else `~/Library/Application Support/LockTight`.
@@ -184,20 +187,53 @@ impl Home {
 
     /// Removes a vault from this Mac: its entry in `config.json` and its local state folder.
     /// If it was the default, another vault (if any) becomes the default.
+    ///
+    /// The folder has readable file names and Finder changes in it. So it gets another name
+    /// first, and whatever ends this early, the next start of LockTight does the rest.
     pub fn forget_vault(&self, vault_id: &[u8; 16]) -> Result<()> {
         let id = hex::encode(vault_id);
-        self.change_config(|c| {
-            c.vaults.remove(&id);
-            if c.default_vault.as_deref() == Some(id.as_str()) {
-                c.default_vault = c.vaults.keys().next().cloned();
+        let (dir, gone) = (self.vault_dir(vault_id), self.removed(&id));
+        remove_folder(&gone)?;
+        match std::fs::rename(&dir, &gone) {
+            Ok(()) => keep_names(&self.root.join("vaults")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.finish_removal(&id)
+    }
+
+    fn removed(&self, id: &str) -> PathBuf {
+        self.root.join("vaults").join(format!("{id}{REMOVED}"))
+    }
+
+    fn finish_removal(&self, id: &str) -> Result<()> {
+        let dir = self.root.join("vaults").join(id);
+        // Unless it was set up again since.
+        if !dir.join(crate::vault::KEY_FILE).exists() {
+            self.change_config(|c| {
+                c.vaults.remove(id);
+                if c.default_vault.as_deref() == Some(id) {
+                    c.default_vault = c.vaults.keys().next().cloned();
+                }
+            })?;
+            // A command that was still running may have saved something there.
+            remove_folder(&dir)?;
+        }
+        remove_folder(&self.removed(id))
+    }
+
+    /// Finish what [`Home::forget_vault`] had begun when it was cut off.
+    fn finish_removals(&self) {
+        let all = std::fs::read_dir(self.root.join("vaults"));
+        for f in all.into_iter().flatten().flatten() {
+            let name = f.file_name();
+            // Only what was named after a vault: without a name this would be the folder of all.
+            let id = name.to_str().and_then(|n| n.strip_suffix(REMOVED));
+            if let Some(id) = id.filter(|id| hex::decode(id).is_ok_and(|b| b.len() == 16))
+                && let Err(e) = self.finish_removal(id)
+            {
+                tracing::warn!("removing a vault from this Mac: {e}");
             }
-            // So that the vault does not come back if the list is lost before its folder is gone.
-            let _ = std::fs::remove_file(self.place(&id));
-        })?;
-        match std::fs::remove_dir_all(self.vault_dir(vault_id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -272,6 +308,20 @@ impl Home {
 
 /// A vault's entry of `config.json`, in the vault's own folder.
 const PLACE: &str = "place.json";
+
+/// At the end of the name of a vault's folder: the person had it removed.
+const REMOVED: &str = ".removed";
+
+/// Remove a folder with everything in it. Another process can be doing the same.
+fn remove_folder(dir: &Path) -> Result<()> {
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.exists() => {}
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => return Ok(()),
+        }
+    }
+}
 
 /// What starts the last line of a file with a checksum.
 const SUM: &[u8] = b",\n  \"sum\": \"";

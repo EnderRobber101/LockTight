@@ -542,8 +542,8 @@ async fn an_emptied_storage_is_not_an_empty_vault() {
     assert!(matches!(e, Error::StorageGone(_)), "{e}");
     std::fs::create_dir(drive.join("LockTight")).unwrap();
     let e = open(&root).await.err().expect("refused");
-    assert!(matches!(e, Error::Rollback(_)), "{e}");
-    assert!(e.to_string().contains("holds no catalog"), "{e}");
+    assert!(matches!(e, Error::VaultGone(_)), "{e}");
+    assert!(e.to_string().contains("Nothing was changed"), "{e}");
     // It comes back with the files.
     std::fs::remove_dir_all(&drive).unwrap();
     std::fs::rename(root.join("elsewhere"), &drive).unwrap();

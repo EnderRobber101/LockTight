@@ -50,6 +50,7 @@ impl Seen {
     }
 
     /// Fails if a key was used for two contents. Says how much was looked at.
+    #[allow(dead_code)]
     pub fn assert_one_content_per_key(&self) -> String {
         let twice = self.twice.lock().unwrap();
         assert!(twice.is_empty(), "one key, two contents: {twice:?}");
@@ -117,6 +118,10 @@ impl locktight_core::backend::Backend for Watch {
     }
     fn lists_lag(&self) -> bool {
         self.inner.lists_lag()
+    }
+
+    fn local_folder(&self) -> Option<std::path::PathBuf> {
+        self.inner.local_folder()
     }
 
     fn look_for(&self, name: &str) {

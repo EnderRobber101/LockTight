@@ -31,7 +31,7 @@
 
 use crate::ino::OVERLAY_BASE;
 use locktight_core::attrs::Attrs;
-use locktight_core::catalog::ROOT_ID;
+use locktight_core::catalog::{Catalog, ROOT_ID};
 use locktight_core::crypto::sha512_file_path;
 use locktight_core::spelling::folded;
 use locktight_core::{Error, Result, checked_db};
@@ -424,6 +424,18 @@ pub struct InVault {
 }
 
 pub type Lookup<'a> = &'a dyn Fn(u64) -> Option<InVault>;
+
+/// What this file list has.
+pub(crate) fn in_list(cat: &Catalog) -> impl Fn(u64) -> Option<InVault> {
+    |key| {
+        let n = cat.node(key as i64).ok().flatten()?;
+        Some(InVault {
+            name: n.name,
+            size: n.size_bytes,
+            sha512: n.sha512,
+        })
+    }
+}
 
 /// Are these contents what the vault has?
 fn is_same(contents: &Path, v: &InVault) -> Result<bool> {

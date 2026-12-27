@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 /// recovery words, so this is how the other Macs know the right file after it was written again,
 /// and what is in it after new words were made. Versions of LockTight that do not know this entry
 /// leave it alone.
-const LISTED: &str = "vault_settings";
+pub(crate) const LISTED: &str = "vault_settings";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Listed {

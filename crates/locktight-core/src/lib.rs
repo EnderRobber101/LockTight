@@ -11,6 +11,7 @@ pub mod control_files;
 pub mod crypto;
 pub mod error;
 pub mod format;
+pub mod gone;
 pub mod home;
 pub mod kit;
 pub mod lease;

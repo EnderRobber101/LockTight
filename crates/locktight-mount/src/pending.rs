@@ -119,6 +119,21 @@ pub fn inventory(vault_dir: &Path, cat: &Catalog) -> Result<Pending> {
     read(&vault_dir.join("stage"), cat).map_err(unsure)
 }
 
+/// [`inventory`] for a vault that will not be unlocked again. That would mend a damaged list, so
+/// this does it.
+pub fn inventory_at_last(vault_dir: &Path, cat: &Catalog) -> Result<Pending> {
+    let stage = vault_dir.join("stage");
+    let first = read(&stage, cat);
+    if first.is_ok() || crate::stage::damage_at(&stage)?.is_none() {
+        return first;
+    }
+    drop(crate::stage::Overlay::open_for(
+        &stage,
+        &crate::stage::in_list(cat),
+    )?);
+    read(&stage, cat)
+}
+
 /// How many entries wait, without the vault's own list of files. For a hint, not for a decision.
 pub fn count(vault_dir: &Path) -> usize {
     let stage = vault_dir.join("stage");
@@ -516,26 +531,8 @@ impl Pending {
     /// Copy every file, folder and link to `dest`, which must be new or empty, and check each
     /// copy. Changes that have no contents are written to a list there. Returns how many files.
     pub fn save_to(&self, dest: &Path, vault_dir: &Path) -> Result<usize> {
-        let dest = std::path::absolute(dest)?;
-        if std::fs::symlink_metadata(&dest).is_ok() && std::fs::read_dir(&dest)?.next().is_some() {
-            return Err(Error::Invalid(format!(
-                "{} is not empty; choose a new or an empty folder",
-                dest.display()
-            )));
-        }
-        let mut near = dest.as_path();
-        while !near.exists()
-            && let Some(p) = near.parent()
-        {
-            near = p;
-        }
-        if near.canonicalize()?.starts_with(vault_dir.canonicalize()?) {
-            return Err(Error::Invalid(format!(
-                "{} is inside the vault's own folder, which is deleted with it",
-                dest.display()
-            )));
-        }
-        check_restore_room(near, self.bytes)?;
+        let (dest, near) = new_folder(dest, vault_dir)?;
+        check_restore_room(&near, self.bytes)?;
         let mut root = DestRoot::open(&dest)?;
         let mut files = 0;
         for i in &self.items {
@@ -579,6 +576,32 @@ impl Pending {
         std::fs::File::open(&dest)?.sync_all()?;
         Ok(files)
     }
+}
+
+/// The full path of `dest`, and the last part of it that is there already. An error if it is not
+/// a new or an empty folder outside the vault's own.
+pub(crate) fn new_folder(dest: &Path, vault_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let dest = std::path::absolute(dest)?;
+    if std::fs::symlink_metadata(&dest).is_ok() && std::fs::read_dir(&dest)?.next().is_some() {
+        return Err(Error::Invalid(format!(
+            "{} is not empty; choose a new or an empty folder",
+            dest.display()
+        )));
+    }
+    let mut near = dest.as_path();
+    while !near.exists()
+        && let Some(p) = near.parent()
+    {
+        near = p;
+    }
+    if near.canonicalize()?.starts_with(vault_dir.canonicalize()?) {
+        return Err(Error::Invalid(format!(
+            "{} is inside the vault's own folder, which is deleted with it",
+            dest.display()
+        )));
+    }
+    let near = near.to_path_buf();
+    Ok((dest, near))
 }
 
 /// Copy `data` to `rel` and read the copy back: it must be what was read here.

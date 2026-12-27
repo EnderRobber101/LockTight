@@ -23,6 +23,7 @@ macro_rules! eprintln {
 }
 
 mod backup_cmd;
+mod forget_cmd;
 #[cfg(feature = "test-tools")]
 mod test_tools;
 
@@ -34,7 +35,7 @@ use locktight_core::backend::drive::{
 };
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{Backend, BackendSpec, DynBackend};
-use locktight_core::catalog::NodeType;
+use locktight_core::catalog::{Catalog, NodeType};
 use locktight_core::check::{CheckOptions, CheckOutcome, CheckReport};
 use locktight_core::consts::{APP_NAME, PRODUCTION_BLOB_SIZE};
 use locktight_core::crypto::KdfParams;
@@ -196,17 +197,48 @@ enum Cmd {
     /// is the folder LockTight/Trash, until you delete it) and remove the vault from this Mac. Other vaults and your own files are not touched.
     ///
     /// Changes made in Finder that were never uploaded do not go to the trash. If there are any,
-    /// they are listed, nothing is deleted, and the exit status is 7.
+    /// they are listed, nothing is deleted, and the exit status is 7. The same goes for files that
+    /// storage has lost while this Mac still has all of their contents.
     Destroy {
-        /// Skip the confirmation prompt (never the question about changes that were not uploaded)
+        /// Skip the confirmation prompt (never the question about what is only on this Mac)
         #[arg(short = 'y', long)]
         yes: bool,
-        /// First copy the changes that were never uploaded to this new or empty folder
+        /// First copy what is only on this Mac to this new or empty folder
         #[arg(long, value_name = "FOLDER")]
         save_unsent_to: Option<PathBuf>,
-        /// Delete the changes that were never uploaded, too
+        /// Delete what is only on this Mac, too
         #[arg(long)]
         discard_unsent: bool,
+        /// With `--yes`: go on if storage lost the vault's file list. If only this Mac has it, nobody
+        /// can bring the files back from the trash afterwards
+        #[arg(long)]
+        without_list: bool,
+    },
+    /// Remove a vault from this Mac whose storage is gone for good: its disk was lost, its Google
+    /// account does not exist any more, or another Mac deleted the vault. Changes nothing in
+    /// storage, and refuses while the vault's files are there (`destroy` is for that).
+    ///
+    /// Changes made in Finder that were never uploaded, and files that this Mac still has all of
+    /// the contents of, would be gone with it. If there are any, they are listed, nothing is
+    /// removed, and the exit status is 7.
+    Forget {
+        /// Skip the confirmation prompt (never the question about what is only on this Mac)
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// First copy what is only on this Mac to this new or empty folder
+        #[arg(long, value_name = "FOLDER")]
+        save_to: Option<PathBuf>,
+        /// Remove what is only on this Mac, too
+        #[arg(long)]
+        discard: bool,
+        /// Go on without the passphrase. Changes made in Finder can be copied without it; files of
+        /// the vault cannot, because they are encrypted
+        #[arg(long)]
+        no_passphrase: bool,
+        /// With `--yes`: go on although this Mac is signed out of Google, and nobody can look
+        /// whether the vault's files are still there
+        #[arg(long)]
+        signed_out: bool,
     },
     /// Test tool (only in builds with `--features test-tools`): damage one object that this test
     /// run created, for live repair tests (see test_tools.rs). Actions: list (name, size, id),
@@ -586,6 +618,11 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
+    // Commands for a vault that is on this Mac.
+    let on_a_vault = !matches!(
+        cli.cmd,
+        Cmd::Init { .. } | Cmd::Recover { .. } | Cmd::Drive { .. } | Cmd::Backup(_)
+    );
     let r = rt.block_on(run(cli));
     // Whatever a background thread still waits for must not keep this process, and the keys in
     // it, alive.
@@ -629,20 +666,44 @@ fn main() {
         ) {
             std::process::exit(FILE_LIST_LOST_EXIT);
         }
+        use locktight_core::error::Error::{StorageGone, VaultGone};
+        let gone = match known {
+            Some(StorageGone(_)) => Some(STORAGE_GONE_EXIT),
+            Some(VaultGone(_)) => Some(VAULT_GONE_EXIT),
+            _ => None,
+        };
+        if let Some(exit) = gone.filter(|_| on_a_vault) {
+            if std::io::stderr().is_terminal() {
+                eprintln!(
+                    "If the vault's files are gone for good, `locktight forget` removes it from \
+                     this Mac. It first shows what only this Mac still has."
+                );
+            }
+            std::process::exit(exit);
+        }
         if matches!(
             e.downcast_ref::<locktight_core::error::Error>(),
             Some(locktight_core::error::Error::KitPending)
         ) {
             std::process::exit(KIT_PENDING_EXIT);
         }
-        if e.is::<UnsentChanges>() {
-            std::process::exit(UNSENT_EXIT);
+        if e.is::<forget_cmd::CannotLook>() {
+            std::process::exit(SIGNED_OUT_EXIT);
+        }
+        if e.is::<forget_cmd::OnlyHere>() {
+            std::process::exit(ONLY_HERE_EXIT);
+        }
+        if e.is::<forget_cmd::NoList>() {
+            std::process::exit(FILE_LIST_LOST_EXIT);
+        }
+        if e.is::<forget_cmd::NeedsPassphrase>() {
+            std::process::exit(PASSPHRASE_EXIT);
         }
         if matches!(
             e.downcast_ref::<locktight_core::error::Error>(),
             Some(locktight_core::error::Error::KeyPassphraseNeeded)
         ) {
-            std::process::exit(KEY_PASSPHRASE_EXIT);
+            std::process::exit(PASSPHRASE_EXIT);
         }
         std::process::exit(1);
     }
@@ -655,10 +716,16 @@ const SIGNED_OUT_EXIT: i32 = 3;
 const FILE_LIST_LOST_EXIT: i32 = 4;
 /// The exit code when the vault takes no files yet because its recovery kit was never confirmed.
 const KIT_PENDING_EXIT: i32 = 5;
-/// Delete Vault found changes from Finder that were never uploaded.
-const UNSENT_EXIT: i32 = 7;
-/// A backup key file has a passphrase of its own, and none was given. The app then asks for it.
-const KEY_PASSPHRASE_EXIT: i32 = 8;
+/// Delete Vault or Remove from This Mac found something that is only on this Mac.
+const ONLY_HERE_EXIT: i32 = 7;
+/// A passphrase is needed and none was given: a backup key file has one of its own, or Remove from
+/// This Mac has to open the vault. The app then asks for it.
+const PASSPHRASE_EXIT: i32 = 8;
+/// The folder with the vault's files is not there, for example because its disk is not connected.
+/// The app then offers Remove from This Mac, as it does after the next one.
+const STORAGE_GONE_EXIT: i32 = 9;
+/// Storage is there and has no file of the vault any more.
+const VAULT_GONE_EXIT: i32 = 10;
 
 fn settings(p: &PerfArgs) -> Settings {
     Settings {
@@ -887,69 +954,6 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(s.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// Delete Vault stopped, because changes are only on this Mac.
-#[derive(Debug)]
-struct UnsentChanges;
-
-impl std::fmt::Display for UnsentChanges {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("nothing was deleted, because some changes are only on this Mac")
-    }
-}
-
-impl std::error::Error for UnsentChanges {}
-
-fn report_unsent(
-    unsent: &locktight_mount::pending::Pending,
-    unfinished: bool,
-    saved: bool,
-    json: bool,
-) -> Result<()> {
-    if json {
-        let items: Vec<serde_json::Value> = unsent
-            .items
-            .iter()
-            .map(|i| {
-                let mut v = serde_json::to_value(i)?;
-                v["text"] = i.describe().into();
-                Ok(v)
-            })
-            .collect::<Result<_>>()?;
-        println!(
-            "{}",
-            serde_json::json!({
-                "items": items, "bytes": unsent.bytes, "unfinished_upload": unfinished, "saved": saved,
-            })
-        );
-        return Ok(());
-    }
-    if !unsent.is_empty() && !saved {
-        println!(
-            "{} change(s) made in Finder were never uploaded ({}). They are only on this Mac. \
-             Deleting the vault deletes them for good; they do not go to the trash:",
-            unsent.items.len(),
-            fmt_bytes(unsent.bytes)
-        );
-        for i in unsent.items.iter().take(100) {
-            println!("  {}", i.describe());
-        }
-        if unsent.items.len() > 100 {
-            println!("  and {} more", unsent.items.len() - 100);
-        }
-    }
-    if unfinished {
-        println!(
-            "An upload stopped before it was finished. `locktight resume` finishes it. Without \
-             that, what it added cannot be recovered from the trash."
-        );
-    }
-    println!(
-        "To upload the changes, run `locktight mount` and `locktight commit`. To copy the files \
-         first, add `--save-unsent-to FOLDER`. To delete all of this too, add `--discard-unsent`."
-    );
-    Ok(())
-}
-
 /// Print the diff; return whether to proceed.
 fn review(changes: &ChangeSet, c: &ConfirmArgs) -> Result<bool> {
     println!("{}", changes.render(c.diff_lines));
@@ -1093,10 +1097,19 @@ fn quick_key() -> Result<Option<locktight_core::crypto::SecretKey32>> {
     Ok(Some(locktight_core::crypto::SecretKey32::from_bytes(&b)))
 }
 
+/// The storage of a vault that is on this Mac. If its folder is not there, nobody has to know the
+/// passphrase to hear that.
+fn storage_of(home: &Home, spec: &BackendSpec, s: &Settings) -> Result<DynBackend> {
+    if let BackendSpec::Local { path } = spec {
+        LocalBackend::new(path).is_here()?;
+    }
+    make_backend(home, spec, s)
+}
+
 async fn open_vault(cli: &Cli, home: &Home) -> Result<Vault> {
     let (id, entry) = home.select_vault(cli.vault.as_deref())?;
     let s = settings(&cli.perf);
-    let backend = make_backend(home, &entry.backend, &s)?;
+    let backend = storage_of(home, &entry.backend, &s)?;
     let mut v = match quick_key()? {
         Some(key) => Vault::unlock_quick(home, id, backend, &key, s).await?,
         None => {
@@ -1123,22 +1136,32 @@ fn open_for_catalog_recovery(
     cli: &Cli,
     home: &Home,
 ) -> Result<locktight_core::writer::CatalogRecovery> {
-    use locktight_core::writer::{CatalogRecovery, UnlockWith};
     let (id, entry) = home.select_vault(cli.vault.as_deref())?;
     let s = settings(&cli.perf);
-    let backend = make_backend(home, &entry.backend, &s)?;
-    if let Some(k) = quick_key()? {
-        return Ok(CatalogRecovery::open(
-            home,
-            id,
-            backend,
-            UnlockWith::QuickKey(&k),
-            s,
-        )?);
-    }
-    let pw = passphrase(&format!("{APP_NAME} passphrase: "))?;
-    let key = UnlockWith::Passphrase(pw.as_bytes());
-    Ok(CatalogRecovery::open(home, id, backend, key, s)?)
+    let backend = storage_of(home, &entry.backend, &s)?;
+    let key = forget_cmd::Key::get()?;
+    Ok(locktight_core::writer::CatalogRecovery::open(
+        home,
+        id,
+        backend,
+        key.unlock(),
+        s,
+    )?)
+}
+
+/// Open the vault only to delete it, also if storage lost its newest file list. Then the second
+/// says so.
+async fn open_to_delete(
+    cli: &Cli,
+    home: &Home,
+) -> Result<(Vault, Option<locktight_core::error::Error>)> {
+    let (id, entry) = home.select_vault(cli.vault.as_deref())?;
+    let s = settings(&cli.perf);
+    let backend = storage_of(home, &entry.backend, &s)?;
+    let key = forget_cmd::Key::get()?;
+    let (mut v, no_list) = Vault::open_to_delete(home, id, backend, key.unlock(), s).await?;
+    print_notes(&mut v);
+    Ok((v, no_list))
 }
 
 /// What `mount` ends with if LockTight itself failed. The changes made in the folder are on the
@@ -1638,6 +1661,7 @@ async fn run(cli: Cli) -> Result<()> {
                 cmd: WriterCmd::TakeOver { .. }
             }
             | Cmd::Destroy { .. }
+            | Cmd::Forget { .. }
             | Cmd::Parity { set: Some(_) }
             | Cmd::Name { set: Some(_) }
     );
@@ -2089,31 +2113,39 @@ async fn run(cli: Cli) -> Result<()> {
             yes,
             save_unsent_to,
             discard_unsent,
+            without_list,
         } => {
-            use locktight_mount::pending;
+            use locktight_mount::{leave, pending};
             let (id, _) = home.select_vault(cli.vault.as_deref())?;
+            let dir = home.vault_dir(&id);
             // From here on nothing can be changed in Finder.
-            let _held = pending::hold(&home.vault_dir(&id))?;
-            let v = open_vault(&cli, &home).await?;
-            // Before anything is touched: what would be gone for good, and not in the trash?
-            let unsent = pending::inventory(v.dir(), v.catalog())?;
-            let unfinished = v.pending_work()?.publish_version.is_some();
-            let mut saved = false;
-            if let Some(dir) = save_unsent_to.as_ref().filter(|_| !unsent.is_empty()) {
-                let n = unsent.save_to(dir, v.dir())?;
-                saved = true;
-                if !cli.json {
-                    println!(
-                        "Copied {n} file(s) that were never uploaded to {} and checked each copy.",
-                        dir.display()
-                    );
-                }
-            }
-            if !*discard_unsent && (unfinished || !unsent.is_empty() && !saved) {
-                report_unsent(&unsent, unfinished, saved, cli.json)?;
-                return Err(UnsentChanges.into());
+            let _held = pending::hold(&dir)?;
+            let (mut v, no_list) = open_to_delete(&cli, &home).await?;
+            let no_list = no_list.map(|_| forget_cmd::NoList(v.backend().describe()));
+            if let Some(why) = no_list.clone().filter(|_| !*without_list && *yes) {
+                return Err(why.into());
             }
             let ours = v.destroy_plan().await?;
+            // Before anything is touched: what would be gone for good, and not in the trash?
+            let mut only = forget_cmd::Only {
+                unsent: pending::inventory(&dir, v.catalog())?,
+                unfinished: v.pending_work()?.publish_version.is_some(),
+                ..Default::default()
+            };
+            // After a deletion that was cut off, those blobs are in the trash.
+            let lost = forget_cmd::lost_blobs(&v, &ours)?;
+            if !lost.is_empty() && !v.deletion_began() {
+                let known = locktight_core::gone::Known::read(&dir)?;
+                only.here = leave::find(&dir, &known, Some(&lost))?;
+            }
+            if let Some(to) = save_unsent_to
+                && !(only.unsent.is_empty() && only.here.is_empty())
+            {
+                only.save(to, Some(&mut v), &dir, cli.json).await?;
+            }
+            if !*discard_unsent && only.is_open() {
+                return forget_cmd::stop_destroy(&only, cli.json);
+            }
             let bytes: u64 = ours.iter().map(|o| o.size).sum();
             println!(
                 "Vault {} has {} files ({}) in {}.",
@@ -2124,11 +2156,14 @@ async fn run(cli: Cli) -> Result<()> {
             );
             println!("They will be moved to the trash and the vault removed from this Mac.");
             println!("Files of other vaults and your own files are not touched.");
-            println!(
-                "{} Until then you can restore the files and run `locktight recover` with the \
-                 recovery kit.",
-                v.backend().about_trash()
-            );
+            let trash = v.backend().about_trash();
+            match no_list {
+                None => println!(
+                    "{trash} Until then you can restore the files and run `locktight recover` with \
+                     the recovery kit."
+                ),
+                Some(why) => println!("{trash}\nNote that {why}."),
+            }
             if *yes || confirm("Move this vault to the trash?")? {
                 let r = v.destroy(&home, &ours).await?;
                 println!(
@@ -2139,6 +2174,22 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("Nothing changed.");
             }
+        }
+        Cmd::Forget {
+            yes,
+            save_to,
+            discard,
+            no_passphrase,
+            signed_out,
+        } => {
+            let how = forget_cmd::Forget {
+                yes: *yes,
+                save_to: save_to.as_deref(),
+                discard: *discard,
+                no_passphrase: *no_passphrase,
+                signed_out: *signed_out,
+            };
+            forget_cmd::forget(&cli, &home, how).await?;
         }
         Cmd::Storage => {
             // A mounted vault answers over its control socket (counting the changes waiting to

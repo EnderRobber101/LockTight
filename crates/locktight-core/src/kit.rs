@@ -209,11 +209,11 @@ pub enum EarlierWords {
 /// The list of all recovery kits that were made for a vault, by the names of their settings files
 /// (not secret). It is an entry of the encrypted catalog, so it outlasts the loss of this Mac's
 /// own record. Versions of LockTight that do not know it leave it alone.
-const KIT_RECORD: &str = "recovery_kits";
+pub(crate) const KIT_RECORD: &str = "recovery_kits";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct KitRecord {
-    names: Vec<String>,
+pub(crate) struct KitRecord {
+    pub(crate) names: Vec<String>,
     /// The list was started together with the vault. Otherwise an earlier version of LockTight
     /// may have made kits that are not in it.
     #[serde(default)]

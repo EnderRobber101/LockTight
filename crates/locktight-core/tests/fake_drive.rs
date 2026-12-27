@@ -1975,7 +1975,8 @@ async fn starting_over_after_the_folder_was_removed() {
         // The vault that was in it says so, and that is all: looking makes nothing.
         let n = o.st().files.len();
         let e = o.open("mac", old).await.err().unwrap();
-        assert!(e.to_string().contains("check the Drive trash"), "{e}");
+        assert!(matches!(e, Error::VaultGone(_)), "{e}");
+        assert!(e.to_string().contains("in the Drive trash"), "{e}");
         assert_eq!(o.st().files.len(), n, "opening a vault made something");
         assert!(o.recover("new mac", &old_words).await.is_err());
         assert_eq!(o.st().files.len(), n, "looking for a vault made something");

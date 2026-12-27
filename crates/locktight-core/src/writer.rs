@@ -595,7 +595,7 @@ impl CatalogRecovery {
         key: UnlockWith<'_>,
         settings: Settings,
     ) -> Result<Self> {
-        Vault::open_for_recovery(home, vault_id, backend, key, settings).map(Self)
+        Vault::open_here(home, vault_id, backend, key, settings).map(Self)
     }
 
     /// See [`Vault::plan_catalog_recovery`].

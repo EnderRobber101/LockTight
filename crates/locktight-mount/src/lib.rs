@@ -11,6 +11,7 @@ pub mod control;
 pub mod data;
 pub mod fs;
 pub mod ino;
+pub mod leave;
 pub mod mount;
 mod nfs_args;
 pub mod pending;

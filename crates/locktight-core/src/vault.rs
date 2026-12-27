@@ -20,6 +20,7 @@ use crate::control_files::{LIST, ListState, list_file, open_list, write_list};
 use crate::crypto::{KdfParams, RecoverySeed, SecretKey32, VaultKeys, random_array, sha512};
 use crate::error::{Error, Result};
 use crate::format::{Geometry, decrypt_frames};
+use crate::gone::any_left;
 use crate::home::{Home, load, save, write_atomic};
 use crate::lease::Lease;
 use crate::lease::LockCodec;
@@ -114,12 +115,22 @@ pub(crate) struct LocalState {
     /// of its own (`kit::KitRecord`), for when this file is lost.
     #[serde(default)]
     pub(crate) old_configs: Vec<String>,
+    /// Set when [`Vault::destroy`] begins, until the vault is opened as usual again. What storage
+    /// lacks after that was cut off is in its trash.
+    #[serde(default)]
+    deleting: bool,
 }
 
 impl LocalState {
     /// A record that is lost or damaged says nothing, as on a new Mac.
     pub(crate) fn load(vault_dir: &Path) -> LocalState {
         load(&vault_dir.join(STATE_FILE)).unwrap_or_default()
+    }
+
+    /// The SHA-512 of `tail.bin`, if it is this blob with this many bytes.
+    pub(crate) fn tail_sum(&self, blob_id: &[u8; 16], len: u64) -> Option<&str> {
+        let t = self.tail.as_ref()?;
+        (t.blob_id == hex::encode(blob_id) && t.len == len).then_some(t.sha512.as_str())
     }
 }
 
@@ -202,8 +213,8 @@ fn made_again(file: &str, why: &str) -> Error {
     ))
 }
 
-const KEY_FILE: &str = "keyfile.json";
-const SETTINGS_FILE: &str = "vault.json";
+pub(crate) const KEY_FILE: &str = "keyfile.json";
+pub(crate) const SETTINGS_FILE: &str = "vault.json";
 const STATE_FILE: &str = "state.json";
 
 /// Seal the vault's keys under a new passphrase, and keep a quick-unlock slot that is there.
@@ -559,6 +570,9 @@ impl Vault {
     /// catalog that went missing or was rolled back is refused.
     async fn opened(mut self) -> Result<Vault> {
         self.sync_down(false).await?;
+        if std::mem::take(&mut self.state.deleting) {
+            self.save_state()?;
+        }
         self.keep_local_name()?;
         if let Err(e) = self.note_lost_config().await {
             tracing::warn!("looking for the vault's settings file: {e}");
@@ -580,7 +594,9 @@ impl Vault {
             .await
     }
 
-    pub(crate) fn open_for_recovery(
+    /// Open the vault from this Mac's files alone. Nothing looks at `backend` yet, so this also
+    /// works when storage lost the vault. A change of the vault looks there first, as always.
+    pub fn open_here(
         home: &Home,
         vault_id: [u8; 16],
         backend: DynBackend,
@@ -593,6 +609,37 @@ impl Vault {
             crate::writer::UnlockWith::QuickKey(k) => kf.unwrap_quick(k)?,
         };
         Self::open_local(home, vault_id, backend, keys, settings)
+    }
+
+    /// Open the vault to delete it. An ordinary unlock refuses if storage lost the newest file
+    /// list. Here that comes with the vault, for the person to decide: without the list nobody can
+    /// bring the files back from the trash. After a [`Vault::destroy`] that was cut off, the list
+    /// is in the trash, too, and there is nothing to decide.
+    pub async fn open_to_delete(
+        home: &Home,
+        vault_id: [u8; 16],
+        backend: DynBackend,
+        key: crate::writer::UnlockWith<'_>,
+        settings: Settings,
+    ) -> Result<(Vault, Option<Error>)> {
+        let mut v = Self::open_here(home, vault_id, backend, key, settings)?;
+        let no_list = match v.sync_down(false).await {
+            Ok(_) => None,
+            Err(Error::Rollback(_) | Error::Integrity(_) | Error::VaultGone(_))
+                if v.deletion_began() =>
+            {
+                None
+            }
+            Err(e @ (Error::Rollback(_) | Error::Integrity(_))) => Some(e),
+            Err(e) => return Err(e),
+        };
+        Ok((v, no_list))
+    }
+
+    /// Whether a [`Vault::destroy`] on this Mac was cut off since the vault was last opened as
+    /// usual.
+    pub fn deletion_began(&self) -> bool {
+        self.state.deleting
     }
 
     fn read_key_file(home: &Home, vault_id: &[u8; 16]) -> Result<KeyFile> {
@@ -894,6 +941,11 @@ impl Vault {
         &self.catalog
     }
 
+    /// Read from another place for a while. Returns the one that it had.
+    pub fn swap_backend(&mut self, other: DynBackend) -> DynBackend {
+        std::mem::replace(&mut self.backend, other)
+    }
+
     pub fn backend(&self) -> &DynBackend {
         &self.backend
     }
@@ -1138,7 +1190,7 @@ impl Vault {
         Ok(self.decode(&list))
     }
 
-    fn decode(&self, list: &[ObjectInfo]) -> Vec<(ObjectName, ObjectInfo)> {
+    pub(crate) fn decode(&self, list: &[ObjectInfo]) -> Vec<(ObjectName, ObjectInfo)> {
         let names = self.keys.names();
         list.iter()
             .filter_map(|o| names.decode(&o.name).map(|n| (n, o.clone())))
@@ -1551,6 +1603,13 @@ impl Vault {
     /// Blobs and snapshots go first, then the config, then the lease, so an interrupted run
     /// leaves a vault that `destroy` can finish (the local state is removed last).
     pub async fn destroy(mut self, home: &Home, approved: &[ObjectInfo]) -> Result<DestroyReport> {
+        let mut report = DestroyReport::default();
+        if approved.is_empty() && self.deletion_began() {
+            // The files are in the trash already. Only this Mac's part is left.
+            self.take_gate()?;
+            self.leave(home)?;
+            return Ok(report);
+        }
         self.refuse_reader().await?;
         self.take_gate()?;
         if !self.is_published() {
@@ -1566,8 +1625,12 @@ impl Vault {
             }
         };
 
+        self.state.deleting = true;
+        if let Err(e) = self.save_state() {
+            // The next attempt asks more questions then.
+            tracing::warn!("noting that the vault is being deleted: {e}");
+        }
         let lease = self.lease.take();
-        let mut report = DestroyReport::default();
         // Everything but the lease, while still holding it.
         for (_, o) in ours.iter().filter(|(r, _)| *r < 2) {
             if let Err(e) = retry(&self.settings.retry, "move to trash", || {
@@ -1595,10 +1658,15 @@ impl Vault {
             report.files += 1;
             report.bytes += o.size;
         }
+        self.leave(home)?;
+        Ok(report)
+    }
+
+    /// Remove the vault from this Mac.
+    fn leave(self, home: &Home) -> Result<()> {
         let id = self.vault_id();
         drop(self);
-        home.forget_vault(&id)?;
-        Ok(report)
+        home.forget_vault(&id)
     }
 
     async fn recheck_destroy(&mut self, approved: &[ObjectInfo]) -> Result<Vec<(u8, ObjectInfo)>> {
@@ -1606,6 +1674,7 @@ impl Vault {
             // No readable file list: an earlier `destroy` was cut off, or the vault is damaged.
             // Both can still be removed; this Mac's own copy says who writes.
             Ok(_) | Err(Error::Rollback(_)) | Err(Error::Integrity(_)) => {}
+            Err(Error::VaultGone(_)) if self.deletion_began() => {}
             Err(e) => return Err(e),
         }
         self.check_writer()?;
@@ -1779,10 +1848,14 @@ impl Vault {
         })
         .await?;
         let there = self.decode(&list);
+        if !any_left(&there) && self.kits_among(&list)?.is_empty() && self.was_in_storage()? {
+            return Err(self.vault_gone());
+        }
         let outcome = match damaged {
             true => self.start_from_storage(&there).await?,
             false => self.follow_storage(writable, had, &there).await?,
         };
+        // The newest list knows of recovery words that another Mac made.
         self.kits_there = Some(self.kits_among(&list)?);
         // The vault can be read without this, and it takes no files before the words are shown.
         if let Err(e) = self.follow_new_kit() {
@@ -1794,6 +1867,33 @@ impl Vault {
             tracing::warn!("what is left to delete: {e}");
         }
         Ok(outcome)
+    }
+
+    fn vault_gone(&self) -> Error {
+        let (why, trash) = match self.backend.local_folder() {
+            Some(_) => (
+                "or the LockTight folder was emptied, moved or deleted",
+                "trash",
+            ),
+            None => (
+                "the LockTight folder was emptied, moved or deleted, or this is another Google \
+                 account than before",
+                "Drive trash",
+            ),
+        };
+        Error::VaultGone(format!(
+            "{} holds no file of this vault any more. Maybe another Mac deleted the vault, {why}. \
+             Nothing was changed on this Mac. If the files are still in the {trash}, put them \
+             back and try again",
+            self.backend.describe()
+        ))
+    }
+
+    /// Whether storage had anything of this vault before, as far as it is known here. A vault whose
+    /// setup was cut off early never was there.
+    fn was_in_storage(&self) -> Result<bool> {
+        let s = &self.state;
+        Ok(s.high_water.max(s.uploaded_version) > 0 || !self.catalog.blobs()?.is_empty())
     }
 
     /// A published list says what is to be deleted after it. The Mac that made it does that and
@@ -2265,10 +2365,8 @@ impl Vault {
         }
         let used = self.geometry.capacity() - tail.padding_bytes;
         let path = self.dir.join("tail.bin");
-        if let Some(ts) = &self.state.tail
-            && ts.blob_id == id_hex
-            && ts.len == used
-            && let Some(b) = LocalBlob::open(&path, used, &ts.sha512)
+        if let Some(sum) = self.state.tail_sum(&tail.blob_id, used)
+            && let Some(b) = LocalBlob::open(&path, used, sum)
         {
             let data = Arc::new(b);
             self.tail_cache = Some((id_hex, data.clone()));
@@ -3375,6 +3473,19 @@ impl Vault {
         local_dest: &Path,
         overwrite: bool,
     ) -> Result<GetReport> {
+        self.get_some(vault_path, local_dest, overwrite, &|_| true)
+            .await
+    }
+
+    /// [`Vault::get`] for a part of what is there. Folders above what is `wanted` have to be
+    /// wanted, too.
+    pub async fn get_some(
+        &mut self,
+        vault_path: &str,
+        local_dest: &Path,
+        overwrite: bool,
+        wanted: &(dyn Fn(&NodeRow) -> bool + Sync),
+    ) -> Result<GetReport> {
         use crate::safe_write::{DestRoot, Existing};
         let node = self.catalog.resolve_required(vault_path)?;
         // The folder the person chose, and the name of the copy inside it.
@@ -3408,7 +3519,8 @@ impl Vault {
         let mut links = Vec::new();
         let mut dirs = Vec::new();
         let catalog_base = self.catalog.path_of(node.node_id)?;
-        let tree = self.catalog.subtree(node.node_id, false)?;
+        let mut tree = self.catalog.subtree(node.node_id, false)?;
+        tree.retain(|(_, n)| wanted(n));
         let rel_of = |path: &str| -> String {
             path.strip_prefix(&catalog_base)
                 .unwrap_or("")

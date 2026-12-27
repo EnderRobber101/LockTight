@@ -33,6 +33,10 @@ pub enum Error {
     /// unplugged. That says nothing about what is in it.
     #[error("{0}")]
     StorageGone(String),
+    /// The place is there, and it has no file of the vault any more: another Mac deleted the
+    /// vault, or the folder was emptied.
+    #[error("{0}")]
+    VaultGone(String),
     #[error("already exists: {0}")]
     Exists(String),
     /// What was asked for cannot be done, as it is or right now.
