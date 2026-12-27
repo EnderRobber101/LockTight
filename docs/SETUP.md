@@ -137,5 +137,13 @@ simpler to upload all changes before you update.
   → Privacy & Security → Files & Folders → Network Volumes**.
 - **I forgot my passphrase.** Open LockTight's window, click **Forgot Your Passphrase?**, enter your 24 words
   and choose a new one. Changes that were not uploaded yet stay on this Mac.
+- **"The vault's folder is not there".** Connect the disk or the server that has the vault, and unlock again. If
+  the disk is lost or broken, click **Remove from This Mac…**. LockTight first lists what only this Mac still
+  has, and can copy that to a folder.
+- **"The vault's files are not there any more".** Another Mac deleted the vault, or somebody emptied the
+  `LockTight` folder. Look in the trash, put the files back and unlock again. If they are gone for good,
+  click **Remove from This Mac…**.
+- **My Google account does not exist any more.** On the lock screen, click **Google Account Gone for Good?**.
+  If you also forgot the passphrase, click **Forgot Your Passphrase?** and then **Vault's Files Gone for Good?**.
 - **A folder "Recovered Files" appeared in the LockTight folder.** The list of changes that wait for their upload was
   damaged, and these are contents that it had. Move back what you need, and delete the rest.

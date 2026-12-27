@@ -38,6 +38,7 @@ encrypted catalog and two small control files.
 | `lease` | Single-writer lease, encrypted on Drive |
 | `home` | LockTight's folder on this Mac: small JSON files with a checksum, written whole or not at all, and settings that can be made again from the vaults' own folders |
 | `checked_db` | SQLite files that say what nothing else can (the record of a backup, the list of waiting Finder changes): a checksum of all rows, a second copy, and which of the two is older |
+| `gone` | What this Mac knows of a vault without its keys: enough to tell whether storage still has any of its files |
 | `write_gate` | One writer at a time on this Mac: an exclusive lock per vault |
 | `spelling` | One name in several Unicode spellings (`é` as one letter or as two): finds an item by each of them |
 | `passphrase` | The passphrase rule, and a passphrase that is typed in another Unicode spelling |
@@ -61,6 +62,8 @@ The Finder mount (`locktight-mount`):
 | `mount` | Start and stop: build the filesystem, run the NFS server on 127.0.0.1, call `mount_nfs`, unmount (with fallbacks), background tasks, crash leftovers |
 | `fs` | The merged view (catalog + staged changes) and every NFS operation: lookup, read, write, create, mkdir, symlink, rename, remove, setattr, readdir; HMAC'd file handles; pins and discard |
 | `stage` | The staging overlay: a SQLite table of changed items plus their data files on the SSD, and which of them are incomplete |
+| `pending` | The changes that wait in the overlay, read without changing them, and saving copies of them |
+| `leave` | What of a vault is only on this Mac when its storage is gone, and saving it. The cached pages then serve as the storage to read from |
 | `place` | One mount per folder and per vault, with a lock held as long as the mount runs |
 | `commit` | Turns staged changes into the Pre-Flight Diff, catalog operations and uploads, and then back into a clean overlay that keeps every file id the Mac holds |
 | `data` | Random-access reads: page lookup in RAM, the Active Tail, the SSD cache, then Drive; read-ahead and folder prefetch |
@@ -212,6 +215,9 @@ ways).
   fewer copies than there are was set back to an earlier state.
 * **What is not damage.** A full disk, too many open files, or a file that another program has open is never a reason to
   replace something (`is_damage`).
+* **A vault that leaves this Mac** (`Home::forget_vault`). Its folder has readable file names and Finder changes in it. So it
+  is renamed to `<id>.removed` first, then the entry in `config.json` goes, and then the folder. Whatever ends this
+  early, the next start of LockTight does the rest. A vault is there as a whole or not at all.
 * **Several programs.** The app, its vault process and commands in Terminal can write the same small file. Each write
   goes to a file of its own first. `state.json`, `config.json` and a backup's settings are changed field by field under a
   lock, so nobody undoes what another one wrote.
@@ -403,13 +409,30 @@ The hash of Restore File List includes every missing object and every file it af
   empties it for them, so every text about it says where it is and that it takes up space
   (`Backend::about_trash`), and the storage overview counts it. Older versions used a hidden folder
   `.trash`. Its files move to the new one with the next upload or removal. Two commands in detail:
-  * `destroy` first lists what is only on this Mac (`pending::inventory`, which reads the staging database
-    and changes nothing). With `--save-unsent-to` it copies that and compares every copy; with
-    `--discard-unsent` it goes on; without either it ends with status 7. Then it takes the lease, and trashes every file whose name decodes with this vault's
+  * `destroy` first lists what is only on this Mac: Finder changes (`pending::inventory`, which reads the
+    staging database and changes nothing), and files with a blob that storage has lost (`leave::find`). With
+    `--save-unsent-to` it copies that and compares every copy; with
+    `--discard-unsent` it goes on; without either it ends with status 7. If storage has lost the newest file list, it
+    ends with status 4 unless it is told to go on (`open_to_delete`), because nobody could bring the files back from
+    the trash. Then it notes in `state.json` that the deletion begins (`deleting`), takes the lease, and trashes every file whose name decodes with this vault's
     keys plus the config sealed to its recovery kit: blobs and snapshots first, then the
     config, then the lease (after its refresher has stopped). Only then is the vault removed
-    from this Mac, so an interrupted run can be finished by running it again. Restoring the
+    from this Mac, so an interrupted run can be finished by running it again. That run finds no file list,
+    and with `deleting` it knows why. Opening the vault as usual takes the mark away. Restoring the
     files from the trash and running `recover` with the 24 words brings back what had been uploaded.
+  * `forget` removes a vault from this Mac whose files are gone for good. It never writes to storage.
+    1. **Are they gone?** `gone::Known` reads the names and ids of the vault's files from this Mac's records, and
+       compares them with what is in storage. No keys are needed. If it finds one, `forget` refuses. If storage has only
+       files that this Mac does not know, only the keys can tell whose they are (`Vault::has_files_in`), and it asks for
+       the passphrase. A folder that is missing counts as gone. An error that can pass, such as a connection that
+       is down, does not. Google signs a Mac out now and then, and the vault is still there. So without a sign-in
+       it ends with status 3, unless `--signed-out` says that the person knows.
+    2. **What is only here?** Finder changes, and files whose contents are all in the cache or in `tail.bin`
+       (`leave::find`). If there are any, it ends with status 7 and removes nothing.
+    3. **Saving it.** The cache holds the pages as they were in storage, encrypted. `leave::Pages` serves them as a
+       storage of their own, so the ordinary restore reads them and checks every frame and the SHA-512 of every file.
+       A file that is damaged is named, and `forget` stops again. `Everything that was in the vault.txt` lists all names.
+    4. **Right before the end** it looks at storage once more, because a disk can be connected meanwhile.
   * `drive old-folders --trash` trashes folders that the pre-release layout
     (`LockTight/vault-<id>/blobs/..`) left inside the LockTight folder. The current layout
     never makes subfolders, and `drive.file` hides folders the user made, so only leftovers
@@ -524,7 +547,9 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
 * **Complete or not** (`unsaved`): a COMMIT only says that bytes are durable. macOS also sends one in the
   middle of a save, and NFSv3 has no close. So a file counts as finished only when macOS says that no app has
   it open for writing any more, or when macOS let go of the volume. Until then it is unfinished, also after a
-  stop in the middle. Scheduled commits leave it out and name the app that has it open.
+  stop in the middle. Scheduled commits leave it out and name the app that has it open. One asks macOS at a
+  time, and each asks for itself. macOS asks the mount about these files in turn, so the thread that
+  waits hands its connections to another one first (`aside` in `fs.rs`), also while files are put on the disk.
 * **The bytes on the disk** (`seals`): with a settled row goes what the disk says about its file (device,
   file number, size, dates). If that is different when the overlay opens, something other than LockTight
   changed the file, and the row is held (`HELD_CHANGED`).
@@ -702,7 +727,8 @@ the moment it passes a secret on.
 
 | Part | Responsibility |
 |---|---|
-| `LockTightKit/CLI` | Runs the bundled CLI. Secrets go through a stdin pipe (`--stdin-secrets`: `NAME=value` lines and an empty line), never through arguments, the environment or files. Replies come from `--json`. Started this way the tool never asks a question, because nobody would see it. If a backup's key file needs its own passphrase, it exits with status 8 and the app asks. |
+| `LockTightKit/CLI` | Runs the bundled CLI. Secrets go through a stdin pipe (`--stdin-secrets`: `NAME=value` lines and an empty line), never through arguments, the environment or files. Replies come from `--json`. Started this way the tool never asks a question, because nobody would see it. It ends with an exit status instead, and the app asks: 7 for something that is only on this Mac, 8 for a passphrase that is missing. With 4, 9 and 10 the lock screen shows a card: the newest file list is lost, the vault's folder is not there, or storage has none of its files. |
+| `LockTightKit/Removal` | Delete Vault and Remove from This Mac as one series of questions: what the person decided so far, the arguments for the tool, and what its answer means. |
 | `LockTightKit/MountDaemon` | The unlocked vault: `locktight --stdin-secrets mount --app` as a child process. The daemon reports `mounted` / `unmounted` events as JSON lines on stdout. Its stdin stays open after the secret, and EOF locks: lock, quit or an app crash all close the pipe, and the daemon unmounts (forcing it after 2 s if Finder holds files) and exits. |
 | `LockTightKit/ControlClient` | JSON lines over the mount's Unix control socket (same user only). Uploads, commits, checks and repairs run as background jobs in the daemon; the app polls `status` (every 2 s, 1 s while a job runs) for progress and the last job's result. |
 | `LockTightKit/QuickUnlock` | Touch ID (below). |
@@ -982,7 +1008,8 @@ counts as due.
 | `no_questions` (CLI, 2) | The app's way of starting the tool never waits for an answer from a terminal |
 | `scripts/at-once-test.py` | Many commands at once on one vault and on one backup |
 | `scripts/scale-test.py` | A vault with 100,000 files: how long each command takes and how much memory it needs |
-| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 10 stories |
+| `gone` (10), `gone_for_good` (CLI, 17), `leave` (mount, 8) | A vault whose files are gone: what is said, what is asked, what is saved, and that nothing in storage changes. A deletion is cut off after every request and finished later, on a disk and on the fake Drive. A removal is killed at 40 moments and leaves the whole vault or nothing. In random vaults, the files that are found are exactly those that Finder can read without the storage |
+| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 11 stories |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
 | `locked_memory` | Everything still works when macOS refuses to lock keys in memory, and nothing claims that they are locked. |
 | mount unit tests | File id layout, RAM LRU and SSD pins, read runs, zip directory parsing and DOS dates, overlay persistence, which mounts count as ours, the kernel mount-table lookup |
@@ -991,7 +1018,7 @@ counts as due.
 | `hostile` (mount, 7) | Clients that vanish, a message that claims 2 GB, a list that claims more than it has, 64 silent connections, copies refused while the Mac still has room (small files and rewriting in place still work), positions past the end, crafted ZIP64 files. |
 | `overlay` (mount) | The mount's filesystem driven as the NFS server drives it, on a local mock Drive. Reads match the vault, and the SSD cache holds no plaintext. **Zip browsing:** stored and deflated entries, ranged reads, read-only. **Finder-style edits:** create, write, `.DS_Store`, nested mkdir, a move into a new folder, deleting a non-empty then an empty folder, a copy-on-write partial write, truncate and rewrite, a three-way name swap, symlink, `touch`, and refusing to move a folder into itself. The exact Pre-Flight Diff. A stale preview refused. After commit: every expected file reads back from the vault and deleted items are gone, `.DS_Store` stayed local, file ids held before the commit still read the new data, and a fresh mount shows the same tree. Staged changes survive a restart, and discarding one item or everything works. Slow mode downloads only the requested page where Normal mode reads ahead. Pinned data survives a full eviction, is read with zero downloads and does not count toward the cache limit. The cache unit tests also check that kept-offline pages stay outside the limit, and `speed` that the download limit holds and can change while downloads run. **Tampering:** every SSD cache page flipped → the next read downloads fresh copies and returns the right bytes, and the bad pages are replaced. A blob damaged on Drive while mounted → reads of the damaged range return an I/O error, never wrong bytes; other ranges read correctly; nothing damaged is cached. |
 | `scripts/feature-tests.sh` | The real CLI on a throwaway local vault (1 MiB blobs, 4+2 parity), 191 checks in about 3 minutes. Every everyday command, `check` pause and continue, passphrase change, and a second Mac recovering. **What Google could see:** names, sizes, no markers, entropy. **About 20 kinds of damage on Drive:** flipped bits, deleted, truncated, swapped and replaced blobs, damaged parity, more loss than parity covers, the Active Tail, catalog rollback, tampering and swaps, the settings file, the lease, stray files, an emptied folder. **On this Mac:** the tail copy, the catalog database, the key file. Each case checks that the damage is noticed, that no wrong bytes are ever returned, and that repair restores everything bit for bit. Steps in [TESTING.md](TESTING.md). |
-| app unit tests | `cd app && swift test` (76 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
+| app unit tests | `cd app && swift test` (77 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
 | app `IntegrationTests` | The real CLI and a real hidden mount, driven exactly as the app drives them: `init --json`, a wrong passphrase failing before mounting with the CLI's message, quick unlock enabled and the key sealed and unsealed, unlock with it, live status, an upload previewed and run (a stale token refused), pin and unpin, mode and cache changes, a Full Check, an empty repair plan, lock by closing stdin (unmounted event, clean exit, mount gone), `verify`, and after `quick-unlock disable` the old key refused. About 8 s. |
 | `scripts/app-plumbing-test.sh` | 120 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
 | `scripts/app-selftest.sh` | The built app binary (`LockTight --selftest`) runs its own model against a throwaway vault: starts locked, a wrong passphrase refused with a clear message, unlock, live status, the auto-lock timer, Slow mode applied live, lock, mount gone. |
@@ -1082,4 +1109,5 @@ Measured on the development Mac (M5 Pro, release build, local backend):
 * Mount: names in old zip files that are not Unicode show in DOS letters.
 * Mount: if the process ends on a full disk before it could note a finished upload, files that were changed after it show
   as conflicts, and deleted ones come back. Nothing is lost.
-* A vault whose disk or folder is gone for good cannot be taken off this Mac's list in the app.
+* A vault whose files are there cannot be removed from one Mac alone. `destroy` removes it for every Mac, and `forget`
+  refuses. Whoever has neither its passphrase nor its words has to move its files to the trash by hand first.

@@ -121,6 +121,10 @@ After that:
 - **Unlock** with your passphrase or Touch ID. The vault appears in Finder at `~/LockTight`.
 - **Forgot Your Passphrase?** on the lock screen sets a new one with the 24 words. Everything else on this Mac
   stays, also changes that were not uploaded yet.
+- **If the vault's files are gone,** LockTight says so when you unlock: its folder is not there, such as with a disk that
+  is not connected, or nothing of the vault is in it any more, because another Mac deleted the vault. If they are gone for
+  good, **Remove from This Mac…** takes the vault off this Mac and changes nothing in storage. It first lists what only
+  this Mac still has, and can copy that to a folder.
 - **Lock** from the menu, automatically after 15 minutes to 24 hours (counted from unlocking), or
   when the Mac sleeps. An upload, check or repair that is running finishes first, so the vault can stay
   unlocked while the Mac sleeps, with its keys in memory. To lock at once every time, choose **Lock, and
@@ -199,7 +203,7 @@ Everything the CLI does for day-to-day use is in the main window. Its sidebar ha
   trash after you type the vault's short ID and your passphrase). Google Drive empties its trash
   after 30 days. On a disk the trash is the folder `LockTight/Trash`, which takes up space until you
   delete it. Changes that were never uploaded do not go to the trash. If there are any, LockTight lists them first and offers to save
-  copies in a folder.
+  copies in a folder. It does the same with files that storage has lost and this Mac still has.
 - **What Google Sees:** every file in `My Drive/LockTight` as Google sees it (a random name and
   a size), with what each one is, worked out on this Mac: data blob, newest small files, parity,
   file list, write lock, recovery seal, leftover, or not this vault's. Select one to see what it's
@@ -276,7 +280,8 @@ Some commands work in another way:
 | `storage` | Room left on Google Drive, the vault's size, wasted space, the last Full Check, and a warning when Drive is filling up |
 | `name [NEW]` | Show or change the vault's name (`init --name` sets it from the start). It is encrypted on Drive |
 | `inspect` | Show exactly what Google sees in the `LockTight` folder, and what each file is |
-| `destroy [-y] [--save-unsent-to FOLDER \| --discard-unsent]` | Move all of this vault's files to the trash and remove it from this Mac. Google Drive keeps them for 30 days. On a disk they are in the folder `LockTight/Trash` until you delete it. Until then you can put them back and run `recover`. Changes that were never uploaded do not go to the trash. If there are any, they are listed, nothing is deleted, and the exit status is 7. `--save-unsent-to` copies them first, `--discard-unsent` deletes them too |
+| `destroy [-y] [--save-unsent-to FOLDER \| --discard-unsent] [--without-list]` | Move all of this vault's files to the trash and remove it from this Mac. Google Drive keeps them for 30 days. On a disk they are in the folder `LockTight/Trash` until you delete it. Until then you can put them back and run `recover`. Changes that were never uploaded do not go to the trash. If there are any, they are listed, nothing is deleted, and the exit status is 7. The same goes for files that storage has lost and this Mac still has. `--save-unsent-to` copies them first, `--discard-unsent` deletes them too. If storage has lost the newest file list, nobody could bring the files back from the trash. Then `-y` needs `--without-list` as well |
+| `forget [-y] [--save-to FOLDER \| --discard] [--no-passphrase] [--signed-out]` | Remove a vault from this Mac when its files are gone for good: the disk is lost, another Mac deleted the vault, or its Google account does not exist any more. It changes nothing in storage, and refuses while the vault's files are there. What only this Mac still has is listed first, nothing is removed, and the exit status is 7. `--save-to` copies it to a folder first, `--discard` removes it too. Files of the vault are encrypted, so copying them needs the passphrase. `--no-passphrase` goes on without it. If this Mac is signed out of Google, nobody can look whether the files are still there. Then it stops with exit status 3, and `-y` needs `--signed-out` as well |
 | `drive login \| status \| space` | Connect your own Google OAuth client; `space` shows the Google account's storage (free, used, in the trash) |
 | `drive old-folders [--trash]` | Find folders an earlier LockTight version left in `My Drive/LockTight`, and move them to the Drive trash |
 | `vaults` / `status` | Vaults on this Mac / statistics for one |
@@ -314,8 +319,9 @@ to run. You make changes in the folder instead and upload them with `commit`.
 
 Exit status: 0 when it worked, 1 when it did not or when nobody answered a question, 2 for a wrong option. These say
 more: 3 when Google signed LockTight out, 4 when storage lost the newest file list, 5 when the recovery words are not
-confirmed yet, 6 when a vault was locked at once, 7 when `destroy` found changes that were never uploaded, and 8 when a
-backup key file has a passphrase of its own and none was given.
+confirmed yet, 6 when a vault was locked at once, 7 when `destroy` or `forget` found something that is only on this Mac, 8
+when a passphrase is needed and none was given (of a backup key file, or for `forget`), 9 when the folder or disk with the
+vault is not there, and 10 when storage has no file of the vault any more.
 
 Global options: `--vault ID`, `--home DIR`, `--upload-concurrency N` (default 4),
 `--download-concurrency N` (default 8), `--zstd-level N` (default 6), `--force-unlock`.
@@ -387,7 +393,7 @@ The Mac app:
 (cd app && swift test)                 # app logic + an end-to-end run against the real CLI
 scripts/app-plumbing-test.sh           # the CLI and socket features the app uses
 scripts/app-signin-test.sh            # Google's sign-out, seen from the app (needs test tools)
-scripts/gui-test.sh                   # the app's real windows, 10 stories (needs test tools)
+scripts/gui-test.sh                   # the app's real windows, 11 stories (needs test tools)
 scripts/build-app.sh && scripts/app-selftest.sh   # the built app's own unlock/status/lock
 app/.build/debug/LockTight --snapshot /tmp/lt-snap   # render every screen to PNG
 ```

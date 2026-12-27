@@ -86,16 +86,15 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
   Google test account;
 - putting back a file list that Drive lost, and replacing damaged settings or file lists;
 - pausing and stopping a backup (uploads and Finder tags passed on 2026-12-21);
-- most of the developer-review fixes, and all changes of 2026-12-24 to 26: a folder that was renamed, moved or trashed,
+- what was changed from 2026-12-23 to 26 for unusual cases: a folder that was renamed, moved or trashed,
   lists that come late, and a second Mac that reads while the first one cleans up;
 - several Macs on one vault;
 - full parity groups of 40 production-size blobs;
 - Touch ID with a real fingerprint.
 
-The mount smoke test passed on 2026-12-23 with the fixes of the second review, and again with those of the
-third (owner's runs). It has to be run again with the current build. The dropped-connection
-test on the real Google Drive passed on the same day with the build before that review. A Mac that
-really falls asleep during an upload has not been tried.
+The mount smoke test passed on 2026-12-26 with the current build, after it had shown a mistake that is fixed now
+(DESIGN.md §19). The dropped-connection, pause and big-file tests on the real Google Drive passed on the same day
+with the same build. So did the sleep test, in which the Mac slept for 6 minutes during an upload and a download.
 
 ## Edge cases
 

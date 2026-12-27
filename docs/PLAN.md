@@ -740,3 +740,12 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   opens in Finder while its data is moved; and an upload into a large vault needs a tenth of the memory. The two small
   files that a new Mac needs first, the settings and the newest file list, now have two copies each, and each upload looks
   after them.
+- **2026-12-26:** a vault whose files are gone for good can be removed from this Mac, asked for by the owner (DESIGN.md §16 and
+  §19): **Remove from This Mac…** in the app and `locktight forget`. It changes nothing in storage, and first shows what only
+  this Mac still has. Delete Vault now finishes a deletion that was cut off, and asks before it goes on without the newest
+  file list.
+- **2026-12-26:** a last round of tests before the owner uses LockTight every day. The Finder test showed that the folder could
+  stop for 3 seconds while LockTight asked macOS which files are open, and that an automatic upload could give a wrong
+  reason. Both are changed (DESIGN.md §19). The dropped-connection, pause and big-file tests passed on the real Google Drive,
+  and Google sent a checksum after each upload. So did the sleep test, in which the Mac slept for 6 minutes during an upload
+  and a download.

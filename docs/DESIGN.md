@@ -747,6 +747,7 @@ it.
 | Clean Up removing strays | Trash | Unusual files, kept 30 days in case |
 | Repair replacing a damaged blob | Trash | The damaged copy may help with manual recovery |
 | Delete Vault | Trash | Lets the owner undo it for 30 days, then recover with the 24 words |
+| Remove from This Mac | Nothing in storage | It is for a vault whose files are gone already |
 | Delete This Backup | Trash | Same reason |
 | `drive old-folders --trash` | Trash | Old test folders from the first layout |
 
@@ -1195,7 +1196,8 @@ minutes below still hold for restores, checks and Clean Up.
 - **If Google sends no checksum,** LockTight asks once more. If there still is none, only the size is compared.
   Google's documentation says that the checksum is there "if available"
   ([Drive API, files](https://developers.google.com/workspace/drive/api/reference/rest/v3/files)).
-- **Not seen yet:** what the real Google Drive answers here. The tests use the stand-in for Google.
+- **Checked on the real Google Drive** (2026-12-26): it sent a checksum after every upload of a small throwaway vault. The log
+  has a line for each upload without one, and there was none.
 
 ### Decision: check the room before an upload (owner, 2026-12-22)
 
@@ -1566,6 +1568,9 @@ grouped in a sidebar:
   - the recovery kit;
   - **Delete Vault…**: it moves every vault file to the Drive trash, after the owner types the
     vault's short ID and the passphrase.
+- **The lock screen** has a card for a vault that cannot be opened because of its storage: the newest file list is
+  lost, its folder is not there, or none of its files are. Each says what happened and has the button that helps:
+  **Restore File List…**, or **Remove from This Mac…** (§16).
 - **To support these pages,** the mount's control socket gained `cleanup_plan`, `cleanup`,
   `deleted`, `restore`, `inspect`, `parity`, `passwd` and `storage`.
 - **Only `drive old-folders` stayed CLI-only:** a one-off tidy-up for test vaults from before the
@@ -2008,19 +2013,36 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 ### Delete Vault
 
 1. The owner types the vault's short ID and the passphrase.
-2. LockTight looks for changes that are only on this Mac: Finder changes that were never uploaded, files
-   that are held back, contents that lost their name, and an upload that stopped half-way. The trash never
+2. LockTight looks for what is only on this Mac: Finder changes that were never uploaded, files
+   that are held back, contents that lost their name, an upload that stopped half-way, and files that storage has lost
+   and this Mac still has. The trash never
    gets those. If there are any, it lists them and deletes nothing. The owner chooses: cancel, save copies
    in a new folder first, or delete them too. Copies are compared with the originals before anything is
-   deleted. If the list cannot be read, nothing is deleted either (§19, A14).
+   deleted. If the list cannot be read, nothing is deleted either (§19, A14). If storage has lost the newest file
+   list, LockTight asks as well, because nobody could bring the files back from the trash without it.
 3. The core lists the vault's files, takes the lease and looks again. If another Mac has become the
    writer, or the files are not exactly the ones listed (in Terminal, the ones the owner saw), nothing is
    removed.
 4. It trashes the vault's files: blobs and snapshots first, then the config, then the lease.
 5. Only then is the vault removed from the Mac, so an interrupted run can be finished by running it
-   again.
+   again. This Mac notes when a deletion begins. So the next run knows that the file list is in the trash and not lost.
 6. Restoring the files from the Drive trash and recovering with the 24 words brings back everything that
    had been uploaded.
+
+### Remove from This Mac
+
+For a vault whose files are gone for good (§19 has the reasons for each step).
+
+1. An unlock says that the vault's folder is not there, or that storage has none of its files. The card on the lock
+   screen offers **Remove from This Mac…**. The owner types the vault's short ID.
+2. LockTight looks at storage. If a file of the vault is there, it refuses. If there are only files that this Mac does
+   not know, it asks for the passphrase, because only the vault's keys can tell whose they are. If it is signed out of
+   Google, it cannot look, and says so on the page of step 1.
+3. It lists what only this Mac still has: Finder changes that were never uploaded, and files whose contents are all in its
+   cache. The owner cancels, saves copies in a new folder, or gives them up. Copies of files from the vault need the
+   passphrase, because the cache is encrypted.
+4. It looks at storage once more, and then removes everything that it keeps of the vault on this Mac. Storage is not
+   changed.
 
 ---
 
@@ -2058,34 +2080,34 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 602 passed. 8 are skipped by default: two with very large files (passed when run on their own), a benchmark, and five helpers for other tests |
+| Rust tests (`cargo test --workspace`) | 639 passed. 8 are skipped by default: two with very large files (passed when run on their own), a benchmark, and five helpers for other tests |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 75 passed and 1 skipped, including the integration tests |
-| Random histories | 800 of the vault, 1,000 of backups and 400 of the Finder folder, with 60 to 120 steps each. About half of the first two ran over a stand-in for Google that loses answers, breaks off uploads and is late with its lists. Three failed, each time because of the test itself (§19), and pass since it is corrected. With the changes of 2026-12-26: 960 more of the vault, 400 of backups and 180 of the Finder folder, and none failed. The suite itself runs only a few |
+| Swift tests (`swift test`) | 76 passed and 1 skipped, including the integration tests |
+| Random histories | 800 of the vault, 1,000 of backups and 400 of the Finder folder, with 60 to 120 steps each. About half of the first two ran over a stand-in for Google that loses answers, breaks off uploads and is late with its lists. Three failed, each time because of the test itself (§19), and pass since it is corrected. With the changes of 2026-12-26: 1,040 more of the vault, 480 of backups and 220 of the Finder folder, and none failed. The suite itself runs only a few |
 | Old and new versions of LockTight take turns on one vault, with two Macs (not a part of the project) | 66 random histories with two older versions. None failed since a mistake of the script is corrected |
 | `scripts/power-loss-test.py` (disk images at random moments) | passed, 6 stories. The repair story passed 32 more times since it really runs its check (§19) |
-| `scripts/gui-test.sh` (the app's real windows) | 10 stories, 840 steps |
+| `scripts/gui-test.sh` (the app's real windows) | 11 stories, 961 steps |
 | All 511 quick Rust tests ten times each, ten at once, on a busy Mac | 5,110 runs, none failed. With the changes of 2026-12-26, 392 of them five times each: 1,960 runs, none failed. Tests that fail now and then can hide a real problem (§19) |
 | The reviewer's own checks of 2026-12-24 for backups | passed |
-| `scripts/live-sleep-test.py` | 9 of 9 as a dry run, in which LockTight is frozen. Not run with a real sleep yet |
+| `scripts/live-sleep-test.py` (a Mac that sleeps during an upload and a download on real Drive) | 12 of 12 on 2026-12-26. The owner put the Mac to sleep, and it slept for 6 minutes |
 | `scripts/feature-tests.sh` (damage and every command) | 191 of 191 |
 | `scripts/app-signin-test.sh` (Google's sign-out and a Drive API that is off, seen from the app; what an automatic upload leaves out; Delete Vault with changes that were never uploaded) | passed |
 | `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 120 of 120 |
 | `scripts/build-dmg.sh` (the installer checks itself) | passed; the app installed from it opens its setup window on the first start |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, a second vault recovered next to the first, sleep with a vault that Terminal opened (also one that hangs), and the recovery words of an older vault |
-| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review, with its fixes, and again with the fixes of the third review. Not run yet with those of the fourth, and it has two new steps from the release review |
-| `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 |
-| `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22 |
-| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, and again on 2026-12-23 with the audited build |
+| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review, with its fixes, and again with the fixes of the third review. Passed on 2026-12-26 with everything since then, after it had shown a mistake (§19) |
+| `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 on 2026-12-21, and again on 2026-12-26 with this version |
+| `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22, and again on 2026-12-26 with this version |
+| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, on 2026-12-23 with the audited build, and on 2026-12-26 with this version |
 | `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before both reviews; 58 of 58 against the stand-in for Google after them |
 | `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before both reviews; 26 of 26 against the stand-in for Google after them |
 | `scripts/live-repair-selftest.sh` (the safety of those two) | 22 of 22 |
-| `scripts/at-once-test.py` (many commands at once) | passed with 13 different seeds. One of them showed a mistake of a change made the same day (§19) |
+| `scripts/at-once-test.py` (many commands at once) | passed with 14 different seeds. One of them showed a mistake of a change made the same day (§19) |
 | `scripts/scale-test.py` (100,000 files) | passed. Times and memory are in §19 |
 | Files of more than 4 GiB (`large.rs` of the mount) | passed |
 
-The live tests on real Drive were not run again with the build of 2026-12-26. Their dry runs against a local folder passed with
-it: pause 24 of 24, outage 16 of 16, big file 9 of 9, repair 58 of 58, backup 26 of 26.
+The pause, outage and big-file tests ran on the real Google Drive with the build of 2026-12-26. The two repair tests did not,
+because they need a second Google account. Against the stand-in for Google they passed with it: repair 58 of 58, backup 26 of 26.
 
 ### What each suite covers
 
@@ -2114,6 +2136,7 @@ it: pause 24 of 24, outage 16 of 16, big file 9 of 9, repair 58 of 58, backup 26
 | `at_once` | One program changes the vault at every place in the middle of what others look at |
 | `moving_data`, `offline_files`, `wire`, `large` (mount) | Reading while data moves, what stays offline, the folder over a real NFS connection, files of more than 4 GiB |
 | `bad_spots`, `unplugged`, `full_disk` (core and mount) | Storage that cannot be read or goes away, and a disk without room |
+| `gone` (core), `gone_for_good` (CLI), `leave` (mount) | A vault whose files are gone: its disk, another Mac's deletion, a lost Google account. What is said, asked and saved, deletions and removals that are cut off, and that storage stays as it is |
 | `names`, `memory_jobs`, `no_questions` (CLI) | Names in other spellings and LockTight's own places, one copy of a blob in memory, a tool that never waits for an answer |
 | `decoders` | Broken file lists, settings, blobs, key files and recovery kits |
 | `backup` | 16 tests: round trips, damage, swapped and rolled-back versions, lost index, new key, pinning, two targets, interrupted runs, freeing space |
@@ -2143,6 +2166,7 @@ it: pause 24 of 24, outage 16 of 16, big file 9 of 9, repair 58 of 58, backup 26
 | What Google Sees | yes | yes (the live tests read the detailed list) |
 | Change passphrase, parity setting, check for changes | yes | yes |
 | Delete Vault | yes | yes (with a second vault present) |
+| Remove from This Mac | yes (a folder, and a Drive without a sign-in) | not yet |
 | Backups, restore on a "new Mac", Delete This Backup | yes | yes (26 checks) |
 | Automatic upload | yes (end to end in the app, on a local stand-in) | yes (2026-12-22, owner's run) |
 | Pause, continue and stop an upload | yes (also clicked through in the running app) | yes (24 checks, with tags) |
@@ -2709,7 +2733,8 @@ The first four could make an owner believe that files were gone, or mix them up.
 deleted files could be restored until Clean Up. Each has a small test of its own.
 
 **What these tests do not show.** A disk that loses writes it has confirmed; a real sleep; the real Google Drive with this
-version; a real fingerprint. [TESTING.md](TESTING.md) says how to run what needs a person.
+version; a real fingerprint. [TESTING.md](TESTING.md) says how to run what needs a person. A real sleep and the real
+Google Drive followed on 2026-12-26.
 
 **Independent cryptographic review.** [CRYPTO_REVIEW.md](CRYPTO_REVIEW.md) is a package for an outside cryptographer. It does not
 replace the review, and no such review has been done.
@@ -2978,6 +3003,86 @@ the moment its upload ended made Finder wait some seconds. The other one was wro
 requests and forgot that an upload reads the file list first. To find more of this kind, all quick tests ran ten times
 each at the end.
 
+### A vault whose files are gone (2026-12-26)
+
+**The problem.** Delete Vault begins in storage. So a vault whose disk was lost, that another Mac had deleted, or whose Google
+account does not exist any more stayed on this Mac for good, with its keys, a readable list of its files and its cache.
+Backups had a way out, and vaults did not. The owner asked for one.
+
+**What was added.** **Remove from This Mac…** in the app and `locktight forget` in Terminal. They remove what LockTight keeps
+of the vault on this Mac, and never change storage.
+
+| Decision | Why |
+|---|---|
+| It refuses while a file of the vault is in storage | Delete Vault is the way then. Otherwise files that nobody can open would stay in Google Drive and take up room |
+| It works without the passphrase | Who has lost a disk may have forgotten the passphrase, too. LockTight asks for it only to tell whose files are there if it does not know them, to repair a damaged list, and to copy files of the vault |
+| It first shows what only this Mac still has, and removes nothing yet | A yes to the removal is not a yes to losing something. Files that were kept offline, opened lately or uploaded last can still be complete in the cache |
+| The copies go through the same code as an ordinary restore | Every part and every file is checked. A file that is damaged is named, and LockTight asks once more |
+| The names of everything that was in the vault are saved with the copies | Nothing else on this Mac says afterwards what was lost |
+| An error that can pass is no reason to remove anything | A connection that is down does not mean that the files are gone |
+| Without a Google sign-in it says that it cannot look, and stops unless the person confirms that | Google signs a Mac out now and then, and then the vault is still there |
+| The vault's folder first gets another name, and is deleted then | After a power cut the vault is there as a whole or not at all. The next start of LockTight finishes the rest |
+
+**What else changed.**
+
+| What happened | What happens now |
+|---|---|
+| When storage had no file of a vault, the message spoke of a rollback | It says that the files are gone, why that can be, and what to do |
+| With the disk not connected, LockTight asked for the passphrase first. A wrong one only got "wrong passphrase" | It says first that the folder is not there |
+| Delete Vault was cut off after the file lists were in the trash. It could not be finished, because the vault did not open without its list | This Mac notes that the deletion began, and the next run finishes it |
+| Storage had lost the newest file list. Delete Vault only gave the message about a rollback | It says what is lost with the list, and asks. The card about the lost list has **Delete Vault…** as well |
+| Delete Vault said nothing about files that storage had lost and only this Mac still had | It lists them with the Finder changes and can save them |
+| The card for a lost file list stayed when the owner chose another vault | A card belongs to its vault |
+
+**How it was tested.** With the disk gone, emptied, back again, and back while LockTight waited for an answer. A deletion was cut
+off after every single request, on a disk and on the stand-in for Google, and then finished. A removal was killed at 40
+moments. In 44 random vaults the files that LockTight found were exactly those that Finder could read without the storage.
+Eight commands at once removed one vault, and only one of them did it. The app's real windows go through all of it in the
+story `gone`.
+
+**Three mistakes of this change** were found before it was finished, and each has a test now:
+
+- Another Mac was not told about new recovery words any more. The full run of all tests showed it.
+- A folder named `.removed` in LockTight's own folder would have counted as a removed vault without a name, and that is the
+  folder of all vaults.
+- The page in the app said that LockTight stops if the vault's files are still there. Without a Google sign-in it cannot
+  look, and it went on. Now the page says so, and the tool stops if nobody was told.
+
+### What the Finder test showed (2026-12-26)
+
+**The problem.** `scripts/mount-smoke-test.sh` ran again after three days of changes. The step "an app that pauses in the
+middle of a save" passed once and failed once. LockTight had left the half file out both times. The second time it said "LockTight
+did not see that the app which writes it was done", when it should have named the app that had the file open.
+
+**Two causes.** Both are in the question to macOS which files are open:
+
+| What happened | What happens now |
+|---|---|
+| The regular check and the preview of an upload asked at the same time. The second one was turned away, and took that for "macOS does not know" | They ask one after the other, and each one asks for itself. An answer from before the question could miss a file that was opened since |
+| macOS asks LockTight's own folder about each open file there. The preview waited for macOS on a thread that also answers the folder. When the other threads were idle, nobody answered until the limit of 3 seconds, and Finder waited as well | While LockTight waits for macOS or for the disk, another thread takes over the folder |
+
+**What it meant.** Nothing was lost or uploaded too early. The folder could stop for 3 seconds when the changes were shown and
+an app had a file open. An automatic upload could give the wrong reason, and then it did not try again soon.
+
+| Measured on a real folder (`target/release/locktight`) | Before | Now |
+|---|---|---|
+| Longest wait of the folder during 10 previews, with a file open | 3,094 ms | 118 ms |
+| Wrong reasons in one minute of previews without a break | 7 of 3,864 | 0 of 3,806 |
+
+Copying 1,500 files and one of 700 MB, uploading, checking and deleting never kept the folder waiting for much more than a
+quarter of a second, before and after the change.
+
+**How it is tested.** Two tests fail with the old code: `two_that_ask_at_the_same_time_both_get_an_answer`, and
+`the_server_answers_while_a_preview_waits_for_macos`, which gives the server only one thread.
+
+**The test itself had two mistakes.** It used `rm -r` on a folder with macOS's hidden `._` files. macOS removes these together with
+their file, so `rm` says that they are missing, on every disk that has them. When the test failed, it also left a small
+program running.
+
+**A test that failed by chance.** `a_killed_repair_ends_well_the_next_time` ends a repair at random moments and checks that enough of them
+were in the middle of the uploads. On a fast disk most repairs were over before that. Now it goes on, with earlier moments,
+until there are enough.
+
 ### What changed for the owner
 
 - A Mac set up from the recovery kit can read the vault but cannot write until it is made the
@@ -2993,6 +3098,8 @@ each at the end.
 - An edit that would replace a newer version in the vault is held back, and the owner decides.
 - The automatic upload names files that it does not take, because they may not be complete.
 - Delete Vault asks about changes that were never uploaded.
+- A vault whose files are gone for good can be removed from this Mac, after LockTight has shown what only this Mac still has.
+- If the disk with the vault is not connected, LockTight says so before it asks for the passphrase.
 - Two files that would get the same place in the vault are refused before the upload.
 - `mkdir`, `mv` and `undelete` ask first. A script needs `--yes`.
 - A backup whose folder is missing or was moved stops and asks where it is now.
@@ -3090,25 +3197,26 @@ restored it, and it was identical (SHA-512). A Full Check found no damage. Inclu
 parity, 1,280 MiB went up at 22.4 MiB/s and the file came down at 34.3 MiB/s. The open vault used
 8 MB before the upload, at most 1,320 MB during it and 58 MB after it.
 
+The same test passed again on 2026-12-26. This time it was 27.3 MiB/s up and 43.1 MiB/s down, with 9 MB, 315 MB and 60 MB of
+memory.
+
 ### Not verified yet
 
 - On the real Google Drive: Clean Up of duplicate and odd-sized strays (tested against the fake
   Drive).
-- Most changes since 2026-12-23 on the real Google Drive: those of the second, third and fourth review, of the release review, and
-  of the tests in unusual situations. The upload
-  address check did run there in the speed tests (2026-12-21), and Google's upload addresses passed it.
+- Some changes since 2026-12-23 on the real Google Drive: what LockTight does when the folder was renamed, moved or put in the
+  trash, when a list comes late, when Drive lost a file list, and when a second Mac reads while the first one cleans up. Normal
+  use, a dropped connection, a crash, Clean Up and an automatic upload passed there on 2026-12-26.
 - The live damage test with its new safety rules. It has only run against the stand-in for Google.
 - A real power cut. The tests copy a disk image while LockTight works, with only what macOS has written by then.
   They cannot show a disk that loses writes it has confirmed.
-- The checksum that the real Google Drive sends after an upload (§12).
 - Rust 1.89, the oldest version the libraries accept. The builds use 1.100.
 - Wi-Fi or the router really switched off during a transfer. The live test cuts LockTight's own
   connection to Google for 20 seconds, and the rest of the Mac stays online.
 - Pausing and stopping a backup on the real Google Drive.
 - Saves by real Mac apps while an automatic upload starts. The tests send the same requests that macOS sends.
-- A Mac that really sleeps and wakes during an upload. The tests call the same code that macOS's sleep
-  notice calls, also with a vault process that hangs, and they freeze LockTight in the middle of a transfer.
-  `scripts/live-sleep-test.py` guides a person through a real one.
+- A sleep of more than 15 minutes during an upload, in which the vault's lease runs out, and a closed lid. The tests simulate
+  the first. A sleep of 6 minutes from the Apple menu passed on the real Google Drive on 2026-12-26.
 - Several real Macs on one vault (simulated in tests only).
 - Full parity groups of 40 production-size blobs (the largest live test had two full blobs and two
   parity files).
@@ -3185,8 +3293,8 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **Old zip files** that do not have Unicode names show them in DOS letters.
 - **A full disk and a crash together.** If LockTight ends before it could note a finished upload, files that were changed
   after it show as conflicts, and deleted ones come back. Nothing is lost.
-- **A vault whose disk is gone for good** cannot be taken off the list on this Mac. Backups have a way for that, vaults do
-  not.
+- **A vault whose files are there cannot be removed from one Mac alone.** Delete Vault removes it for every Mac. Whoever has
+  neither the passphrase nor the 24 words has to move its files to the trash by hand, and can remove it then.
 - **LockTight cannot free the disk by itself.** Finder changes that are not uploaded yet stay on this
   Mac. When space is low, the owner has to upload them or free space elsewhere (§19).
 - **Only the helper wipes the passphrase.** macOS manages the password field in the app's window, so a

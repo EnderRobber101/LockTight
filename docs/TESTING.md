@@ -118,6 +118,7 @@ These are off by default, because they take minutes. Each is a variable in front
 | `PULLS=48` | `unplugged` | Pulls out the disk more often |
 | `AT_ONCE_SECS=30` | `at_once` | Lets programs change and read one vault for longer |
 | `OFFLINE_SEEDS=1..200` | `offline_files` | More random histories of what is kept offline, with `OFFLINE_STEPS` steps each |
+| `SEEDS=100` | `leave` | More random vaults of which only a part is still on this Mac. `FROM=200` starts with another number |
 | `RUST_MIN_STACK=524288` | any | Gives each thread a quarter of its normal stack. Something large on the stack ends the program then |
 
 `cargo test --release -p locktight-mount --test large -- --ignored --nocapture` uses files of more than 4 GiB. It takes about
@@ -184,8 +185,8 @@ scripts/gui-test.sh
 
 This opens the real windows of a debug build outside the visible screen, and uses them by the texts on them: a vault from
 the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, uploads that
-are paused, stopped or cut off, damage and repair, a forgotten passphrase, places that are missing, and changes that are
-held back. Each of the ten parts ends with `PASS` and its number of steps.
+are paused, stopped or cut off, damage and repair, a forgotten passphrase, places that are missing, changes that are
+held back, and vaults whose files are gone. Each of the eleven parts ends with `PASS` and its number of steps.
 
 ### Touch ID (about 3 minutes, needs a person)
 
@@ -254,6 +255,9 @@ a real setup.
    - **Overview → Storage**: room left on the disk holding the trial folder, the vault's size,
      wasted space and the last check (after the Full Check above: "everything intact").
    - **Lock** from the menu: `~/LockTight` disappears. Unlock again with the passphrase.
+   - **A disk that is missing**: lock, rename the folder `LockTightTrialDrive` in Finder, and unlock. The window
+     says **The vault's folder is not there**. Click **Remove from This Mac…** to read what it does, then
+     **Cancel**. Give the folder its name back and unlock again.
    - To try **Import Text File…**: quit, start the app again with another data folder
      (`LOCKTIGHT_HOME=$HOME/LockTightTrial2`), choose the same trial folder, **Recover with My
      Recovery Kit**, **Import Text File…** and pick the saved kit. The 24 words fill in.
