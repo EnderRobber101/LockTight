@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MainWindow: View {
     @Environment(AppModel.self) private var model
+    @State private var removingVault = false
 
     var body: some View {
         Group {
@@ -35,7 +36,7 @@ struct MainWindow: View {
             if model.phase != .unlocked || model.resumedSetup != nil { banner }
         }
         .frame(minWidth: 780, minHeight: 540)
-        .sheet(item: Bindable(model).deleteQuestion) { UnsentChangesSheet(question: $0) }
+        .sheet(item: Bindable(model).removal) { RemovalQuestionSheet(removal: $0) }
         .tint(Color.ltAccent)
     }
 
@@ -60,11 +61,15 @@ struct MainWindow: View {
                     TintIcon(symbol: "lock.rotation", tint: .sky, size: 64)
                     ProgressView("Locking…")
                 }
+            } else if let what = model.removing {
+                TintIcon(symbol: "lock.fill", tint: .sky, size: 64)
+                ProgressView(what)
             } else {
                 TintIcon(symbol: "lock.fill", tint: .sky, size: 64)
                 Text("LockTight is locked").font(.title2.weight(.semibold))
                 SignInCard().frame(width: 420)
                 if model.fileListLost != nil { FileListLostCard().frame(width: 420) }
+                if model.storageGone != nil || model.vaultGone != nil { FilesGoneCard().frame(width: 420) }
                 UnlockForm().frame(width: 320)
                 VStack(spacing: 8) {
                     Button("Forgot Your Passphrase?") {
@@ -75,12 +80,21 @@ struct MainWindow: View {
                         model.banner = nil
                         model.addingVault = true
                     }
+                    if model.googleSignedOut, model.vault?.backend == "drive" {
+                        Button("Google Account Gone for Good?") {
+                            model.banner = nil
+                            removingVault = true
+                        }
+                    }
                 }
                 .buttonStyle(.link)
                 .disabled(model.phase != .locked)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $removingVault) {
+            if let v = model.vault { RemoveVaultSheet(vault: v, shown: $removingVault) }
+        }
     }
 
     var unlocked: some View {

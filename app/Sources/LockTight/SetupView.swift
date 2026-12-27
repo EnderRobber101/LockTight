@@ -22,6 +22,7 @@ struct SetupView: View {
     @State private var signIn: CLITask?
     @State private var checking = false
     @State private var working = false
+    @State private var removing = false
     @State private var vaultName = ""
     @State private var passphrase = ""
     @State private var confirmPassphrase = ""
@@ -317,6 +318,12 @@ struct SetupView: View {
                     .disabled(working || recoverWords.count != 24
                         || passphraseProblem(passphrase, confirm: confirmPassphrase) != nil)
                 if working { ProgressView().controlSize(.small) }
+            }
+            if let v = forgotten {
+                Button("Vault's Files Gone for Good?") { removing = true }
+                    .buttonStyle(.link)
+                    .disabled(working)
+                    .sheet(isPresented: $removing) { RemoveVaultSheet(vault: v, shown: $removing) }
             }
         }
     }

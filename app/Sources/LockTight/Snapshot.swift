@@ -84,9 +84,11 @@ enum Snapshot {
 
         let wentBack = AppModel(preview: .locked)
         wentBack.vaults = [vault]
-        wentBack.fileListLost = "rollback detected: Google Drive holds version 41, but this Mac has seen version 42"
+        wentBack.stopped = .init(vault: vault.id, status: CLIResult.fileListLostStatus,
+                                 said: "rollback detected: Google Drive holds version 41, but this Mac has seen version 42")
         render(MainWindow().environment(wentBack).frame(width: 900, height: 620), "window-file-list-lost", dir)
         render(MenuContent().environment(wentBack), "menu-file-list-lost", dir)
+        removalPages(vault, dir)
         let unconfirmed = AppModel(preview: .locked)
         unconfirmed.vaults = [VaultEntry(id: vault.id, backend: "drive", createdAt: 0, isDefault: true, dir: "/tmp",
                                          quickUnlock: false, mounted: nil, name: "Family photos", kit: .unfinished)]
@@ -221,8 +223,6 @@ enum Snapshot {
         let day = Int64(Date().timeIntervalSince1970) - 86_400
         let gone: DeletedReply = decode(#"{"items":[{"uid":3,"path":"/Taxes/2024/receipts.pdf","folder":false,"files":1,"bytes":1290000,"deleted_at":\#(day),"restore_first":{"path":"/Taxes/2024","uid":2,"deleted_at":\#(day + 7200)}},{"uid":2,"path":"/Taxes/2024","folder":true,"files":14,"bytes":88000000,"deleted_at":\#(day + 7200),"restore_first":null},{"uid":1,"path":"/story.txt","folder":false,"files":1,"bytes":2048,"deleted_at":\#(day),"restore_first":null}]}"#)
         render(DeletedView(sample: gone.items).environment(unlocked).frame(width: 760, height: 420), "deleted-items", dir)
-        let left: UnsentReply = decode(#"{"items":[{"path":"/Letters/draft.pages","what":"new","size":240000,"text":"New: /Letters/draft.pages (234 KiB)"},{"path":"/Taxes/2024.xlsx","what":"edited","size":88000,"text":"Edited: /Taxes/2024.xlsx (86 KiB)"}],"bytes":328000,"unfinished_upload":true}"#)
-        render(UnsentChangesSheet(question: .init(vault: vault, passphrase: "", unsent: left)).environment(unlocked), "delete-unsent", dir)
 
         // Backups.
         let fresh = AppModel(preview: .locked, backups: BackupModel(preview: nil, sets: []))
@@ -252,6 +252,53 @@ enum Snapshot {
         let restoring = AppModel(preview: .setup, backups: BackupModel(preview: nil, sets: []))
         render(RestoreSheet().environment(restoring), "backups-restore", dir)
         print("wrote snapshots to \(dir.path)")
+    }
+
+    /// A vault whose disk is lost or that another Mac deleted, and the questions before it is removed.
+    private static func removalPages(_ vault: VaultEntry, _ dir: URL) {
+        let onDisk = VaultEntry(id: vault.id, backend: "local:/Volumes/Backup Disk", createdAt: 0, isDefault: true,
+                                dir: "/tmp", quickUnlock: false, mounted: nil, name: "Family photos")
+        for (v, status, said, name) in [
+            (onDisk, CLIResult.storageGoneStatus, "the folder /Volumes/Backup Disk/LockTight is not there. If it is on a disk or a server, connect that and try again", "disk-gone"),
+            (vault, CLIResult.vaultGoneStatus, "Google Drive holds no file of this vault any more. Maybe another Mac deleted the vault, the LockTight folder was emptied, moved or deleted, or this is another Google account than before. Nothing was changed on this Mac. If the files are still in the Drive trash, put them back and try again", "vault-gone"),
+        ] {
+            let model = AppModel(preview: .locked)
+            model.vaults = [v]
+            model.stopped = .init(vault: v.id, status: status, said: said)
+            render(MainWindow().environment(model).frame(width: 900, height: 680), "window-\(name)", dir)
+            render(MenuContent().environment(model), "menu-\(name)", dir)
+            render(RemoveVaultSheet(vault: v, shown: .constant(true)).environment(model), "remove-\(name)", dir)
+        }
+        let out = AppModel(preview: .locked)
+        out.vaults = [vault]
+        out.googleSignedOut = true
+        render(RemoveVaultSheet(vault: vault, shown: .constant(true)).environment(out), "remove-signed-out", dir)
+        let model = AppModel(preview: .locked)
+        model.vaults = [onDisk]
+        model.removing = "Copying files to “Files from \(vault.shortId)”…"
+        render(MainWindow().environment(model).frame(width: 900, height: 620), "window-removing", dir)
+        render(MenuContent().environment(model), "menu-removing", dir)
+
+        func left(_ parts: String...) -> OnlyHereReply {
+            var all = ["\"items\":[]", "\"bytes\":0", "\"unfinished_upload\":false", "\"saved\":false", "\"files\":[]",
+                       "\"file_count\":0", "\"file_bytes\":0", "\"list_damaged\":false", "\"failed\":[]", "\"failed_count\":0"]
+            for p in parts { all.removeAll { $0.prefix { $0 != ":" } == p.prefix { $0 != ":" } } }
+            return decode("{" + (all + parts).joined(separator: ",") + "}")
+        }
+        let changes = #""items":[{"path":"/Letters/draft.pages","what":"new","size":240000,"text":"New: /Letters/draft.pages (234 KiB)"},{"path":"/Taxes/2024.xlsx","what":"edited","size":88000,"text":"Edited: /Taxes/2024.xlsx (86 KiB)"}]"#
+        let files = #""files":[{"path":"/Photos/2023/beach.heic","size":2400000},{"path":"/Photos/2023/birthday.mov","size":188000000}]"#
+        let failed = #""failed":[{"path":"/Photos/2023/birthday.mov","why":"a part of it is damaged on this Mac"}]"#
+        func ask(_ kind: Removal.Kind, _ v: VaultEntry, _ q: Removal.Question, _ name: String, problem: String? = nil) {
+            let r = Removal(kind, v, passphrase: kind == .delete ? "x" : nil).asking(q, problem: problem)
+            render(RemovalQuestionSheet(removal: r).environment(model), name, dir)
+        }
+        ask(.delete, vault, .onlyHere(left(changes, #""bytes":328000"#, #""unfinished_upload":true"#)), "delete-unsent")
+        ask(.delete, vault, .noList, "delete-no-list")
+        ask(.remove, onDisk, .onlyHere(left(changes, #""bytes":328000"#, files, #""file_count":412"#, #""file_bytes":9400000000"#)),
+            "remove-only-here", problem: "wrong passphrase")
+        ask(.remove, onDisk, .onlyHere(left(changes, #""bytes":328000"#, #""list_damaged":true"#)), "remove-list-damaged")
+        ask(.remove, onDisk, .onlyHere(left(failed, #""failed_count":1"#, #""saved":true"#)), "remove-failed")
+        ask(.remove, vault, .passphrase, "remove-whose-files")
     }
 
     static func render<V: View>(_ view: V, _ name: String, _ dir: URL, dark: Bool = false) {

@@ -31,11 +31,19 @@ struct MenuContent: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+            case .locked where model.removing != nil:
+                HStack { ProgressView().controlSize(.small); Text(model.removing!) }
             case .locked, .unlocking:
                 UnlockForm(compact: true)
                 if model.fileListLost != nil {
                     Button { openMain(.overview) } label: {
                         Label("Drive lost the newest file list. Restore It…", systemImage: "doc.badge.arrow.up")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                if model.storageGone != nil || model.vaultGone != nil {
+                    Button { openMain(.overview) } label: {
+                        Label("\(FilesGoneCard.title(model)). See What to Do…", systemImage: FilesGoneCard.symbol)
                     }
                     .buttonStyle(.borderless)
                 }

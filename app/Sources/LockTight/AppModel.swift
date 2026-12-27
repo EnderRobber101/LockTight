@@ -521,8 +521,27 @@ final class AppModel {
 
     // MARK: Unlock
 
-    /// Unlocking stopped because Drive lost the vault's newest file list (what LockTight said).
-    var fileListLost: String?
+    /// Opening this vault stopped with an exit status that has a card on the locked page, and what
+    /// LockTight said.
+    struct Stopped {
+        var vault: String
+        var status: Int32
+        var said: String
+    }
+
+    var stopped: Stopped?
+
+    private func said(_ status: Int32) -> String? {
+        guard let s = stopped, s.status == status, s.vault == vault?.id else { return nil }
+        return s.said
+    }
+
+    /// Drive lost the vault's newest file list.
+    var fileListLost: String? { said(CLIResult.fileListLostStatus) }
+    /// The folder with the vault's files is not there, such as with its disk.
+    var storageGone: String? { said(CLIResult.storageGoneStatus) }
+    /// The place is there and has no file of the vault any more.
+    var vaultGone: String? { said(CLIResult.vaultGoneStatus) }
 
     /// What Restore File List would do, from the locked vault.
     func planFileListRestore(secrets: [String: String]) async throws -> CatalogRecoveryPlanReply {
@@ -536,7 +555,7 @@ final class AppModel {
         _ = try await cli.json(CatalogRecoveryPlanReply.self,
                                ["repair", "--catalog-from-mac", "--yes", "--token", String(token)],
                                vault: v.id, secrets: secrets)
-        fileListLost = nil
+        stopped = nil
     }
 
     func unlock(passphrase: String) async {
@@ -563,10 +582,10 @@ final class AppModel {
 
     private func startMount(secrets: [String: String]) async {
         guard let cli, let v = vault else { return }
-        guard daemon == nil else { return }
+        guard daemon == nil, removing == nil else { return }
         phase = .unlocking
         banner = nil
-        fileListLost = nil
+        stopped = nil
         // The daemon reports from a background thread; one main-actor task handles the events,
         // in order.
         let (events, sink) = AsyncStream<MountEvent>.makeStream()
@@ -628,8 +647,9 @@ final class AppModel {
                 if banner == nil {
                     show("The vault did not close in time, so LockTight ended its process to lock it. Finder edits that were not saved yet are kept on this Mac; look at them in Finder Changes after you unlock.", error: true)
                 }
-            } else if status == CLIResult.fileListLostStatus {
-                fileListLost = message ?? ""
+            } else if let v = vault, status == CLIResult.fileListLostStatus
+                        || wasUnlocking && [CLIResult.storageGoneStatus, CLIResult.vaultGoneStatus].contains(status) {
+                stopped = Stopped(vault: v.id, status: status, said: message ?? "")
             } else if status != 0, wasOpen {
                 // Nobody asked for it: the process crashed, or was ended from outside.
                 let what = [
@@ -1342,55 +1362,10 @@ final class AppModel {
     /// The trash of the place where the open vault is.
     var trash: TrashPlace { TrashPlace(of: vault?.backend ?? "drive") }
 
-    /// Move this vault's files to the trash of its storage (Google Drive's trash keeps them for
-    /// 30 days) and forget it on this Mac. Locks first; the passphrase unlocks it one last time.
-    ///
-    /// Finder changes that were never uploaded do not go to the trash: they would be gone. If there
-    /// are any, nothing is deleted, and `deleteQuestion` asks what to do with them.
-    func deleteVault(_ v: VaultEntry, passphrase: String, unsent: UnsentChoice = .ask) async {
-        guard let cli else { return }
-        await lockNow()
-        var args = ["destroy", "--yes"]
-        switch unsent {
-        case .ask: break
-        // The person saw the list. What has no contents (such as a deletion) is given up.
-        case .save(let dir): args += ["--save-unsent-to", dir.path, "--discard-unsent"]
-        case .discard: args.append("--discard-unsent")
-        }
-        do {
-            let r = try await cli.run(args, vault: v.id, json: true, secrets: ["PASSPHRASE": passphrase])
-            if r.status == CLIResult.unsentStatus {
-                deleteQuestion = DeleteQuestion(vault: v, passphrase: passphrase,
-                                                unsent: try LT.decoder.decode(UnsentReply.self, from: r.stdout))
-                return
-            }
-            if r.status != 0 { throw r.failure }
-            settings.selectedVault = nil
-            await refreshVaults()
-            var text = "Vault deleted. Its files are in the trash. \(TrashPlace(of: v.backend).about)"
-            if case .save(let dir) = unsent { text += " The changes that were not uploaded are in \(dir.lastPathComponent)." }
-            show(text)
-        } catch {
-            show(error)
-            await refreshVaults()
-        }
-    }
-
-    enum UnsentChoice: Equatable {
-        case ask
-        case save(URL)
-        case discard
-    }
-
-    /// Delete Vault stopped, because these changes are only on this Mac.
-    struct DeleteQuestion: Identifiable {
-        let id = UUID()
-        let vault: VaultEntry
-        let passphrase: String
-        let unsent: UnsentReply
-    }
-
-    var deleteQuestion: DeleteQuestion?
+    /// Deleting a vault or removing it from this Mac stopped with this question.
+    var removal: Removal?
+    /// What is being done to a vault that leaves this Mac. The locked page shows it.
+    var removing: String?
 
     /// Name the open vault, or take its name away with an empty one.
     func renameVault(_ name: String) async {

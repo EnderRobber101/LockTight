@@ -421,17 +421,20 @@ enum SelfTest {
         await model.lock()
         guard await wait("locking", { model.phase == .locked }) else { return }
 
-        await model.deleteVault(v, passphrase: passphrase)
-        let q = model.deleteQuestion
-        check(q?.unsent.items.count == 1 && q?.unsent.items.first?.text.contains("unfinished.bin") == true
-              && q?.unsent.bytes == UInt64(size) && model.vaults.contains { $0.id == v.id },
+        await model.remove(Removal(.delete, v, passphrase: passphrase))
+        var left: OnlyHereReply?
+        if case .onlyHere(let l)? = model.removal?.question { left = l }
+        check(left?.items.count == 1 && left?.items.first?.text.contains("unfinished.bin") == true
+              && left?.bytes == UInt64(size) && model.vaults.contains { $0.id == v.id },
               "Delete Vault asks about a change that is only on this Mac, and deletes nothing yet")
         let to = FileManager.default.temporaryDirectory.appendingPathComponent("lt-unsent-\(getpid())")
         defer { try? FileManager.default.removeItem(at: to) }
-        model.deleteQuestion = nil
-        await model.deleteVault(v, passphrase: passphrase, unsent: .save(to))
+        guard var answer = model.removal else { return }
+        model.removal = nil
+        answer.onlyHere = .save(to, restToo: true)
+        await model.remove(answer)
         let copy = try? Data(contentsOf: to.appendingPathComponent("unfinished.bin"))
-        check(copy?.count == size && !model.vaults.contains { $0.id == v.id } && model.deleteQuestion == nil,
+        check(copy?.count == size && !model.vaults.contains { $0.id == v.id } && model.removal == nil,
               "it saves a copy first, and then deletes the vault")
     }
 

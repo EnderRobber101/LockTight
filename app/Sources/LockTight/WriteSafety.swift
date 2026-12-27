@@ -212,6 +212,7 @@ struct TakeoverSheet: View {
 struct FileListLostCard: View {
     @Environment(AppModel.self) private var model
     @State private var restoring = false
+    @State private var deleting = false
 
     var body: some View {
         Card("Drive lost the newest file list", symbol: "doc.badge.arrow.up", tint: .lavender) {
@@ -224,14 +225,18 @@ struct FileListLostCard: View {
                 }
                 HStack {
                     Spacer()
+                    Button("Delete Vault…", role: .destructive) { deleting = true }
                     Button("Restore File List…") { restoring = true }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.phase != .locked)
                 }
+                .disabled(model.phase != .locked)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .sheet(isPresented: $restoring) { CatalogRecoverySheet(shown: $restoring, locked: true) }
+        .sheet(isPresented: $deleting) {
+            if let v = model.vault { DeleteVaultSheet(vault: v, shown: $deleting) }
+        }
     }
 }
 

@@ -33,19 +33,35 @@ public struct CLIResult: Sendable {
     /// to an older one.
     public static let fileListLostStatus: Int32 = 4
 
-    /// The CLI exits with this status when Delete Vault found Finder changes that are nowhere else.
-    public static let unsentStatus: Int32 = 7
+    /// The CLI exits with this status when Delete Vault or Remove from This Mac found something
+    /// that is nowhere else.
+    public static let onlyHereStatus: Int32 = 7
 
-    /// The CLI exits with this status when a backup key file has a passphrase and none was given.
-    public static let keyPassphraseStatus: Int32 = 8
+    /// The CLI exits with this status when a passphrase is needed and none was given: a backup key
+    /// file has one, or Remove from This Mac cannot go on without the vault's.
+    public static let passphraseStatus: Int32 = 8
+
+    /// The CLI exits with this status when the folder with the vault's files is not there, such as
+    /// with a disk that is not connected.
+    public static let storageGoneStatus: Int32 = 9
+
+    /// The CLI exits with this status when the vault's storage has no file of it any more.
+    public static let vaultGoneStatus: Int32 = 10
 
     /// Why the command failed.
     public var failure: LTError {
         switch status {
         case CLIResult.signedOutStatus: .signedOut(errorMessage)
-        case CLIResult.keyPassphraseStatus: .keyPassphraseNeeded(errorMessage)
+        case CLIResult.passphraseStatus: .keyPassphraseNeeded(errorMessage)
         default: .cli(errorMessage)
         }
+    }
+
+    /// What `--json` printed, whatever the command's status is. It is the last line that is JSON.
+    func decoded<T: Decodable>(_ type: T.Type) -> T? {
+        let text = String(decoding: stdout, as: UTF8.self)
+        guard let line = text.split(separator: "\n").last(where: { $0.hasPrefix("{") }) else { return nil }
+        return try? LT.decoder.decode(T.self, from: Data(line.utf8))
     }
 
     /// The CLI's own error message (its `error: …` lines), or the last stderr line.

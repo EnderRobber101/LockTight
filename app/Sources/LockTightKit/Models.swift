@@ -141,6 +141,9 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     /// Names are one line of at most 40 characters (the CLI checks this too).
     public static let maxName = 40
 
+    /// Where the vault's files are, within a sentence.
+    public var place: String { backend.hasPrefix("local:") ? "the folder \(backend.dropFirst(6))" : backendLabel }
+
     /// "Google Drive" or the stand-in folder for a local backend.
     public var backendLabel: String {
         if backend == "drive" { return "Google Drive" }
@@ -714,22 +717,6 @@ public struct LeftForLater: Codable, Equatable, Sendable {
 
     /// The ones that only the person can decide about.
     public var needsPerson: [LeftOut] { (waiting ?? []).filter { !$0.isBeingSaved } }
-}
-
-/// Finder changes that are only on this Mac, and would be lost with it: what Delete Vault answers
-/// instead of deleting (exit status 7).
-public struct UnsentReply: Codable, Equatable, Sendable {
-    public struct Item: Codable, Equatable, Sendable {
-        public var path: String
-        public var what: String
-        public var size: UInt64
-        public var text: String
-    }
-
-    public var items: [Item]
-    public var bytes: UInt64
-    /// An upload stopped after it changed this Mac's list of files and before Drive got that list.
-    public var unfinishedUpload: Bool
 }
 
 public struct PlanReply: Codable, Equatable, Sendable {

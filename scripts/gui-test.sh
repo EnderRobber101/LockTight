@@ -11,7 +11,8 @@
 # a passphrase, a new key, ending a backup), upkeep (checks and Clean Up with their options, parity,
 # settings), words (a setup that was cut off, new recovery words, a second vault), places (a backup
 # whose folder moved or is empty, the backup of an earlier key), held (Finder edits that wait for a
-# decision, an unfinished upload).
+# decision, an unfinished upload), gone (a vault whose disk is lost, that another Mac deleted, or
+# without its file list, and how it leaves this Mac).
 set -uo pipefail
 exec </dev/null
 cd "$(dirname "$0")/.."
@@ -20,7 +21,7 @@ LT="${LT:-$PWD/target/release/locktight}"
     echo "build the test tools first: cargo build --release -p locktight-cli --features test-tools"
     exit 2
 }
-[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held
+[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held gone
 
 T=$(mktemp -d "${TMPDIR%/}/lt-gui.XXXXXX")
 cleanup() {
@@ -39,6 +40,7 @@ for s in "$@"; do
     mkdir "$T/$s"
     echo 'Selftest-Passphrase!' >"$T/$s.pass"
     LOCKTIGHT_HOME="$T/$s/home" LOCKTIGHT_MOUNTPOINT="$T/$s/mnt" LOCKTIGHT_NOBROWSE=1 LOCKTIGHT_NO_NOTIFICATIONS=1 \
+        LOCKTIGHT_TOKEN_FILE="$T/no sign-in" \
         LOCKTIGHT_SELFTEST=gui LOCKTIGHT_GUITEST="$T/$s" LOCKTIGHT_GUITEST_STORY="$s" \
         perl -e 'alarm 240; exec @ARGV' "$APP/MacOS/LockTight" --selftest <"$T/$s.pass" >"$T/$s.log" 2>&1 &
     pids+=($!)

@@ -84,6 +84,7 @@ extension SelfTest {
             case "places": try await placesStory(model, t)
             case "held": try await heldStory(model, t, passphrase)
             case "cut": try await cutStory(model, t, passphrase)
+            case "gone": try await goneStory(model, t, passphrase)
             default: check(false, "there is a story \(name)")
             }
         } catch {
@@ -310,6 +311,190 @@ extension SelfTest {
         let left = try files.contentsOfDirectory(atPath: drive.appendingPathComponent("LockTight").path)
             .filter { !$0.hasPrefix(".") && $0 != "Trash" }
         try step(main, "and the vault is gone", left.isEmpty)
+    }
+
+    /// The vault's disk is lost, another Mac deleted the vault, or only its newest file list is
+    /// lost: how it leaves this Mac, and what is saved first.
+    static func goneStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let files = FileManager.default
+        let src = folder(t, "src"), saved = t.appendingPathComponent("saved")
+        write(src.appendingPathComponent("letter.bin"), 90_000)
+        await model.start()
+        let main = mainWindow(model)
+        // A vault with one file that is uploaded and one that is not, on a "disk" of its own.
+        func vault(on disk: String) async throws -> URL {
+            let d = folder(t, disk)
+            let made = await makeVault(folder(t, "kit for \(disk)"), d, passphrase)
+            let put = await tool(passphrase, ["put", src.appendingPathComponent("letter.bin").path, "-y"])
+            let staged = await tool(passphrase, ["test-stage", "one.bin", "--size", "300KiB"])
+            await model.refreshVaults()
+            try step(main, "a vault with one unsent file", made && put && staged && model.phase == .locked)
+            return d
+        }
+        let menu = Hands("Menu", MenuContent().environment(model), size: NSSize(width: 340, height: 500))
+        func tryToUnlock() async throws {
+            try await type(main, passphrase, as: "the passphrase")
+            try await press(main, "Unlock")
+        }
+        func remove(typing id: String) async throws {
+            try await press(main, "Remove from This Mac…")
+            try await see(main, "Remove this vault from this Mac?")
+            try step(main, "it waits for the vault's ID", !(await main.press("Remove from This Mac", within: 1)))
+            try await type(main, id, as: "the vault's ID")
+            try await press(main, "Remove from This Mac")
+        }
+
+        print("== The disk is not connected")
+        let disk = try await vault(on: "disk"), away = t.appendingPathComponent("away")
+        let id = model.vault?.shortId ?? ""
+        try files.moveItem(at: disk, to: away)
+        try await tryToUnlock()
+        try await see(main, "The vault's folder is not there", within: 60)
+        try await see(main, "If it is on a disk or a server, connect that and try again.")
+        try await see(menu, "The vault's folder is not there. See What to Do…")
+        try files.moveItem(at: away, to: disk)
+        try await unlock(main, passphrase)
+        try await lock(main)
+        try step(main, "with the disk back, nothing is said any more", !(await main.shows("is not there", within: 1)))
+
+        print("== The disk is there after all")
+        try files.moveItem(at: disk, to: away)
+        try await tryToUnlock()
+        try await see(main, "The vault's folder is not there", within: 60)
+        try files.moveItem(at: away, to: disk)
+        try await remove(typing: id)
+        try await see(main, "so nothing was removed", within: 60)
+        try await see(main, "unlock it and choose Delete Vault…")
+        try step(main, "the vault stays", model.vaults.count == 1)
+
+        print("== The disk is lost")
+        try files.moveItem(at: disk, to: away)
+        try await tryToUnlock()
+        try await see(main, "The vault's folder is not there", within: 60)
+        try await remove(typing: id)
+        try await see(main, "Some files are only on this Mac", within: 60)
+        try await see(main, "one.bin")
+        try await see(main, "/letter.bin")
+        try await press(main, "Cancel")
+        try await see(main, "LockTight is locked")
+        try step(main, "after Cancel the vault is still here", model.vaults.count == 1)
+        try await remove(typing: id)
+        try await see(main, "Some files are only on this Mac", within: 60)
+        Hands.picks = [saved]
+        try await type(main, "not the passphrase", as: "a wrong passphrase")
+        try await press(main, "Save to a Folder, Then Remove…")
+        try await see(main, "wrong passphrase", within: 60)
+        try step(main, "nothing was made", !files.fileExists(atPath: saved.path))
+        try await type(main, passphrase, as: "the passphrase")
+        try await press(main, "Save to a Folder, Then Remove…")
+        try await see(main, "Connect Google Drive", within: 60)
+        let same = files.contentsEqual(atPath: saved.appendingPathComponent("Files from the vault/letter.bin").path,
+                                       andPath: src.appendingPathComponent("letter.bin").path)
+        let unsent = saved.appendingPathComponent("Changes that were not uploaded/one.bin")
+        let size = try files.attributesOfItem(atPath: unsent.path)[.size] as? Int
+        try step(main, "both files were saved first", same && size == 300 * 1024)
+        try step(main, "the lost disk was not touched", try !files.contentsOfDirectory(atPath: away.appendingPathComponent("LockTight").path).isEmpty)
+
+        print("== Another Mac deleted the vault")
+        let second = try await vault(on: "second").appendingPathComponent("LockTight")
+        for n in try files.contentsOfDirectory(atPath: second.path) where !n.hasPrefix(".") {
+            try files.removeItem(at: second.appendingPathComponent(n))
+        }
+        // A file of somebody else. This unlock has the keys, so LockTight does not ask again.
+        write(second.appendingPathComponent("0f0e0d0c-0b0a-0908-0706-050403020100"), 5000)
+        try await tryToUnlock()
+        try await see(main, "The vault's files are not there any more", within: 60)
+        try await see(menu, "The vault's files are not there any more. See What to Do…")
+        try await remove(typing: model.vault?.shortId ?? "")
+        try await see(main, "Some files are only on this Mac", within: 60)
+        let only = t.appendingPathComponent("only the changes")
+        Hands.picks = [only]
+        try await press(main, "Save Only the Changes, Then Remove…")
+        try await see(main, "Connect Google Drive", within: 60)
+        let copies = try files.contentsOfDirectory(atPath: only.path)
+        try step(main, "the change was saved without the passphrase", copies.contains("one.bin") && !copies.contains("Files from the vault"))
+
+        print("== The passphrase is forgotten, too")
+        let forgotten = try await vault(on: "forgotten").appendingPathComponent("LockTight")
+        try files.removeItem(at: forgotten)
+        try await type(main, "not the passphrase", as: "a wrong passphrase")
+        try await press(main, "Unlock")
+        try await see(main, "The vault's folder is not there", within: 60)
+        // The folder is there again with files of somebody else, so only the keys could tell.
+        try files.createDirectory(at: forgotten, withIntermediateDirectories: true)
+        write(forgotten.appendingPathComponent("0f0e0d0c-0b0a-0908-0706-050403020100"), 5000)
+        try await type(main, "not the passphrase", as: "a wrong passphrase")
+        try await press(main, "Unlock")
+        try await see(main, "wrong passphrase", within: 60)
+        try await press(main, "Forgot Your Passphrase?")
+        try await press(main, "Vault's Files Gone for Good?")
+        try await type(main, model.vault?.shortId ?? "", 0, as: "the vault's ID")
+        try await press(main, "Remove from This Mac")
+        try await see(main, "LockTight needs the passphrase", within: 60)
+        try await press(main, "Continue Without It")
+        try await see(main, "Some files are only on this Mac", within: 60)
+        try await press(main, "Remove Without Saving")
+        try await see(main, "Connect Google Drive", within: 60)
+        try step(main, "the vault is gone from this Mac", model.vaults.isEmpty && model.forgotten == nil)
+
+        print("== Delete a vault without its file list")
+        let third = try await vault(on: "third").appendingPathComponent("LockTight")
+        for n in try files.contentsOfDirectory(atPath: third.path) {
+            // A file list is padded to 1 MiB, and a blob to 4 MiB here.
+            let u = third.appendingPathComponent(n)
+            if try u.resourceValues(forKeys: [.fileSizeKey]).fileSize == 1 << 20 { try files.removeItem(at: u) }
+        }
+        try await tryToUnlock()
+        try await see(main, "Drive lost the newest file list", within: 60)
+        try await press(main, "Delete Vault…")
+        try await type(main, model.vault?.shortId ?? "", 0, as: "the vault's ID")
+        try await type(main, passphrase, 1, as: "the passphrase")
+        try await press(main, "Delete Vault")
+        try await see(main, "The newest file list is missing", within: 60)
+        try await press(main, "Cancel")
+        try step(main, "after Cancel the vault is still here", model.vaults.count == 1)
+        try await press(main, "Delete Vault…")
+        try await type(main, model.vault?.shortId ?? "", 0, as: "the vault's ID")
+        try await type(main, passphrase, 1, as: "the passphrase")
+        try await press(main, "Delete Vault")
+        try await press(main, "Delete Anyway", within: 60)
+        try await see(main, "Some changes are only on this Mac", within: 60)
+        try await press(main, "Discard and Delete Vault")
+        try await see(main, "Connect Google Drive", within: 60)
+        let left = try files.contentsOfDirectory(atPath: third.path).filter { !$0.hasPrefix(".") && $0 != "Trash" }
+        try step(main, "its files are in the trash", left.isEmpty)
+
+        print("== The Google account is gone")
+        _ = try await vault(on: "fourth")
+        // As if this one was on Google Drive, and Google signed LockTight out.
+        let home = model.appFolder.deletingLastPathComponent(), config = home.appendingPathComponent("config.json")
+        guard var c = try JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any],
+              var all = c["vaults"] as? [String: [String: Any]] else { return check(false, "the list of vaults can be read") }
+        for id in all.keys {
+            all[id]?["backend"] = ["type": "drive"]
+            try? files.removeItem(at: home.appendingPathComponent("vaults/\(id)/place.json"))
+        }
+        (c["vaults"], c["sum"]) = (all, nil)
+        try JSONSerialization.data(withJSONObject: c).write(to: config)
+        await model.refreshVaults()
+        // The app does not know of the sign-out yet, so its page says that LockTight looks first.
+        try await press(main, "Forgot Your Passphrase?")
+        try await press(main, "Vault's Files Gone for Good?")
+        try await see(main, "it stops if the vault's files are there after all")
+        try await type(main, model.vault?.shortId ?? "", 0, as: "the vault's ID")
+        try await press(main, "Remove from This Mac")
+        try await see(main, "cannot look whether the vault's files are still there. Nothing was removed", within: 60)
+        try step(main, "the vault stays", model.vaults.count == 1 && model.googleSignedOut)
+        try await press(main, "Google Account Gone for Good?")
+        try await see(main, "If the Google account still exists, cancel and sign in first")
+        try step(main, "the page does not say that LockTight looks first", !(await main.shows("it stops if", within: 1)))
+        try await type(main, model.vault?.shortId ?? "", as: "the vault's ID")
+        try await press(main, "Remove from This Mac")
+        try await see(main, "Some files are only on this Mac", within: 60)
+        try await press(main, "Remove Without Saving")
+        try await see(main, "Connect Google Drive", within: 60)
+        let here = try files.contentsOfDirectory(atPath: home.appendingPathComponent("vaults").path)
+        try step(main, "nothing of the five vaults is left on this Mac", here.isEmpty)
     }
 
     /// Uploads that are paused, stopped, and cut off because the vault's process dies.
@@ -851,7 +1036,9 @@ extension SelfTest {
         let aside = t.appendingPathComponent("aside")
         try files.moveItem(at: moved.appendingPathComponent("LockTight"), to: aside)
         try await run(false)
-        try await see(main, "There is no LockTight folder in \(moved.path)")
+        try await see(main, "There is no LockTight folder in")
+        // A temporary folder can have two names, with and without /private.
+        try await see(main, "\(moved.path). If it is on a disk or a server, connect that")
         _ = folder(moved, "LockTight")
         try await run(false)
         try await see(main, "This backup is not in its folder")

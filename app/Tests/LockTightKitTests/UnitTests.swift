@@ -47,12 +47,65 @@ final class ModelTests: XCTestCase {
         // An upload that a person started says nothing about it.
         let old = #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"version":3}}"#
         XCTAssertEqual(try LT.decoder.decode(JobResult.self, from: Data(old.utf8)).leftForLater, LeftForLater())
-        let unsent = #"{"items":[{"path":"/a","what":"new","size":3,"text":"/a (new file, 3 B)"}],"bytes":3,"unfinished_upload":true,"saved":false}"#
-        let u = try LT.decoder.decode(UnsentReply.self, from: Data(unsent.utf8))
-        XCTAssertTrue(u.unfinishedUpload && u.items.count == 1)
         let held = LeftOut(path: "/a", reason: "the vault has a different version of it than the one this was made from")
         XCTAssertTrue(held.isWhole && held.replacesAnother)
         XCTAssertFalse(LeftOut(path: "/a", reason: "part of it is missing").isWhole)
+    }
+
+    /// What the app asks the command line tool for when a vault leaves this Mac, and what it makes
+    /// of the answers.
+    func testRemovalAsksAndAnswers() throws {
+        let vault = VaultEntry(id: String(repeating: "a", count: 32), backend: "local:/Volumes/X", createdAt: 0,
+                               isDefault: true, dir: "/tmp", quickUnlock: false, mounted: nil)
+        XCTAssertEqual(vault.place, "the folder /Volumes/X")
+        let to = URL(fileURLWithPath: "/tmp/new folder")
+        var delete = Removal(.delete, vault, passphrase: "p")
+        XCTAssertEqual(delete.arguments, ["destroy", "--yes"])
+        delete.withoutList = true
+        delete.onlyHere = .save(to, restToo: false)
+        XCTAssertEqual(delete.arguments, ["destroy", "--yes", "--without-list", "--save-unsent-to", "/tmp/new folder"])
+        delete.onlyHere = .save(to, restToo: true)
+        XCTAssertEqual(delete.arguments.last, "--discard-unsent")
+        delete.onlyHere = .discard
+        XCTAssertEqual(delete.arguments, ["destroy", "--yes", "--without-list", "--discard-unsent"])
+        var remove = Removal(.remove, vault)
+        XCTAssertEqual(remove.arguments, ["forget", "--yes"])
+        remove.withoutPassphrase = true
+        remove.onlyHere = .save(to, restToo: false)
+        XCTAssertEqual(remove.arguments, ["forget", "--yes", "--no-passphrase", "--save-to", "/tmp/new folder"])
+        // Given after all, it is used.
+        remove.passphrase = "p"
+        remove.onlyHere = .discard
+        XCTAssertEqual(remove.arguments, ["forget", "--yes", "--discard"])
+        XCTAssertFalse(remove.signedOut)
+        remove.signedOut = true
+        XCTAssertEqual(remove.arguments, ["forget", "--yes", "--signed-out", "--discard"])
+        delete.signedOut = true
+        XCTAssertFalse(delete.arguments.contains("--signed-out"))
+
+        func said(_ status: Int32, _ out: String = "") -> CLIResult {
+            CLIResult(status: status, stdout: Data(out.utf8), stderr: "error: why\n")
+        }
+        let left = #"{"items":[{"path":"/a","what":"new","size":3,"text":"/a (new file, 3 B)"}],"bytes":3,"unfinished_upload":true,"saved":false,"files":[{"path":"/b","size":4}],"file_count":120,"file_bytes":900,"list_damaged":false,"failed":[],"failed_count":0}"#
+        for r in [delete, remove] {
+            guard case .question(.onlyHere(let u)) = r.answer(said(7, "a note\n" + left + "\n")) else { return XCTFail() }
+            XCTAssertTrue(u.unfinishedUpload && u.items.count == 1 && u.files == [.init(path: "/b", size: 4)])
+            XCTAssertTrue(u.fileCount == 120 && u.changesHaveFiles)
+            // An answer that the app cannot read must not look as if there was nothing.
+            guard case .failed = r.answer(said(7, "{}")) else { return XCTFail() }
+            guard case .failed(.cli("why")) = r.answer(said(9)) else { return XCTFail() }
+            guard case .failed(.signedOut) = r.answer(said(3)) else { return XCTFail() }
+        }
+        guard case .done(let did) = remove.answer(said(0, #"{"removed":true,"changes":1,"files":2,"renamed":3}"#)) else { return XCTFail() }
+        XCTAssertEqual(did, RemovedReply(changes: 1, files: 2, renamed: 3))
+        guard case .question(.passphrase) = remove.answer(said(8)) else { return XCTFail() }
+        // The question about the list is asked once.
+        guard case .failed = delete.answer(said(4)) else { return XCTFail() }
+        delete.withoutList = false
+        guard case .question(.noList) = delete.answer(said(4)) else { return XCTFail() }
+        let again = delete.asking(.noList, problem: "why")
+        XCTAssertTrue(again.id != delete.id && again.problem == "why" && again.passphrase == "p")
+        XCTAssertNil(again.asking(.noList).problem)
     }
 
     func testStatusAndJobResultDecode() throws {
