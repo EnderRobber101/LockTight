@@ -683,28 +683,35 @@ fn a_killed_repair_ends_well_the_next_time() {
         let plan = v.plan_repair().await.unwrap();
         v.execute_repair(plan).await.unwrap();
     });
-    let ms = from.elapsed().as_millis() as u64 * 2;
+    let mut ms = from.elapsed().as_millis() as u64 * 2;
     let (kills, noted) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    all(&rounds(), |_, rng| {
-        let p = broken.again();
-        for _ in 0..3 {
-            if !killed(&p, "repair", ms, rng) {
-                break;
+    let too_few = || noted.load(SeqCst) <= rounds().len() / 6;
+    for _ in 0..5 {
+        all(&rounds(), |_, rng| {
+            let p = broken.again();
+            for _ in 0..3 {
+                if !killed(&p, "repair", ms, rng) {
+                    break;
+                }
+                kills.fetch_add(1, SeqCst);
+                noted.fetch_add(
+                    p.dir().join("repair-journal.json").exists() as usize,
+                    SeqCst,
+                );
             }
-            kills.fetch_add(1, SeqCst);
-            noted.fetch_add(
-                p.dir().join("repair-journal.json").exists() as usize,
-                SeqCst,
-            );
-        }
-        block_on(async {
-            let mut v = p.open().await;
-            repaired(&p, &mut v, &model).await;
+            block_on(async {
+                let mut v = p.open().await;
+                repaired(&p, &mut v, &model).await;
+            });
         });
-    });
-    let (kills, noted) = (kills.into_inner(), noted.into_inner());
-    println!("{kills} kills within {ms} ms, {noted} of them during the uploads");
-    assert!(noted > rounds().len() / 6, "{kills} {noted}");
+        println!("{kills:?} kills within {ms} ms, {noted:?} of them during the uploads");
+        if !too_few() {
+            break;
+        }
+        // Most repairs were over before that. The next kills come sooner.
+        ms /= 2;
+    }
+    assert!(!too_few(), "{kills:?} {noted:?}");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

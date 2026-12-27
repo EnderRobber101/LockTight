@@ -26,6 +26,7 @@ export LOCKTIGHT_HOME="$W/home"
 export LOCKTIGHT_PASSPHRASE="Smoke-Test-Passphrase!"
 export LOCKTIGHT_NEW_PASSPHRASE="Smoke-Test-Passphrase!"
 MOUNT_PID=""
+WRITER=""
 
 listed() { /sbin/mount | grep -q " on $MNT "; }
 
@@ -46,6 +47,7 @@ watch_mount() {
 
 cleanup() {
     [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
+    [ -n "$WRITER" ] && kill "$WRITER" 2>/dev/null
     if [ -n "$MOUNT_PID" ] && kill -0 "$MOUNT_PID" 2>/dev/null; then
         "$LT" unmount --now >/dev/null 2>&1 || true
         for _ in $(seq 1 60); do kill -0 "$MOUNT_PID" 2>/dev/null || break; sleep 0.25; done
@@ -212,6 +214,7 @@ upload_automatically
 grep -q "readme.txt" "$W/auto.out" || fail "half a file was uploaded"
 echo go >"$W/go"
 wait "$WRITER"
+WRITER=""
 printf 'part one and two' >"$W/readme.expected"
 for _ in $(seq 1 45); do
     "$LT" changes --automatic >"$W/auto.out"
@@ -224,11 +227,17 @@ if grep -q "readme.txt" "$W/auto.out"; then fail "the finished file was not uplo
 echo "ok: half a file is not uploaded, and the finished one is"
 
 step "A folder that was deleted here and got a new file in the vault"
+# macOS removes its hidden `._` helper files together with their file. A plain `rm -r` then says that
+# they are not there and fails, as on every disk that has them.
+delete_folder() {
+    rm -rf "$1"
+    [ ! -e "$1" ] || fail "$1 is still there after it was deleted"
+}
 mkdir -p "$MNT/inbox/sub"
 echo "old" >"$MNT/inbox/a.txt"
 echo "old" >"$MNT/inbox/sub/b.txt"
 "$LT" commit -y | tail -1
-rm -r "$MNT/inbox"
+delete_folder "$MNT/inbox"
 unmount_it
 echo "completely new" >"$W/later.txt"
 "$LT" put "$W/later.txt" --to /inbox/sub -y >/dev/null
@@ -237,7 +246,7 @@ same "$MNT/inbox/sub/later.txt" "$W/later.txt"
 upload_automatically
 same "$MNT/inbox/sub/later.txt" "$W/later.txt"
 [ ! -e "$MNT/inbox/a.txt" ] && [ ! -e "$MNT/inbox/sub/b.txt" ] || fail "a deleted file came back"
-rm -r "$MNT/inbox"
+delete_folder "$MNT/inbox"
 upload_automatically
 echo "ok: only what was deleted here is deleted"
 
