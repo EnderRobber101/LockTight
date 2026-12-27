@@ -4,13 +4,18 @@ members = ["crates/locktight-core", "crates/locktight-cli", "crates/locktight-mo
 exclude = ["vendor/nfsserve"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 # The newest of what the libraries need (aes, keccak, ml-kem, rusqlite, uuid). Clippy checks
 # LockTight's own code against it.
 rust-version = "1.89"
 # Apache 2.0 with the Commons Clause. It has no short SPDX name, so the file is named instead.
 license-file = "LICENSE"
+
+# Which build of this version it is. Settings shows it, and the installer has it in its name. Raise it
+# for every new installer, so that two of them can be told apart.
+[workspace.metadata.locktight]
+build = 1
 
 [profile.release]
 lto = "thin"

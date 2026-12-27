@@ -71,8 +71,9 @@ item says who has to do it.
 6. **The installer on another Mac** (owner). Download it there with a browser and follow
    [SETUP.md](SETUP.md). The first start of a downloaded copy cannot be tested on the Mac that built it
    without going through macOS's own prompts.
-7. **Version numbers** (developer). The version comes from the workspace (`0.1.0`) and goes into
-   the app's `Info.plist`. Raise it for each release.
+7. **Version numbers: done for v1 (2026-12-26).** The version (`1.0.0`) and the build number (`1`) are in
+   `Cargo.toml`. They go into the app's `Info.plist`, Settings and the name of the installer, and the git tag
+   `v1` marks the source. Raise the build number for every new installer, and the version for each release.
 
 ## Still to verify on the real Google Drive
 

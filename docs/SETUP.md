@@ -12,7 +12,8 @@ second copy of anything important.
 
 ## 1. Install the app
 
-1. Open `LockTight-0.1.0.dmg` and drag **LockTight** onto **Applications**.
+1. Open the installer (its name starts with `LockTight-` and ends in `.dmg`) and drag **LockTight** onto
+   **Applications**.
 2. Eject the disk, then open LockTight from Applications.
 3. The first time, macOS says that Apple could not verify LockTight. It is not signed with a paid
    Apple developer account, so macOS cannot check who made it.
@@ -30,7 +31,7 @@ To check that a download is complete and unchanged, compare its SHA-256 with the
 to it:
 
 ```bash
-shasum -a 256 ~/Downloads/LockTight-0.1.0.dmg
+shasum -a 256 ~/Downloads/LockTight-*.dmg
 ```
 
 ## 2. Connect Google Drive

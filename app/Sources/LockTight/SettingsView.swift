@@ -51,14 +51,16 @@ struct GeneralSettings: View {
 /// The version, and the licenses that come with the app.
 struct AboutRow: View {
     var body: some View {
-        LabeledContent("LockTight \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") (beta)") {
+        LabeledContent("LockTight \(info("CFBundleShortVersionString") ?? "") (build \(info("CFBundleVersion") ?? "?"), beta)") {
             HStack(spacing: 8) {
                 file("License", "LICENSE", nil)
                 file("Third-Party Notices", "THIRD_PARTY_NOTICES", "txt")
             }
         }
-        .help("Built from commit \(Bundle.main.infoDictionary?["LTSourceCommit"] as? String ?? "unknown")")
+        .help("Built from commit \(info("LTSourceCommit") ?? "unknown")")
     }
+
+    private func info(_ key: String) -> String? { Bundle.main.infoDictionary?[key] as? String }
 
     @ViewBuilder
     func file(_ title: String, _ name: String, _ ext: String?) -> some View {

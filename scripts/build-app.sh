@@ -70,6 +70,9 @@ if LC_ALL=C grep -aqE 'LOCKTIGHT_(TOKEN_FILE|DRIVE_API_BASE|DRIVE_TOKEN_URL|DRIV
 fi
 
 VERSION=$("$ROOT/target/$CONFIG/locktight" --version | awk '{print $2}')
+# The number of the build, from Cargo.toml.
+BUILD=$(cargo metadata --locked --no-deps --format-version 1 |
+    python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["metadata"]["locktight"]["build"]))')
 # Which source this app was built from, so that a reviewer can match the two.
 COMMIT=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 [ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] || COMMIT="$COMMIT with changes"
@@ -85,7 +88,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-    <key>CFBundleVersion</key><string>${VERSION}</string>
+    <key>CFBundleVersion</key><string>${BUILD}</string>
     <key>LTSourceCommit</key><string>${COMMIT}</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>

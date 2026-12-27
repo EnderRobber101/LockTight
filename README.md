@@ -16,7 +16,7 @@ AES-256-GCM.
 
 **[docs/SETUP.md](docs/SETUP.md) is the setup guide**, from the download to your first encrypted file.
 In short:
-1. Open the installer (`LockTight-0.1.0.dmg`) and drag LockTight onto Applications, or
+1. Open the installer (`LockTight-….dmg`) and drag LockTight onto Applications, or
    [build it yourself](#build).
 2. Connect your Google Drive. You make your own small Google Cloud project for this, which is free.
    The app shows the four steps.
@@ -89,7 +89,7 @@ That is the command-line tool alone. For the app, and for an installer to give t
 
 ```bash
 scripts/build-app.sh        # build/LockTight.app
-scripts/build-dmg.sh        # the same, and build/LockTight-VERSION.dmg
+scripts/build-dmg.sh        # the same, and build/LockTight-VERSION-build-NUMBER.dmg
 ```
 
 ## The Mac app

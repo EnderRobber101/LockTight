@@ -1740,7 +1740,7 @@ window, in Settings → Uploads, and in the question that Stop asks.
 
 ### Decision: a disk image as the installer (2026-12-23)
 
-- **What it is.** `scripts/build-dmg.sh` makes `build/LockTight-VERSION.dmg` with the app, a link to
+- **What it is.** `scripts/build-dmg.sh` makes `build/LockTight-VERSION-build-NUMBER.dmg` with the app, a link to
   Applications and a short read-me. An installer package (`.pkg`) was not needed: LockTight is one app
   with nothing to put elsewhere on the Mac.
 - **The first start.** The owner chose not to have an Apple Developer account. macOS therefore blocks the
@@ -1748,6 +1748,10 @@ window, in Settings → Uploads, and in the question that Stop asks.
   to the app because it is needed before the app can open.
 - **Which source it is.** The app contains the commit it was built from, and shows it when the pointer is
   over the version in Settings. The script also writes the SHA-256 of the disk image.
+- **Versions and builds (2026-12-26).** The version says which release it is: `v1` in git is version 1.0.0.
+  The build number says which installer of that version it is, and goes up with every new one. Both are in
+  `Cargo.toml`. Settings shows them, and the installer has them in its name. The script does not replace
+  an installer that is already there, so a saved one stays exactly as it was.
 - **Licenses.** `scripts/make-notices.py` collects the license texts of all libraries inside the app. The
   build stops if one has no license text.
 

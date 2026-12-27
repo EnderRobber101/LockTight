@@ -749,3 +749,5 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   reason. Both are changed (DESIGN.md §19). The dropped-connection, pause and big-file tests passed on the real Google Drive,
   and Google sent a checksum after each upload. So did the sleep test, in which the Mac slept for 6 minutes during an upload
   and a download.
+- **2026-12-26:** version 1.0.0, build 1. The owner named this state v1, before starting to use LockTight every day. It is still
+  a beta: the outside review of the encryption is open.
