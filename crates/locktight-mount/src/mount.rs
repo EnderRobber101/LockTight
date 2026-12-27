@@ -1720,8 +1720,13 @@ impl Mount {
                 };
                 match stream.peer_cred() {
                     Ok(c) if c.uid() == my_uid => {}
-                    _ => {
+                    Ok(_) => {
                         tracing::warn!("refused a control connection from another user");
+                        continue;
+                    }
+                    // Closed again already: somebody only looked if this is running.
+                    Err(e) => {
+                        tracing::debug!("a control connection without a user: {e}");
                         continue;
                     }
                 }

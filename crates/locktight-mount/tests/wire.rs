@@ -10,14 +10,14 @@ use locktight_core::format::Geometry;
 use locktight_core::home::Home;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
 use locktight_mount::fs::{MountFs, NfsFs};
-use locktight_mount::mount::{MountOptions, build_fs, commit_staged};
+use locktight_mount::mount::{MountOptions, build_fs, commit_staged, preview_for};
 use locktight_mount::speed::Speed;
 use nfs::{Args, Fh, Nfs};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::NFSFileSystem;
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -765,4 +765,32 @@ async fn after_an_internal_error_every_request_is_answered() {
     };
     let r = tokio::time::timeout(Duration::from_secs(20), all).await;
     assert_eq!(r.expect("a request got no answer"), Err(nfs::IO));
+}
+
+/// Before it shows what an upload would do, LockTight asks macOS which files are open, and macOS asks
+/// this very server about them. So the server has to answer while LockTight waits, even if there is
+/// only one thread for everything. (Uploads run on the vault's own thread.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn the_server_answers_while_a_preview_waits_for_macos() {
+    let fx = fixture([("a".to_string(), b"a".to_vec())]).await;
+    let mut c = Nfs::connect(fx.port).await;
+    let (f, _) = c.walk(&fx.root, "a").await.unwrap();
+    c.write(&f, 0, b"half").await.unwrap();
+    let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let (answered, answer) = std::sync::mpsc::channel::<()>();
+    let answer = std::sync::Mutex::new(answer);
+    fx.fs.ask_about_writers(Arc::new(move || {
+        asks.send(()).unwrap();
+        let r = answer.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        r.map_err(|_| std::io::ErrorKind::TimedOut)?;
+        Ok(HashMap::from([(2, "Pages".to_string())]))
+    }));
+    let fs = fx.fs.clone();
+    let preview = tokio::spawn(async move { preview_for(&fs, true).map(drop) });
+    asked.recv().await.unwrap();
+    c.getattr(&f).await.unwrap();
+    answered.send(()).unwrap();
+    preview.await.unwrap().unwrap();
+    let open = fx.fs.st.lock().unwrap().open_in.len();
+    assert_eq!(open, 1, "the server did not answer in time");
 }

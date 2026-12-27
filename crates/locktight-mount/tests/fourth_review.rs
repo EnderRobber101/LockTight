@@ -13,12 +13,13 @@ use locktight_core::vault::{Settings, Vault, new_vault_id};
 use locktight_mount::commit::{Prepared, WAITS_OPEN, WAITS_SAVING, WAITS_UNFINISHED};
 use locktight_mount::fs::MountFs;
 use locktight_mount::mount::{
-    CommitReport, MountOptions, build_fs, commit_staged, preview, refresh,
+    CommitReport, MountOptions, build_fs, commit_staged, preview, preview_for, refresh,
 };
 use locktight_mount::stage::HELD_UPGRADE;
 use nfsserve::nfs::{filename3, nfsstat3, sattr3, set_size3};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn n(s: &str) -> filename3 {
@@ -588,6 +589,55 @@ async fn a_save_that_nobody_saw_end_waits_for_the_person() {
     let r = fx.commit(&fs, false).await.unwrap();
     assert!(waits(r).is_empty());
     assert_eq!(fx.has("/a.txt").await.unwrap(), b"next one");
+}
+
+/// The regular check and the preview of an upload can ask at the same time. macOS is asked for one
+/// after the other, and neither may take "somebody else is asking" for "macOS does not know".
+#[tokio::test(flavor = "multi_thread")]
+async fn two_that_ask_at_the_same_time_both_get_an_answer() {
+    let mut fx = Fx::new(&[("/a.txt", b"fourteen bytes")]).await;
+    let fs = fx.open().await;
+    let id = write(&fs, "/", "a.txt", b"part one").await;
+    fs.settle_all().unwrap();
+    fs.st.lock().unwrap().ov.pretend_quiet();
+    let (busy, asked) = (AtomicBool::new(false), Arc::new(AtomicUsize::new(0)));
+    let (begun, begins) = std::sync::mpsc::channel();
+    let count = asked.clone();
+    fs.ask_about_writers(Arc::new(move || {
+        if busy.swap(true, Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::TimedOut.into()); // as the real one does
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        begun.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        busy.store(false, Ordering::SeqCst);
+        Ok(HashMap::from([(id, "Pages".to_string())]))
+    }));
+    let open = format!("Pages {WAITS_OPEN}");
+    for preview_first in [false, true] {
+        asked.store(0, Ordering::SeqCst);
+        let ask = |a_preview: bool| {
+            let fs = fs.clone();
+            std::thread::spawn(move || match a_preview {
+                true => preview_for(&fs, true).unwrap().waiting,
+                false => fs.note_closed().map(|()| Vec::new()).unwrap(),
+            })
+        };
+        let first = ask(preview_first);
+        begins.recv().unwrap();
+        let second = ask(!preview_first);
+        let (a, b) = (first.join().unwrap(), second.join().unwrap());
+        let seen: Vec<String> = a.into_iter().chain(b).map(|w| w.reason).collect();
+        assert_eq!(
+            seen,
+            [open.as_str()],
+            "the preview came first: {preview_first}"
+        );
+        // Each has asked for itself: an answer from before its question is too old.
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(fs.st.lock().unwrap().open_in.len(), 1);
+        while begins.try_recv().is_ok() {}
+    }
 }
 
 // ------------------------------------------------- A2: what a deleted folder would take along

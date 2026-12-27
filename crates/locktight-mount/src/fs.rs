@@ -1718,6 +1718,17 @@ struct Looking {
 /// before it asks again, and data that is lost must be an error then.
 const NO_NEWER_LIST: Duration = Duration::from_secs(60);
 
+/// Do something that waits for macOS or for the disk. On a thread that also answers Finder it could
+/// keep the whole folder waiting: tokio may have left every connection to that very thread. So
+/// another one takes them over first.
+fn aside<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(), // the vault's own thread, or no runtime at all
+    }
+}
+
 pub struct MountFs {
     pub st: Mutex<State>,
     pub store: Arc<Store>,
@@ -1747,6 +1758,8 @@ pub struct MountFs {
     pretend_free: AtomicU64,
     /// Which files are open for writing, if anything can say.
     writers: Mutex<Option<Probe>>,
+    /// Held by whoever asks that. Taken before every other lock.
+    asking: Mutex<()>,
     /// Bringing the offline files up to date: the number of the newest call, and who does it now.
     offline_calls: AtomicU64,
     offline: tokio::sync::Mutex<()>,
@@ -1761,6 +1774,7 @@ impl MountFs {
         MountFs {
             data_dir,
             writers: Mutex::new(None),
+            asking: Mutex::new(()),
             writes: RwLock::new(()),
             st: Mutex::new(st),
             store,
@@ -2939,6 +2953,10 @@ impl MountFs {
         if versions.is_empty() {
             return Ok(());
         }
+        aside(|| self.settle_versions(versions))
+    }
+
+    fn settle_versions(&self, versions: Vec<(u64, u64)>) -> Result<()> {
         let mut done = Vec::with_capacity(versions.len());
         let mut failed = None;
         for (key, version) in versions {
@@ -2994,6 +3012,15 @@ impl MountFs {
     /// Settle files that nothing has open for writing any more, and note that they are finished.
     /// When macOS cannot say, or the volume is not there, everything stays as it is.
     pub fn note_closed(&self) -> Result<()> {
+        aside(|| {
+            // The regular check and a preview can come at the same time. One waits for the other,
+            // and then asks for itself: the other answer may be from before a file was opened.
+            let _one = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+            self.ask_what_is_open()
+        })
+    }
+
+    fn ask_what_is_open(&self) -> Result<()> {
         let written = self.st.lock().unwrap().ov.unfinished_here();
         let probe = self.writers.lock().unwrap().clone();
         let Some(probe) = probe.filter(|_| !written.is_empty()) else {
