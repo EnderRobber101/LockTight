@@ -1,4 +1,4 @@
-# LockTight
+<h1><img src="site/icon.png" alt="LockTight icon" width="40" align="absmiddle"> LockTight</h1>
 
 Experimental post-quantum encrypted storage and backup on your own Google Drive, for macOS.
 
