@@ -1,87 +1,91 @@
 # LockTight
 
-Experimental post-quantum encrypted storage and backup on your own Google Drive, for macOS.
+I built LockTight as an experimental post-quantum encrypted storage and backup tool for macOS that
+uses your own Google Drive (or a local folder) as storage.
 
-LockTight encrypts file contents, filenames, and folder structure locally before anything leaves
-your Mac. Data is packed into fixed-size 256 MiB blobs with random names so Google Drive does not
-see the names, sizes, or count of your files ([what still leaks](docs/DESIGN.md#what-still-leaks)).
-Key wrapping uses hybrid **ML-KEM-1024 + X25519**, catalog snapshots are signed with hybrid
-**ML-DSA-87 + Ed25519**, and bulk data is encrypted with **AES-256-GCM**.
+Everything—file contents, filenames, and folder structure—is encrypted locally on your Mac before
+anything gets uploaded. Files are packed into fixed 256 MiB blobs with random names so Google Drive
+doesn't see what your files are named, how big they are, or how many you have
+([what still leaks](docs/DESIGN.md#what-still-leaks)). Under the hood it uses hybrid
+**ML-KEM-1024 + X25519** for key wrapping, hybrid **ML-DSA-87 + Ed25519** to sign the file list,
+and **AES-256-GCM** for bulk encryption.
 
 > [!WARNING]
 > **Experimental project — use at your own risk. Data loss is possible.**
 >
-> LockTight is an experimental beta. Its custom container format, hybrid composition, parity code,
-> and post-quantum Rust libraries have **not** received an independent third-party security or
-> cryptography audit. **Do not store the only copy of anything important in LockTight.** Always keep
-> separate backups of irreplaceable data.
+> LockTight is still an experimental beta. The custom blob format, hybrid key setup, parity code,
+> and post-quantum Rust libraries have **not** had an independent security or cryptography audit
+> yet. **Please don't keep the only copy of anything important in LockTight.** Always keep a
+> separate backup of data you can't afford to lose.
 
 ## AI Usage Disclosure
 
-This project was built through close human-led engineering paired with an **LLM** (large language
-model)—**it was not simply "vibe coded"**:
-- **Thorough human planning and direction** drove the entire project: a human planned the
-  architecture, threat model, cryptographic choices, storage layout, failure-handling requirements,
-  and design trade-offs up front, directed each phase, and tested the app on a real Mac and real
-  Google Drive.
-- An LLM wrote the Rust engine, SwiftUI Mac app, test suites, and documentation against that plan.
-- The codebase has gone through multiple iterative code reviews, fuzz/chaos runs, power-loss tests,
-  and an internal security review, which uncovered and fixed many bugs—including data-loss bugs.
-- Because implementation and reviews were heavily AI-assisted and no independent external audit has
-  been performed, treat this strictly as experimental software. See
-  [docs/DESIGN.md](docs/DESIGN.md#19-fixes-from-the-developer-review-and-the-security-audit) and
-  [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) for full details.
+I want to be upfront about how this was built: I used an **LLM** heavily to write the Rust engine,
+the SwiftUI Mac app, the tests, and the docs.
+
+That said, **this was not simply "vibe coded."** I spent a lot of time planning the whole thing out
+up front—the architecture, threat model, crypto design, storage layout, failure modes, and
+trade-offs—and I directed every stage, reviewed changes, and tested it myself on a real Mac and
+real Google Drive. It has also gone through several rounds of reviews, chaos/fuzz testing,
+power-loss testing, and an internal security check that caught and fixed a lot of bugs (including
+real data-loss bugs).
+
+Still, because an LLM wrote most of the code and no independent outside expert has audited it yet,
+please treat this as an experimental project. You can read the full details in
+[docs/DESIGN.md](docs/DESIGN.md#19-fixes-from-the-developer-review-and-the-security-audit) and
+[docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md).
 
 ## Features
 
-- **Post-quantum hybrid encryption:** AES-256-GCM 64 KiB frame encryption, hybrid ML-KEM-1024 +
-  X25519 key wrapping, hybrid ML-DSA-87 + Ed25519 catalog signatures, Argon2id passphrase locking,
-  and a 24-word BIP-39 recovery kit.
-- **Metadata hiding:** Files are packed into uniform 256 MiB blobs with keyed random filenames so
-  Google Drive cannot see file names, directory trees, or individual file sizes.
-- **Bring-your-own Google OAuth (`drive.file` scope):** Connects directly from your Mac to your own
-  Google Cloud project with no intermediary server, accessing only files LockTight itself creates
-  (also supports local disk/folder backends).
-- **Native Finder mount:** Exposes unlocked vaults at `~/LockTight` via a hardened, loopback-only
-  (`127.0.0.1`) NFSv3 server with RAM/SSD caching and optional virtual browsing of `.zip` archives.
-- **Pre-Flight Diff & scheduled uploads:** Local Finder edits stay staged until uploaded manually
-  or on a configurable schedule, with bulk-delete safeguards, open-file detection, metered-network
-  pausing, and resumable/pausable uploads.
-- **Reed–Solomon parity & integrity repair:** Configurable parity (default `40+2`, ~5% overhead) to
-  detect and rebuild missing or corrupted blobs, plus resumable Full Checks and catalog recovery.
-- **macOS menu bar app:** Touch ID quick unlock (Apple Secure Enclave), auto-lock on idle or sleep,
-  offline pinned files, soft-delete trash with restore, Clean Up (`gc`/`defrag`), "What Google
-  Sees" inspector, and local-only privacy-stripped Problem Reports.
-- **Encrypted folder backups:** Independent scheduled backups of chosen Mac folders with a separate
-  offline key file (write-only from the Mac; key file required to restore).
+- **Post-quantum hybrid encryption:** AES-256-GCM in 64 KiB frames, hybrid ML-KEM-1024 + X25519 key
+  wrapping, hybrid ML-DSA-87 + Ed25519 catalog signatures, Argon2id local passphrase wrapping, and
+  a 24-word BIP-39 recovery kit.
+- **Metadata hiding:** Files are packed into uniform 256 MiB blobs with random keyed names, hiding
+  filenames, folder trees, and individual file sizes from Google Drive.
+- **Your own Google OAuth client (`drive.file` scope):** Connects straight from your Mac to your
+  own free Google Cloud project with no middleman server, and can only see files LockTight itself
+  created (also works with a local disk or folder instead of Drive).
+- **Native Finder folder:** Mounts your unlocked vault at `~/LockTight` through a locked-down,
+  loopback-only (`127.0.0.1`) NFSv3 server with RAM/SSD caching and optional virtual `.zip` folder
+  browsing.
+- **Pre-Flight Diff & scheduled uploads:** Edits in Finder stay staged locally until you upload
+  them (or on a schedule you pick), with bulk-delete protection, open-file detection, pauses on
+  hotspots/Low Data Mode, and resumable/pausable uploads.
+- **Reed–Solomon parity & repair:** Configurable parity (default `40+2`, ~5% extra space) to catch
+  and rebuild missing or corrupted blobs, plus resumable Full Checks and catalog recovery.
+- **macOS menu bar app:** Touch ID quick unlock (via Apple's Secure Enclave), auto-lock on idle or
+  sleep, offline pinned files, Recently Deleted restore, Clean Up (`gc`/`defrag`), a "What Google
+  Sees" view, and local-only Problem Reports stripped of file and account names.
+- **Encrypted folder backups:** Separate scheduled backups of chosen Mac folders using an offline
+  key file (the Mac can write backups, but you need the key file to restore).
 
 Requires **macOS 14 or later on Apple silicon** (M1+).
 
 ## Quick Start
 
-1. **Install or build:** Follow [docs/SETUP.md](docs/SETUP.md) for the full user setup guide, or
-   build from source on macOS:
+1. **Install or build:** Follow [docs/SETUP.md](docs/SETUP.md) for the full walkthrough, or build
+   it yourself on a Mac:
    ```bash
    scripts/build-app.sh          # builds build/LockTight.app
    open build/LockTight.app
    ```
-2. **Connect Google Drive:** Create your own free personal Google Cloud OAuth Desktop client
+2. **Connect Google Drive:** Set up your own free personal Google Cloud Desktop OAuth client
    ([docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md)).
-3. **Create a vault:** Write down your 24-word recovery kit and start adding files via Finder, the
-   menu bar app, or the CLI ([docs/USAGE.md](docs/USAGE.md)).
+3. **Create a vault:** Write down your 24-word recovery kit, unlock your vault, and use it in
+   Finder, the menu bar app, or the CLI ([docs/USAGE.md](docs/USAGE.md)).
 
 ## Documentation
 
-| Document | Contents |
+| Document | What's in it |
 |---|---|
-| [docs/SETUP.md](docs/SETUP.md) | First-time installation, Google Drive connection, vault setup, adding a second Mac, updating, and FAQ |
-| [docs/USAGE.md](docs/USAGE.md) | Building from source, Mac app walkthrough, full CLI & Finder mount reference, backups, and local storage layout |
-| [docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md) | Manual Google Cloud OAuth client setup and troubleshooting |
-| [docs/TESTING.md](docs/TESTING.md) | Automated Rust/Swift test suites, chaos/scale tests, mount smoke tests, and live Google Drive tests |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, module breakdown, and test suite overview |
-| [docs/DESIGN.md](docs/DESIGN.md) | Threat model, cryptography specification, file formats, audit findings, and known limitations |
-| [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) | Focused guide for independent cryptographic reviewers |
-| [docs/RELEASE.md](docs/RELEASE.md) | Release checklist and current verification status |
+| [docs/SETUP.md](docs/SETUP.md) | First-time install, Google Drive setup, creating a vault, adding a second Mac, updating, and FAQ |
+| [docs/USAGE.md](docs/USAGE.md) | Building from source, Mac app guide, full CLI & Finder mount reference, backups, and local storage layout |
+| [docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md) | Manual Google Cloud OAuth setup and troubleshooting |
+| [docs/TESTING.md](docs/TESTING.md) | Rust/Swift test suites, chaos/scale tests, Finder mount smoke tests, and live Google Drive tests |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, module breakdown, and what the tests cover |
+| [docs/DESIGN.md](docs/DESIGN.md) | Threat model, cryptography spec, file formats, review findings, and known limitations |
+| [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) | Starting point for anyone reviewing the cryptography |
+| [docs/RELEASE.md](docs/RELEASE.md) | Release checklist and what still needs live verification |
 
 ## Repository Layout
 
@@ -97,26 +101,26 @@ docs/                   Setup, usage, testing, architecture, design, and crypto 
 
 ## Planned / TODOs
 
-- Independent third-party cryptography and security audit of the container format, hybrid key
-  combiner, parity logic, and local NFS mount.
-- Evaluate migrating post-quantum primitives (`ml-kem` / `ml-dsa`) to an audited/FIPS-validated
-  cryptography backend (such as `aws-lc-rs`) while preserving recovery-kit compatibility.
-- Sign and notarize macOS release builds with an Apple Developer ID (eliminating ad-hoc Gatekeeper
-  and Keychain re-approval prompts across updates).
-- Add macOS CI workflows running `cargo test --workspace --locked`, `cargo clippy`, `swift test`,
-  and Rust 1.89 minimum-version checks.
-- Complete live Google Drive verification for remaining edge cases (multi-Mac vaults, full 40+2
-  parity groups, live damage/repair tests on a dedicated test account, enrolled Touch ID
-  biometrics, and extended sleep/outage recovery).
-- Build and publish signed Build 2+ DMG installers cleanly from tagged commits (and optional Intel
-  `x86_64` universal binary support if needed).
+- Get an independent third-party cryptography and security review of the container format, hybrid
+  key combiner, parity code, and local NFS mount.
+- Look into moving the post-quantum primitives (`ml-kem` / `ml-dsa`) to an audited/FIPS-validated
+  library (like `aws-lc-rs`) without breaking existing recovery kits.
+- Sign and notarize macOS builds with an Apple Developer ID so macOS stops showing ad-hoc
+  Gatekeeper and Keychain prompts after updates.
+- Add macOS GitHub Actions CI for `cargo test --workspace --locked`, `cargo clippy`, `swift test`,
+  and Rust 1.89 compatibility checks.
+- Finish live Google Drive testing for the remaining edge cases (multiple Macs on one vault, full
+  40+2 parity groups, live damage/repair on a dedicated test account, real Touch ID testing, and
+  long sleep/outage runs).
+- Publish signed Build 2+ DMG installers built cleanly from tagged commits (and optional Intel
+  `x86_64` universal builds if there's interest).
 
 ## License
 
 LockTight is licensed under the [Apache License 2.0 with the Commons Clause](LICENSE):
-- **Allowed:** Using, modifying, and sharing the software for personal or internal work use.
-- **Not allowed:** Selling the software or offering a paid product/service whose value derives
-  substantially from LockTight.
+- **Allowed:** Using, modifying, and sharing it for personal or internal work use.
+- **Not allowed:** Selling it, or offering a paid product/service whose value comes mostly from
+  LockTight.
 
-Because of the Commons Clause restriction, LockTight is **source available**, not OSI open source.
-`vendor/nfsserve` retains its own [BSD 3-Clause license](vendor/nfsserve/LICENSE).
+Because of the Commons Clause, LockTight is **source available** rather than OSI open source.
+`vendor/nfsserve` keeps its own [BSD 3-Clause license](vendor/nfsserve/LICENSE).
