@@ -35,27 +35,31 @@ please treat this as an experimental project. You can read the full details in
 
 ## Features
 
-- **Post-quantum hybrid encryption:** AES-256-GCM in 64 KiB frames, hybrid ML-KEM-1024 + X25519 key
-  wrapping, hybrid ML-DSA-87 + Ed25519 catalog signatures, Argon2id local passphrase wrapping, and
-  a 24-word BIP-39 recovery kit.
-- **Metadata hiding:** Files are packed into uniform 256 MiB blobs with random keyed names, hiding
-  filenames, folder trees, and individual file sizes from Google Drive.
-- **Your own Google OAuth client (`drive.file` scope):** Connects straight from your Mac to your
-  own free Google Cloud project with no middleman server, and can only see files LockTight itself
-  created (also works with a local disk or folder instead of Drive).
-- **Native Finder folder:** Mounts your unlocked vault at `~/LockTight` through a locked-down,
+- [x] **Post-quantum hybrid encryption:** AES-256-GCM in 64 KiB frames, hybrid ML-KEM-1024 + X25519
+  key wrapping, hybrid ML-DSA-87 + Ed25519 catalog signatures, Argon2id local passphrase wrapping,
+  and a 24-word BIP-39 recovery kit.
+- [x] **Tamper detection & rollback protection:** Authenticated AES-256-GCM frames, SHA-512 file
+  verification on read/restore, hybrid-signed catalogs with a local rollback high-water mark, and
+  resumable Full Checks that catch modified, missing, or swapped objects without returning bad data.
+- [x] **Reed–Solomon parity & repair:** Configurable parity (default `40+2`, ~5% extra space) to
+  rebuild missing or corrupted blobs and parity objects, plus catalog recovery from this Mac's
+  verified copy.
+- [x] **Encrypted folder backups:** Separate scheduled backups of chosen Mac folders using an
+  offline key file (the Mac can write backups, while restoring always requires the key file).
+- [x] **Metadata hiding:** Files are packed into uniform 256 MiB blobs with random keyed names,
+  hiding filenames, folder trees, and individual file sizes from Google Drive.
+- [x] **Your own Google OAuth client (`drive.file` scope):** Connects straight from your Mac to
+  your own free Google Cloud project with no middleman server, and can only see files LockTight
+  itself created (also works with a local disk or folder instead of Drive).
+- [x] **Native Finder folder:** Mounts your unlocked vault at `~/LockTight` through a locked-down,
   loopback-only (`127.0.0.1`) NFSv3 server with RAM/SSD caching and optional virtual `.zip` folder
   browsing.
-- **Pre-Flight Diff & scheduled uploads:** Edits in Finder stay staged locally until you upload
+- [x] **Pre-Flight Diff & scheduled uploads:** Edits in Finder stay staged locally until you upload
   them (or on a schedule you pick), with bulk-delete protection, open-file detection, pauses on
   hotspots/Low Data Mode, and resumable/pausable uploads.
-- **Reed–Solomon parity & repair:** Configurable parity (default `40+2`, ~5% extra space) to catch
-  and rebuild missing or corrupted blobs, plus resumable Full Checks and catalog recovery.
-- **macOS menu bar app:** Touch ID quick unlock (via Apple's Secure Enclave), auto-lock on idle or
-  sleep, offline pinned files, Recently Deleted restore, Clean Up (`gc`/`defrag`), a "What Google
-  Sees" view, and local-only Problem Reports stripped of file and account names.
-- **Encrypted folder backups:** Separate scheduled backups of chosen Mac folders using an offline
-  key file (the Mac can write backups, but you need the key file to restore).
+- [x] **macOS menu bar app:** Touch ID quick unlock (via Apple's Secure Enclave), auto-lock on idle
+  or sleep, offline pinned files, Recently Deleted restore, Clean Up (`gc`/`defrag`), a "What
+  Google Sees" view, and local-only Problem Reports stripped of file and account names.
 
 Requires **macOS 14 or later on Apple silicon** (M1+).
 
@@ -99,18 +103,18 @@ docs/                   Setup, usage, testing, architecture, design, and crypto 
 
 ## Planned / TODOs
 
-- Get an independent third-party cryptography and security review of the container format, hybrid
-  key combiner, parity code, and local NFS mount.
-- Look into moving the post-quantum primitives (`ml-kem` / `ml-dsa`) to an audited/FIPS-validated
-  library (like `aws-lc-rs`) without breaking existing recovery kits.
-- Sign and notarize macOS builds with an Apple Developer ID so macOS stops showing ad-hoc
+- [ ] Get an independent third-party cryptography and security review of the container format,
+  hybrid key combiner, parity code, and local NFS mount.
+- [ ] Look into moving the post-quantum primitives (`ml-kem` / `ml-dsa`) to an
+  audited/FIPS-validated library (like `aws-lc-rs`) without breaking existing recovery kits.
+- [ ] Sign and notarize macOS builds with an Apple Developer ID so macOS stops showing ad-hoc
   Gatekeeper and Keychain prompts after updates.
-- Add macOS GitHub Actions CI for `cargo test --workspace --locked`, `cargo clippy`, `swift test`,
-  and Rust 1.89 compatibility checks.
-- Finish live Google Drive testing for the remaining edge cases (multiple Macs on one vault, full
-  40+2 parity groups, live damage/repair on a dedicated test account, real Touch ID testing, and
-  long sleep/outage runs).
-- Publish signed Build 2+ DMG installers built cleanly from tagged commits (and optional Intel
+- [ ] Add macOS GitHub Actions CI for `cargo test --workspace --locked`, `cargo clippy`, `swift
+  test`, and Rust 1.89 compatibility checks.
+- [ ] Finish live Google Drive testing for the remaining edge cases (multiple Macs on one vault,
+  full 40+2 parity groups, live damage/repair on a dedicated test account, real Touch ID testing,
+  and long sleep/outage runs).
+- [ ] Publish signed Build 2+ DMG installers built cleanly from tagged commits (and optional Intel
   `x86_64` universal builds if there's interest).
 
 ## License
