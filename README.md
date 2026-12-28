@@ -28,17 +28,28 @@ This project was built extensively with an **LLM** (large language model):
   [docs/DESIGN.md](docs/DESIGN.md#19-fixes-from-the-developer-review-and-the-security-audit) and
   [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) for full details.
 
-## Overview
+## Features
 
-- **Client-side encrypted storage** on your own Google Drive (via your own Google Cloud OAuth
-  client with least-privilege `drive.file` scope) or a local folder, with Reed–Solomon parity
-  (default `40+2`) and integrity checks/repair.
-- **Finder integration:** Mounts your unlocked vault at `~/LockTight` over a local loopback-only
-  NFSv3 server. Local edits stay staged on your Mac until uploaded manually or on a schedule.
-- **macOS menu bar app:** Touch ID quick unlock (Apple Secure Enclave), automatic locking, offline
-  pinned files, storage overview, and "What Google Sees" inspection.
-- **Encrypted folder backups:** Independent encrypted backups of selected Mac folders with their own
-  separate key file.
+- **Post-quantum hybrid encryption:** AES-256-GCM 64 KiB frame encryption, hybrid ML-KEM-1024 +
+  X25519 key wrapping, hybrid ML-DSA-87 + Ed25519 catalog signatures, Argon2id passphrase locking,
+  and a 24-word BIP-39 recovery kit.
+- **Metadata hiding:** Files are packed into uniform 256 MiB blobs with keyed random filenames so
+  Google Drive cannot see file names, directory trees, or individual file sizes.
+- **Bring-your-own Google OAuth (`drive.file` scope):** Connects directly from your Mac to your own
+  Google Cloud project with no intermediary server, accessing only files LockTight itself creates
+  (also supports local disk/folder backends).
+- **Native Finder mount:** Exposes unlocked vaults at `~/LockTight` via a hardened, loopback-only
+  (`127.0.0.1`) NFSv3 server with RAM/SSD caching and optional virtual browsing of `.zip` archives.
+- **Pre-Flight Diff & scheduled uploads:** Local Finder edits stay staged until uploaded manually
+  or on a configurable schedule, with bulk-delete safeguards, open-file detection, metered-network
+  pausing, and resumable/pausable uploads.
+- **Reed–Solomon parity & integrity repair:** Configurable parity (default `40+2`, ~5% overhead) to
+  detect and rebuild missing or corrupted blobs, plus resumable Full Checks and catalog recovery.
+- **macOS menu bar app:** Touch ID quick unlock (Apple Secure Enclave), auto-lock on idle or sleep,
+  offline pinned files, soft-delete trash with restore, Clean Up (`gc`/`defrag`), "What Google
+  Sees" inspector, and local-only privacy-stripped Problem Reports.
+- **Encrypted folder backups:** Independent scheduled backups of chosen Mac folders with a separate
+  offline key file (write-only from the Mac; key file required to restore).
 
 Requires **macOS 14 or later on Apple silicon** (M1+).
 
@@ -79,6 +90,22 @@ vendor/nfsserve         Vendored NFSv3 server library (BSD-3-Clause) with LockTi
 scripts/                App/DMG build scripts and automated/live test harnesses
 docs/                   Setup, usage, testing, architecture, design, and crypto review docs
 ```
+
+## Planned / TODOs
+
+- Independent third-party cryptography and security audit of the container format, hybrid key
+  combiner, parity logic, and local NFS mount.
+- Evaluate migrating post-quantum primitives (`ml-kem` / `ml-dsa`) to an audited/FIPS-validated
+  cryptography backend (such as `aws-lc-rs`) while preserving recovery-kit compatibility.
+- Sign and notarize macOS release builds with an Apple Developer ID (eliminating ad-hoc Gatekeeper
+  and Keychain re-approval prompts across updates).
+- Add macOS CI workflows running `cargo test --workspace --locked`, `cargo clippy`, `swift test`,
+  and Rust 1.89 minimum-version checks.
+- Complete live Google Drive verification for remaining edge cases (multi-Mac vaults, full 40+2
+  parity groups, live damage/repair tests on a dedicated test account, enrolled Touch ID
+  biometrics, and extended sleep/outage recovery).
+- Build and publish signed Build 2+ DMG installers cleanly from tagged commits (and optional Intel
+  `x86_64` universal binary support if needed).
 
 ## License
 
