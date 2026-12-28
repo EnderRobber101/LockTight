@@ -1,22 +1,20 @@
 # LockTight
 
-I built LockTight as an experimental post-quantum encrypted storage and backup tool for macOS that
-uses your own Google Drive (or a local folder) as storage.
+Experimental post-quantum encrypted storage and backup on your own Google Drive, for macOS.
 
-Everything—file contents, filenames, and folder structure—is encrypted locally on your Mac before
-anything gets uploaded. Files are packed into fixed 256 MiB blobs with random names so Google Drive
-doesn't see what your files are named, how big they are, or how many you have
-([what still leaks](docs/DESIGN.md#what-still-leaks)). Under the hood it uses hybrid
-**ML-KEM-1024 + X25519** for key wrapping, hybrid **ML-DSA-87 + Ed25519** to sign the file list,
-and **AES-256-GCM** for bulk encryption.
+LockTight encrypts file contents, filenames, and folder structure locally before anything leaves
+your Mac. Data is packed into fixed-size 256 MiB blobs with random names so Google Drive does not
+see the names, sizes, or count of your files ([what still leaks](docs/DESIGN.md#what-still-leaks)).
+Key wrapping uses hybrid **ML-KEM-1024 + X25519**, catalog snapshots are signed with hybrid
+**ML-DSA-87 + Ed25519**, and bulk data is encrypted with **AES-256-GCM**.
 
 > [!WARNING]
 > **Experimental project — use at your own risk. Data loss is possible.**
 >
-> LockTight is still an experimental beta. The custom blob format, hybrid key setup, parity code,
-> and post-quantum Rust libraries have **not** had an independent security or cryptography audit
-> yet. **Please don't keep the only copy of anything important in LockTight.** Always keep a
-> separate backup of data you can't afford to lose.
+> LockTight is an experimental beta. Its custom container format, hybrid composition, parity code,
+> and post-quantum Rust libraries have **not** received an independent third-party security or
+> cryptography audit. **Do not store the only copy of anything important in LockTight.** Always keep
+> separate backups of irreplaceable data.
 
 ## AI Usage Disclosure
 
