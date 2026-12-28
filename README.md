@@ -18,13 +18,17 @@ Key wrapping uses hybrid **ML-KEM-1024 + X25519**, catalog snapshots are signed 
 
 ## AI Usage Disclosure
 
-This project was built extensively with an **LLM** (large language model):
-- An LLM wrote the Rust engine, SwiftUI Mac app, test suites, and documentation under human
-  direction, design decisions, and testing on a real Mac and Google Drive.
+This project was built through close human-led engineering paired with an **LLM** (large language
+model)—**it was not simply "vibe coded"**:
+- **Thorough human planning and direction** drove the entire project: a human planned the
+  architecture, threat model, cryptographic choices, storage layout, failure-handling requirements,
+  and design trade-offs up front, directed each phase, and tested the app on a real Mac and real
+  Google Drive.
+- An LLM wrote the Rust engine, SwiftUI Mac app, test suites, and documentation against that plan.
 - The codebase has gone through multiple iterative code reviews, fuzz/chaos runs, power-loss tests,
   and an internal security review, which uncovered and fixed many bugs—including data-loss bugs.
-- Because the code and security review were largely AI-assisted and no independent external audit
-  has been performed, treat this strictly as experimental software. See
+- Because implementation and reviews were heavily AI-assisted and no independent external audit has
+  been performed, treat this strictly as experimental software. See
   [docs/DESIGN.md](docs/DESIGN.md#19-fixes-from-the-developer-review-and-the-security-audit) and
   [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) for full details.
 
