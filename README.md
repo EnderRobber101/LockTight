@@ -63,6 +63,11 @@ please treat this as an experimental project. You can read the full details in
 
 Requires **macOS 14 or later on Apple silicon** (M1+).
 
+> [!IMPORTANT]
+> Before installing or connecting LockTight to your Google Drive, please read the
+> [Terms of Service](https://enderrobber101.github.io/LockTight/terms/) and
+> [Privacy Policy](https://enderrobber101.github.io/LockTight/privacy/).
+
 ## Quick Start
 
 1. **Install or build:** Follow [docs/SETUP.md](docs/SETUP.md) for the full walkthrough, or build
