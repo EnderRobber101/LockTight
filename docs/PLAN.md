@@ -751,3 +751,6 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
   and a download.
 - **2026-12-26:** version 1.0.0, build 1. The owner named this state v1, before starting to use LockTight every day. It is still
   a beta: the outside review of the encryption is open.
+- **2026-12-27:** improvements after version 1, asked for by the owner (DESIGN.md §14 and §19). The automatic lock waits for copies and
+  downloads, and gives notice before. What is kept offline is remembered at once. LockTight offers to open at login, shows Korean
+  names in old zip files, and can save a problem report without names.

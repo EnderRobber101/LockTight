@@ -125,6 +125,7 @@ struct SetupView: View {
     var driveStep: some View {
         Page(title: "Connect Google Drive",
              subtitle: "LockTight stores only encrypted blobs, in one folder (My Drive/LockTight). It can see only the files it created.") {
+            MisplacedCard()
             if signIn != nil {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -201,6 +202,7 @@ struct SetupView: View {
         Page(title: model.addingVault ? "Add Another Vault" : "Set Up This Mac",
              subtitle: backend == "drive" ? "Google Drive is connected." : "Using the folder \(backend.dropFirst(6)).",
              showsSignIn: backend == "drive") {
+            MisplacedCard()
             HStack(alignment: .top, spacing: 16) {
                 choice("Create a New Vault", "plus.circle",
                        "Start fresh. You'll get a 24-word recovery kit to print or write down.") { step = .create }
@@ -288,7 +290,7 @@ struct SetupView: View {
         Page(title: forgotten == nil ? "Recover with Your Recovery Kit" : "Set a New Passphrase",
              subtitle: forgotten.map {
                  "Type or paste the 24 words of the recovery kit for “\($0.title)”. Your files stay as they are, and so do Finder changes that were not uploaded yet."
-             } ?? "Type or paste your 24 words. LockTight finds your vault on Drive from the words alone.",
+             } ?? "Type or paste your 24 words. LockTight finds your vault from the words alone.",
              showsSignIn: backend == "drive") {
             TextEditor(text: $wordsText)
                 .font(.body.monospaced())

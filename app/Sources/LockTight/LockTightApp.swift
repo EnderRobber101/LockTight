@@ -50,12 +50,15 @@ struct MenuBarIcon: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(systemName: model.menuSymbol)
-            .onChange(of: model.windowRequests, initial: true) { _, n in
-                guard n > 0 else { return }
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "main")
-            }
+        HStack(spacing: 4) {
+            Image(systemName: model.menuSymbol)
+            if let t = model.menuText { Text(t) }
+        }
+        .onChange(of: model.windowRequests, initial: true) { _, n in
+            guard n > 0 else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: "main")
+        }
     }
 }
 
@@ -69,6 +72,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dock = ProcessInfo.processInfo.environment["LOCKTIGHT_DOCK"] == "1"
         NSApp.setActivationPolicy(dock ? .regular : .accessory)
         Task { await model.start() }
+    }
+
+    /// Back from System Settings, for example.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Task { await model.checkNotifications() }
     }
 
     /// Opened again from Finder or Launchpad while it runs.
@@ -89,6 +97,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             a.addButton(withTitle: "Quit")
             NSApp.activate(ignoringOtherApps: true)
             if a.runModal() == .alertFirstButtonReturn { return .terminateCancel }
+        } else if model.quitWouldCutOffCopy, !macIsShuttingDown {
+            let a = NSAlert()
+            a.messageText = "Quit while files are being copied?"
+            a.informativeText = "An app is copying files in the LockTight folder. Quitting locks LockTight, and the copy stops in the middle."
+            a.addButton(withTitle: "Keep Running")
+            a.addButton(withTitle: "Quit")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { return .terminateCancel }
         }
         // Lock (unmount) first, then quit.
         Task {
@@ -96,5 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// Logging out, restarting or shutting down ends the copy anyway.
+    private var macIsShuttingDown: Bool {
+        NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: kAEQuitReason) != nil
     }
 }

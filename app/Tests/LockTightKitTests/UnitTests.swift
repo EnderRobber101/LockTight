@@ -446,16 +446,64 @@ final class PolicyTests: XCTestCase {
 
     func testAutoLockRunsFromUnlockAndWaitsForJobs() {
         let p = AutoLockPolicy(minutes: 15)
-        XCTAssertFalse(p.shouldLock(openFor: 14 * 60, jobRunning: false))
-        XCTAssertTrue(p.shouldLock(openFor: 15 * 60, jobRunning: false))
-        XCTAssertFalse(p.shouldLock(openFor: 16 * 60, jobRunning: true), "a running upload postpones the lock")
-        XCTAssertFalse(AutoLockPolicy(minutes: nil).shouldLock(openFor: 1e9, jobRunning: false))
+        func step(_ minutes: Double, job: Bool = false, _ use: FolderUse? = nil) -> AutoLockPolicy.Step {
+            p.step(openFor: minutes * 60, jobRunning: job, use: use)
+        }
+        XCTAssertEqual(step(9), .open)
+        XCTAssertEqual(step(10), .soon, "the person is told five minutes before")
+        XCTAssertEqual(step(14.9), .soon)
+        XCTAssertEqual(step(15), .lock)
+        XCTAssertEqual(step(16, job: true), .wait(.job), "a running upload postpones the lock")
+        XCTAssertEqual(step(60 * 60, job: true), .wait(.job), "however long it takes")
+        XCTAssertEqual(AutoLockPolicy(minutes: nil).step(openFor: 1e9, jobRunning: false, use: nil), .open)
         // It does not go by the date, which somebody can change while the vault is open.
         let w = Stopwatch()
         usleep(20_000)
         XCTAssertGreaterThanOrEqual(w.elapsed, 0.02)
         XCTAssertLessThan(w.elapsed, 60)
         XCTAssertEqual(AutoLockPolicy.label(240), "4 hours")
+        XCTAssertEqual([15, 60, 240].map { AutoLockPolicy(minutes: $0).another },
+                       ["for another 15 minutes", "for another hour", "for another 4 hours"])
+    }
+
+    /// A copy in the LockTight folder is not cut off by the timer. What only looks like one does
+    /// not keep the vault open for good.
+    func testAutoLockWaitsForCopies() throws {
+        let p = AutoLockPolicy(minutes: 60)
+        func step(_ hours: Double, _ use: FolderUse?) -> AutoLockPolicy.Step {
+            p.step(openFor: hours * 3600, jobRunning: false, use: use)
+        }
+        XCTAssertEqual(step(1, FolderUse(writtenAgo: 3)), .wait(.copy))
+        XCTAssertEqual(step(1, FolderUse(readAgo: 59, writtenAgo: 4000)), .wait(.copy))
+        XCTAssertEqual(step(1, FolderUse(readAgo: 60, writtenAgo: 60)), .lock)
+        XCTAssertEqual(step(1, FolderUse()), .lock)
+        XCTAssertEqual(step(12.9, FolderUse(readAgo: 0)), .wait(.copy))
+        XCTAssertEqual(step(13, FolderUse(readAgo: 0)), .lock)
+        XCTAssertEqual(step(0.95, FolderUse(readAgo: 0)), .soon)
+        // Offline files: a piece can take minutes, and nothing comes without a connection.
+        XCTAssertEqual(step(1, FolderUse(offlineLeft: 9, offlineAgo: 200)), .wait(.download))
+        XCTAssertEqual(step(1, FolderUse(offlineLeft: 9, offlineAgo: 300)), .lock)
+        XCTAssertEqual(step(13, FolderUse(offlineLeft: 9, offlineAgo: 0)), .lock)
+        // By hand it is over sooner.
+        XCTAssertFalse(FolderUse(readAgo: 10).copying(within: FolderUse.quietByHand))
+        XCTAssertTrue(FolderUse(writtenAgo: 9).copying(within: FolderUse.quietByHand))
+        XCTAssertFalse(FolderUse(offlineLeft: 9, offlineAgo: 0).copying(), "it goes on after the next unlock")
+        // As the vault says it.
+        let use = try LT.decoder.decode(FolderUse.self, from: Data(#"{"read_ago":2,"offline_left":5000,"offline_ago":1}"#.utf8))
+        XCTAssertEqual(use, FolderUse(readAgo: 2, offlineLeft: 5000, offlineAgo: 1))
+
+        // Without an answer, the last one gets older. A vault that hangs is locked, whatever it did.
+        let copy = FolderUse(writtenAgo: 2), get = FolderUse(offlineLeft: 9, offlineAgo: 1)
+        XCTAssertEqual(p.step(openFor: 3700, jobRunning: false, use: copy, silentFor: 50), .wait(.copy))
+        XCTAssertEqual(p.step(openFor: 3700, jobRunning: false, use: copy, silentFor: 58), .lock)
+        XCTAssertEqual(p.step(openFor: 3700, jobRunning: false, use: get, silentFor: 298), .wait(.download))
+        XCTAssertEqual(p.step(openFor: 3700, jobRunning: false, use: get, silentFor: 299), .lock)
+        XCTAssertEqual(p.step(openFor: 3700, jobRunning: true, use: nil, silentFor: 599), .wait(.job))
+        XCTAssertEqual(p.step(openFor: 3700, jobRunning: true, use: copy, silentFor: 600), .lock)
+        XCTAssertEqual(p.step(openFor: 3500, jobRunning: true, use: copy, silentFor: 900), .soon)
+        XCTAssertFalse(copy.later(by: 8).copying(within: FolderUse.quietByHand))
+        XCTAssertEqual(copy.later(by: 0), copy)
+        XCTAssertLessThan(AwakeStopwatch().elapsed, 5)
     }
 
     func testVaultProcess() throws {
@@ -533,12 +581,51 @@ final class PolicyTests: XCTestCase {
         XCTAssertTrue(why.contains("recovery words"))
     }
 
+    func testProblemLog() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lt-problems-\(getpid())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = ProblemLog(folder: dir)
+        XCTAssertEqual(log.lines(), [])
+        ProblemLog(folder: dir.appendingPathComponent("not there")).begin("LockTight 1")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("not there").path))
+
+        let t = Date(timeIntervalSince1970: 1_798_329_600)
+        log.begin("LockTight 1.0.0 (build 1), commit a", now: t)
+        log.begin("LockTight 1.0.0 (build 1), commit a", now: t)
+        XCTAssertEqual(log.lines(), ["2026-12-27T00:00:00Z LockTight 1.0.0 (build 1), commit a"])
+        let file = dir.appendingPathComponent("problems.log")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+        // An update, and after the log was full.
+        log.begin("LockTight 1.0.0 (build 2), commit b", now: t)
+        XCTAssertEqual(log.lines().count, 2)
+        try FileManager.default.moveItem(at: file, to: dir.appendingPathComponent("problems.old"))
+        log.begin("LockTight 1.0.0 (build 2), commit b", now: t)
+        XCTAssertEqual(log.lines().count, 2)
+        log.begin("LockTight 1.0.0 (build 1), commit a", now: t)
+        XCTAssertEqual(log.lines(limit: 1), ["2026-12-27T00:00:00Z LockTight 1.0.0 (build 1), commit a"])
+        XCTAssertEqual(log.lines().count, 3)
+
+        var r = ProblemReport()
+        r.add("Version", "1")
+        r.add("Not known", nil)
+        r.add("State", "locked")
+        XCTAssertTrue(r.text(now: t).contains("Version  1\nState    locked\n"))
+        XCTAssertTrue(r.text(now: t).contains("None noted."))
+        r.problems = log.lines()
+        XCTAssertTrue(r.text(now: t).hasSuffix("commit a\n"))
+        XCTAssertEqual(crashReports(in: dir).count, 0)
+        try Data().write(to: dir.appendingPathComponent("LockTight-2026.ips"))
+        XCTAssertEqual(crashReports(in: dir).count, 1)
+        XCTAssertNotNil(crashReports(in: dir).newest)
+    }
+
     func testSleepLock() {
-        XCTAssertEqual(SleepLock.now.action(jobRunning: true), .lock)
-        XCTAssertEqual(SleepLock.now.action(jobRunning: false), .lock)
-        XCTAssertEqual(SleepLock.afterJob.action(jobRunning: true), .lockWhenIdle)
-        XCTAssertEqual(SleepLock.afterJob.action(jobRunning: false), .lock)
-        XCTAssertEqual(SleepLock.never.action(jobRunning: false), .nothing)
+        XCTAssertEqual(SleepLock.now.action(busy: true), .lock)
+        XCTAssertEqual(SleepLock.now.action(busy: false), .lock)
+        XCTAssertEqual(SleepLock.afterJob.action(busy: true), .lockWhenIdle)
+        XCTAssertEqual(SleepLock.afterJob.action(busy: false), .lock)
+        XCTAssertEqual(SleepLock.never.action(busy: false), .nothing)
     }
 
     func testRecoveryWordConfirmation() {

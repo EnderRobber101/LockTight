@@ -24,11 +24,12 @@ macro_rules! eprintln {
 
 mod backup_cmd;
 mod forget_cmd;
+mod problems;
 #[cfg(feature = "test-tools")]
 mod test_tools;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use locktight_core::backend::drive::{
     DRIVE_SCOPE, DriveBackend, DriveEndpoints, OAuthClient, TokenProvider, TokenStore, http_client,
     login_interactive,
@@ -601,12 +602,9 @@ struct ConfirmArgs {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_env("LOCKTIGHT_LOG"))
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false)
-        .init();
-    let cli = Cli::parse();
+    let given = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&given).unwrap_or_else(|e| e.exit());
+    problems::watch(cli.home.clone().unwrap_or_else(Home::default_location));
     NO_QUESTIONS.store(cli.stdin_secrets, Ordering::Relaxed);
     if cli.stdin_secrets
         && let Err(e) = read_stdin_secrets()
@@ -628,6 +626,10 @@ fn main() {
     // it, alive.
     rt.shutdown_timeout(Duration::from_secs(2));
     if let Err(e) = r {
+        if let Some(kind) = problems::kind(&e) {
+            let command = given.subcommand_name().unwrap_or_default();
+            tracing::warn!(kind = %format!("{command}: {kind}"), "a command failed");
+        }
         eprintln!("error: {e:#}");
         let known = e.downcast_ref::<locktight_core::error::Error>();
         if known.is_some_and(|e| e.is_catalog_conflict()) {
@@ -3128,7 +3130,10 @@ async fn run(cli: Cli) -> Result<()> {
             let r = mount_request(
                 &cli,
                 &home,
-                locktight_mount::control::Request::Pin { path: path.clone() },
+                locktight_mount::control::Request::Pin {
+                    path: path.clone(),
+                    background: false,
+                },
             )
             .await?;
             println!(

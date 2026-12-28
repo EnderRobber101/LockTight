@@ -232,6 +232,7 @@ pub fn parse_directory(
         names: HashMap::new(),
         alike: HashMap::new(),
     };
+    let korean = is_korean(raw_names(cd, entries));
     let mut i = 0usize;
     for _ in 0..entries {
         if i + 46 > cd.len() || u32_at(cd, i) != CDH_SIG {
@@ -276,7 +277,7 @@ pub fn parse_directory(
             e += 4 + len;
         }
         i = end;
-        let name = entry_name(raw_name);
+        let name = entry_name(raw_name, korean && flags & UTF8_NAME == 0);
         let is_dir = name.ends_with('/');
         let parts: Vec<&str> = name
             .split('/')
@@ -342,13 +343,147 @@ pub fn parse_directory(
     Ok(b.idx)
 }
 
+/// The flag of an entry whose name is in UTF-8. Zips made on a Mac do not set it.
+const UTF8_NAME: u16 = 1 << 11;
+
+/// The names in the list, without those that the zip says are in UTF-8.
+fn raw_names(cd: &[u8], entries: u64) -> impl Iterator<Item = &[u8]> {
+    let mut i = 0usize;
+    (0..entries)
+        .map_while(move |_| {
+            let h = cd.get(i..i + 46).filter(|h| u32_at(h, 0) == CDH_SIG)?;
+            let len = |at| u16_at(h, at) as usize;
+            let name = cd.get(i + 46..i + 46 + len(28))?;
+            i += 46 + len(28) + len(30) + len(32);
+            Some((u16_at(h, 8), name))
+        })
+        .filter_map(|(flags, name)| (flags & UTF8_NAME == 0).then_some(name))
+}
+
+/// How many letters of `text` are common Korean syllables, rare ones, and others, if it can be in
+/// the Korean character set of Windows (code page 949). There each of them takes two bytes.
+fn korean_letters(text: &[u8]) -> Option<(usize, usize, usize)> {
+    let (mut common, mut rare, mut other) = (0, 0, 0);
+    let mut bytes = text.iter();
+    while let Some(first) = bytes.next() {
+        if first.is_ascii() {
+            continue;
+        }
+        *match (first, bytes.next()?) {
+            (0xb0..=0xc8, 0xa1..=0xfe) => &mut common,
+            (0xa1..=0xfe, 0xa1..=0xfe) => &mut other,
+            (0x81..=0xc6, b'A'..=b'Z' | b'a'..=b'z' | 0x81..=0xfe) => &mut rare,
+            _ => return None,
+        } += 1;
+    }
+    Some((common, rare, other))
+}
+
+/// The folders and the file in an entry's name. Some programs write `\\` between them, and in a
+/// Japanese or Chinese letter of two bytes the second can be that of `\\`.
+fn parts(raw: &[u8]) -> Vec<&[u8]> {
+    let (mut parts, mut from, mut second) = (Vec::new(), 0, false);
+    for (i, b) in raw.iter().enumerate() {
+        if *b == b'/' || (*b == b'\\' && !second) {
+            parts.push(&raw[from..i]);
+            from = i + 1;
+        }
+        second = !second && *b > 0x80;
+    }
+    parts.push(&raw[from..]);
+    parts
+}
+
+/// Whether a zip has names in the Korean character set of Windows. Nothing in it says so. The
+/// bytes of the common syllables are only lines and blocks in code page 437, which are in no name.
+/// One answer for the whole zip, so that a folder has the same name for all its files.
+fn is_korean<'a>(names: impl Iterator<Item = &'a [u8]>) -> bool {
+    let (mut korean, mut all) = (0, 0);
+    for name in names.filter(|n| std::str::from_utf8(n).is_err()) {
+        for part in parts(name) {
+            if let Some((common, rare, other)) = korean_letters(part) {
+                korean += common;
+                all += common + rare + other;
+            } else {
+                all += part.iter().filter(|b| !b.is_ascii()).count();
+            }
+        }
+    }
+    korean > 0 && korean * 2 >= all
+}
+
+/// The name of one folder or file in a zip that has Korean names, if this one is Korean too.
+fn korean_name(raw: &[u8]) -> Option<String> {
+    // A few Korean names look like UTF-8, but never like its longer letters.
+    let utf8 =
+        std::str::from_utf8(raw).is_ok_and(|t| t.is_ascii() || t.chars().any(|c| c >= '\u{800}'));
+    let (common, rare, _) = korean_letters(raw).filter(|_| !utf8)?;
+    if common > 0 || rare == 0 {
+        from_korean(raw)
+    } else {
+        None
+    }
+}
+
+/// Text in the Korean character set of Windows. macOS has the table for it.
+#[cfg(target_os = "macos")]
+fn from_korean(raw: &[u8]) -> Option<String> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Range {
+        at: isize,
+        len: isize,
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            len: isize,
+            encoding: u32,
+            external: u8,
+        ) -> *const c_void;
+        fn CFStringGetLength(s: *const c_void) -> isize;
+        fn CFStringGetCharacters(s: *const c_void, range: Range, to: *mut u16);
+        fn CFRelease(o: *const c_void);
+    }
+    const CODE_PAGE_949: u32 = 0x0422;
+    // SAFETY: the bytes are read during the call only; the buffer has room for the whole string;
+    // the string is released once.
+    unsafe {
+        let len = raw.len() as isize;
+        let s = CFStringCreateWithBytes(std::ptr::null(), raw.as_ptr(), len, CODE_PAGE_949, 0);
+        if s.is_null() {
+            return None;
+        }
+        let mut text = vec![0u16; CFStringGetLength(s) as usize];
+        let len = text.len() as isize;
+        CFStringGetCharacters(s, Range { at: 0, len }, text.as_mut_ptr());
+        CFRelease(s);
+        String::from_utf16(&text).ok()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn from_korean(_: &[u8]) -> Option<String> {
+    None
+}
+
 /// The second half of the character set that zip files have used from the start (IBM code page
 /// 437), for names that are not in UTF-8.
 const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
 
 /// An entry's name, with `/` between folders (some programs write `\\`). Two different names must
 /// stay different: the second of two that look the same would not be shown.
-fn entry_name(raw: &[u8]) -> String {
+fn entry_name(raw: &[u8], korean: bool) -> String {
+    if korean {
+        let name = |p| korean_name(p).unwrap_or_else(|| entry_name(p, false));
+        return parts(raw)
+            .into_iter()
+            .map(name)
+            .collect::<Vec<_>>()
+            .join("/");
+    }
     if let Ok(name) = std::str::from_utf8(raw) {
         return name.replace('\\', "/");
     }
@@ -626,6 +761,73 @@ mod tests {
                 assert_eq!(idx.child(n.parent, name), Some(i as u32), "{name}");
             }
         }
+    }
+
+    /// Zips from Korean programs for Windows.
+    #[test]
+    fn korean_names_are_shown_in_korean() {
+        let names = |of: &[&[u8]]| -> Vec<String> {
+            let idx = index(of);
+            let path = |mut i: u32| {
+                let mut p = Vec::new();
+                while i != 0 {
+                    p.insert(0, idx.nodes[i as usize].name.clone());
+                    i = idx.nodes[i as usize].parent;
+                }
+                p.join("/")
+            };
+            let files = (0u32..).zip(&idx.nodes).filter(|(_, n)| !n.dir);
+            files.map(|(i, _)| path(i)).collect()
+        };
+        let korean: [&[u8]; 6] = [
+            b"\xba\xb8\xb0\xed\xbc\xad 2019.txt",
+            b"\xbb\xe7\xc1\xf8\\\xb0\xa1\xc1\xb7 a.jpg",
+            // A star, a syllable that is not one of the common ones, and Chinese letters.
+            b"\xbb\xe7\xc1\xf8/\xa1\xda \xc1\xdf\xbf\xe4.hwp",
+            b"\x8cc\xb9\xe6\xb0\xa2\xc7\xcf.txt",
+            b"\xd3\xde\xf9\xdb/\xc7\xd1\xb1\xdb.txt",
+            // By itself this one would be `å.txt` in UTF-8.
+            b"\xc3\xa5.txt",
+        ];
+        let shown = [
+            "보고서 2019.txt",
+            "사진/가족 a.jpg",
+            "사진/★ 중요.hwp",
+            "똠방각하.txt",
+            "大韓/한글.txt",
+            "책.txt",
+        ];
+        assert_eq!(names(&korean), shown);
+        assert_eq!(names(&korean[5..]), ["å.txt"]);
+        // Names from other places stay as they were, also in a zip with Korean ones.
+        let others: [(&[u8], &str); 6] = [
+            (b"\x9abung.txt", "Übung.txt"),
+            (b"r\x82sum\x82.txt", "résumé.txt"),
+            (b"\xb0\xa1/\x9abung.txt", "가/Übung.txt"),
+            ("보과/가\u{301}.txt".as_bytes(), "보과/가\u{301}.txt"),
+            ("보고서.txt".as_bytes(), "보고서.txt"),
+            (b"plain/a.txt", "plain/a.txt"),
+        ];
+        for (raw, name) in others {
+            assert_eq!(names(&[korean[0], korean[1], raw])[2], name);
+        }
+        // Japanese: `日本` and `テスト`.
+        for other in [&b"\x93\xfa\x96{.txt"[..], b"\x83e\x83X\x83g.txt"] {
+            assert!(!is_korean([other].into_iter()));
+        }
+        // Every letter is another one, and none is a separator.
+        let mut seen = std::collections::HashSet::new();
+        for (a, b) in (0x81..=0xfeu8).flat_map(|a| (0x41..=0xfeu8).map(move |b| (a, b))) {
+            if korean_letters(&[a, b]).is_some()
+                && let Some(t) = from_korean(&[a, b])
+            {
+                assert!(t.chars().count() == 1 && !t.is_ascii(), "{a:x} {b:x} {t}");
+                assert!(seen.insert(t), "{a:x} {b:x}");
+            }
+        }
+        assert!(seen.len() > 11_172 + 4000, "{}", seen.len());
+        // Cut off in the middle of a letter.
+        assert!(!is_korean([&b"\xb0\xa1\xb0"[..]].into_iter()));
     }
 
     /// `é` can be one letter, or `e` and an accent. A Mac takes both for the same.

@@ -1382,6 +1382,10 @@ patches are listed in its README).
   re-pin after a sync makes the same check. What it could not download is named on the page and tried again.
 - **What the app shows.** The cache gauge shows only the limited part. Kept-offline data is shown
   apart, with the free space on the Mac.
+- **What was asked for is remembered at once** (2026-12-27). Before, LockTight noted it when everything was
+  downloaded. If the vault locked during a download of several GB, the request was forgotten. Now it is noted first
+  and downloaded in the background. The page shows how much is left, and the download goes on after a lock or a
+  lost connection.
 - **Cache sizes.** RAM 1 GiB by default (256 MB to 4 GB), SSD 10 GiB by default. The plan scaled
   the RAM default to the Mac's memory; a fixed default was chosen as more predictable.
 
@@ -1429,7 +1433,8 @@ patches are listed in its README).
   - stored entries are read in place, and deflated ones are inflated on demand;
   - unsafe names (`..`, absolute paths) are skipped;
   - nothing is downloaded until the folder is opened, and a folder that could not be read is an error and not empty;
-  - names that are not Unicode are read as the zip format says (DOS code page 437);
+  - names that are not Unicode are read as the zip format says (DOS code page 437). Old zip files from a Korean
+    Windows have Korean letters there. LockTight recognizes them and shows them in Korean (§19);
   - `--no-zip-folders` turns the feature off.
 - **Packed project folders** from the plan were not needed: every file is already stored as
   independent compressed pieces and is directly browsable.
@@ -1499,9 +1504,10 @@ patches are listed in its README).
 - **Auto-lock** after 15 minutes to 24 hours, or never, counted from unlocking (the plan's
   re-authentication timer).
 - **On sleep** there are three choices in **Settings → General** (2026-12-23):
-  - *Lock, but let a running job finish first* (the default). If a job runs, the vault stays unlocked
-    while the Mac sleeps, and locks when the job has ended after waking up. The settings say so.
-  - *Lock, and stop a running job.* macOS waits up to 15 seconds while LockTight locks.
+  - *Lock, but let what is running finish first* (the default). If a job runs, or an app copies files in the
+    folder, the vault stays unlocked while the Mac sleeps, and locks when that has ended after waking up. The
+    settings say so.
+  - *Lock, and stop what is running.* macOS waits up to 15 seconds while LockTight locks.
   - *Stay unlocked.*
 - **"Locked" means that the process has ended** (2026-12-23, §19, R8). The keys are in the memory of the
   mount process, so an answer from it is not enough. The app waits for its end. It kills its own process
@@ -1513,8 +1519,32 @@ patches are listed in its README).
   the volume is still listed. The next unlock removes it.
 - **Running jobs:** a running upload, check or repair postpones the timed lock until it ends, because
   locking stops the job. A paused upload counts as running (§12).
-- **Quitting** asks first if a job would stop, then locks.
+- **Quitting** asks first if a job or a copy would stop, then locks.
 - **A mount started in Terminal** shows as unlocked and is locked through its control socket.
+
+### Decision: the automatic lock cuts nothing off (2026-12-27)
+
+- **The problem.** The vault locked when its time was over, one hour after the unlock by default. Only jobs of
+  LockTight itself put that off. Locking takes the folder away, so a long copy, a film or a download of offline files
+  stopped in the middle, without a warning. An app with a document open from the folder could not save it any more.
+- **What was built:**
+  - **LockTight knows when the folder is used.** The mount notes when an app last read or changed a file, and how much of
+    the offline files is still to come (`activity.rs`). What macOS keeps for itself, such as `.DS_Store`, does not
+    count.
+  - **It waits.** When the time is over, a job, a copy or a download finishes first. A copy has ended when nothing moved for
+    60 seconds, and a download when nothing came for 5 minutes. Copies and downloads get at most 12 hours. An app that
+    reads in the folder all the time cannot keep the vault open for days.
+  - **It says so before.** A notification comes 5 minutes before the lock, with the button **Stay Unlocked**. If the screen is
+    locked, macOS asks for the password before the button does anything. The menu and the Overview page show the same. The
+    icon in the menu bar shows the minutes that are left, for anyone who has missed the notification or turned them off.
+  - **Locking by hand** during a copy waits for the copy, and the button changes to **Lock Now**. Here 10 seconds
+    without any data are enough.
+  - The Mac does not go to sleep from idleness during a copy.
+  - **It does not trust an old answer.** LockTight decides right after it has asked the vault what goes on. If the vault does not
+    answer, its last answer gets older, and after 10 minutes even a job does not put the lock off any more. The
+    time that the Mac sleeps does not count here.
+- **Why a notice each time.** LockTight cannot see whether a document that is open in an app has changes that are not
+  saved.
 
 ### First run and the recovery kit
 
@@ -1757,15 +1787,34 @@ window, in Settings → Uploads, and in the question that Stop asks.
 
 ### Other app features
 
-- **Notifications** for finished jobs, storage warnings and held uploads.
-- **Open at login** (`SMAppService`).
+- **Notifications** for finished jobs, storage warnings, held uploads and the automatic lock. LockTight asks macOS for the
+  permission at the first unlock. If they are turned off, the Overview page says so once, with a button that opens the
+  right page of System Settings.
+- **Opening at login** (`SMAppService`). Automatic uploads and scheduled backups run only while LockTight is open, and the
+  switch in the settings was easy to miss. Since 2026-12-27 the Overview page asks once, and the two schedules say
+  it when the switch is off. An app that still runs from the disk image cannot open at login. LockTight then asks to be
+  moved to Applications.
 - A custom app icon. A Dock icon can be shown for trials (`LOCKTIGHT_DOCK=1`).
-- **Settings tabs:** General (auto-lock, lock on sleep, which vault, Open at login), Uploads,
+- **Settings tabs:** General (auto-lock, lock on sleep, which vault, opening at login, the problem report), Uploads,
   Touch ID, Performance (internet speed, cache sizes, zip folders).
 - **Internet Speed page** in the window: one card per mode with what it is best for and what it
   does, and the current limits. The menu bar has a three-way picker.
 - **Testing support:** `LockTight --selftest` runs the app's own model against a throwaway
   vault, and `LockTight --snapshot DIR` renders every screen to PNG with sample data.
+
+### Decision: a problem report without names (2026-12-27)
+
+- **The problem.** When something went wrong, there was nothing to look at afterwards. The tool wrote its warnings to a
+  place that nobody sees when the app starts it.
+- **What was built.** The tool writes `problems.log` in LockTight's folder: the time, how serious it was, the place in the
+  code, and the kind of error. **Settings → General → Save Problem Report…** makes a text file of it, together with the
+  versions, the settings and the state of the vault.
+- **No text of a message is written down.** A message can have the name of a file in it. Only fixed words and
+  numbers get into the log, and a test checks this. The cost: the log says what happened and where in the code, and not
+  to which file.
+- **It stays small.** Two files of 128 KB at most. A problem that goes on is written down once in 10 minutes, with how
+  often it came.
+- **It stays on the Mac.** LockTight sends the report nowhere. The owner decides who gets the file.
 
 ---
 
@@ -2080,17 +2129,17 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 - **On the real Google Drive.** Throwaway vaults, asked for each time, always removed afterwards to
   the Drive trash, with the owner's other files checked untouched.
 
-### Current results (2026-12-26)
+### Current results (2026-12-27)
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 639 passed. 8 are skipped by default: two with very large files (passed when run on their own), a benchmark, and five helpers for other tests |
+| Rust tests (`cargo test --workspace`) | 650 passed. 8 are skipped by default: two with very large files (passed when run on their own), a benchmark, and five helpers for other tests |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 76 passed and 1 skipped, including the integration tests |
+| Swift tests (`swift test`) | 78 passed and 1 skipped, including the integration tests |
 | Random histories | 800 of the vault, 1,000 of backups and 400 of the Finder folder, with 60 to 120 steps each. About half of the first two ran over a stand-in for Google that loses answers, breaks off uploads and is late with its lists. Three failed, each time because of the test itself (§19), and pass since it is corrected. With the changes of 2026-12-26: 1,040 more of the vault, 480 of backups and 220 of the Finder folder, and none failed. The suite itself runs only a few |
 | Old and new versions of LockTight take turns on one vault, with two Macs (not a part of the project) | 66 random histories with two older versions. None failed since a mistake of the script is corrected |
 | `scripts/power-loss-test.py` (disk images at random moments) | passed, 6 stories. The repair story passed 32 more times since it really runs its check (§19) |
-| `scripts/gui-test.sh` (the app's real windows) | 11 stories, 961 steps |
+| `scripts/gui-test.sh` (the app's real windows) | 12 stories, 1,055 steps |
 | All 511 quick Rust tests ten times each, ten at once, on a busy Mac | 5,110 runs, none failed. With the changes of 2026-12-26, 392 of them five times each: 1,960 runs, none failed. Tests that fail now and then can hide a real problem (§19) |
 | The reviewer's own checks of 2026-12-24 for backups | passed |
 | `scripts/live-sleep-test.py` (a Mac that sleeps during an upload and a download on real Drive) | 12 of 12 on 2026-12-26. The owner put the Mac to sleep, and it slept for 6 minutes |
@@ -2110,7 +2159,8 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 | `scripts/scale-test.py` (100,000 files) | passed. Times and memory are in §19 |
 | Files of more than 4 GiB (`large.rs` of the mount) | passed |
 
-The pause, outage and big-file tests ran on the real Google Drive with the build of 2026-12-26. The two repair tests did not,
+The pause, outage, sleep and big-file tests ran on the real Google Drive with build 1 of 2026-12-26. The improvements after it (§19) did
+not run there. They change nothing in how files are uploaded. The two repair tests did not run there with build 1,
 because they need a second Google account. Against the stand-in for Google they passed with it: repair 58 of 58, backup 26 of 26.
 
 ### What each suite covers
@@ -2338,6 +2388,8 @@ The ones from before:
   and changed: damaged files on this Mac, late lists and lost answers of Google Drive, full and missing disks, several
   programs and Macs at once, names in other spellings, memory and speed (§19). The common point was that LockTight trusted what
   it had written down itself, and its own disk. Now it checks both.
+- **Version 1 and what followed (2026-12-26 and 27).** The owner named the state version 1.0.0, build 1, and asked to look for
+  improvements. The main one: the automatic lock no longer cuts off copies and downloads (§14, §19).
 - **Ready for others as a beta (2026-12-23).** The owner decided that each person sets up their own
   Google Cloud project. That led to the setup guide, the steps in the app, the installer (§14), the
   license notices, and a README that says how AI was used.
@@ -3087,6 +3139,31 @@ program running.
 were in the middle of the uploads. On a fast disk most repairs were over before that. Now it goes on, with earlier moments,
 until there are enough.
 
+### Improvements after version 1 (2026-12-27)
+
+The owner named version 1.0.0 (build 1) and asked to look for improvements. These were found by using the app and by reading
+the code again.
+
+| Before | Now |
+|---|---|
+| The automatic lock stopped a copy, a film or a download of offline files after one hour, without a warning | It waits for them, and gives notice 5 minutes before (§14) |
+| A download of offline files was forgotten if the vault locked before it was finished | It is remembered at once, and goes on after the next unlock (§13) |
+| After a restart of the Mac, uploads and backups on a schedule did not run until someone opened LockTight, and nothing said so | LockTight offers to open at login, and the schedules say it if that is off (§14) |
+| Korean names in old zip files were shown in DOS letters, for example `╟╤▒█` | They are shown in Korean |
+| There was nothing to send to a developer after a problem | A report without names (§14) |
+| Some texts said "on Drive" for a vault on a disk, and the page Clean Up named a folder that such a vault does not have | The texts fit both |
+| macOS asked for the permission for notifications only when the first one was due. If they were turned off, nothing said so | LockTight asks at the first unlock, and says it once if they are off |
+
+**How Korean names are recognized.** Old zip files do not say in which letters their names are. LockTight looks at all names of
+one zip together that are not Unicode. If at least half of their letters are common Korean syllables, the zip counts as
+Korean. Then each folder and file name is checked by itself, so a German name next to Korean ones stays as it is. A
+name that cannot be Korean is shown as before. Japanese and Chinese names are not converted.
+
+**How it is tested.** `what_was_asked_for_is_remembered_before_it_is_here`, `there_is_room_for_all_that_is_promised` and
+`the_status_says_when_the_folder_was_last_used` (mount), `korean_names_are_shown_in_korean`, four tests of the log
+(`problems.rs`), `testAutoLockWaitsForCopies` and `testProblemLog` (app), and the story `timer` of `scripts/gui-test.sh`, in
+which the time of the lock runs out during a copy.
+
 ### What changed for the owner
 
 - A Mac set up from the recovery kit can read the vault but cannot write until it is made the
@@ -3120,6 +3197,9 @@ until there are enough.
 - A key file can have a passphrase of its own, and the app asks for it.
 - What is kept offline stays offline after a rename or a save, and the page says what could not be downloaded.
 - Uploads and backups of the home folder pass over LockTight's own files.
+- The automatic lock waits for copies and downloads, and says 5 minutes before that it comes.
+- LockTight asks once whether it should open at login.
+- **Settings → General → Save Problem Report…** makes a file for whoever looks for the cause of a problem.
 
 ### Security audit (2026-12-23)
 
@@ -3278,8 +3358,11 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **An upload can leave a file out.** A new file on the Upload page whose contents, date or tags change
   between the review and the upload is left out and named. A file that something writes to all the time
   can therefore not be uploaded there directly. Backups are not affected.
-- **By default the vault stays unlocked while the Mac sleeps if a job is running.** Settings has a choice
-  that locks at once.
+- **By default the vault stays unlocked while the Mac sleeps if a job is running** or an app copies files in the
+  folder. Settings has a choice that locks at once.
+- **The automatic lock can cut off something that pauses.** A film that is paused for more than a minute, or a document that
+  is only open, does not count as use. The notice 5 minutes before is for these. If notifications are turned off for
+  LockTight, only the menu bar shows it.
 - **macOS does not wait for ever before it sleeps.** LockTight takes at most 15 seconds of that time. With
   an empty battery macOS may not wait at all. If the lock is not confirmed, the keys can be in memory
   during the sleep, and LockTight says so afterwards.
@@ -3294,7 +3377,8 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 - **After a crash another Mac waits up to 15 minutes** before it can take over. The Mac that crashed can go on at once.
 - **Dates in the Finder folder** are whole seconds between 1970 and 2106, which is what NFS version 3 has. A folder is never
   older there than the moment of unlocking. A file that is marked as read-only can still be changed.
-- **Old zip files** that do not have Unicode names show them in DOS letters.
+- **Old zip files** that do not have Unicode names show them in DOS letters, except Korean ones. A few short Korean names with
+  rare syllables may not be recognized.
 - **A full disk and a crash together.** If LockTight ends before it could note a finished upload, files that were changed
   after it show as conflicts, and deleted ones come back. Nothing is lost.
 - **A vault whose files are there cannot be removed from one Mac alone.** Delete Vault removes it for every Mac. Whoever has

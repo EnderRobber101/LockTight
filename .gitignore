@@ -1,4 +1,21 @@
+# Build outputs
 /target
-.DS_Store
 /build
 /app/.build
+/app/.swiftpm/xcode/xcuserdata/
+
+# macOS clutter
+.DS_Store
+._*
+__MACOSX/
+
+# Archives and installers
+*.dmg
+*.dmg.sha256
+*.zip
+
+# Local OAuth credentials, tokens, and runtime logs
+oauth_client.json
+client_secret*.json
+problems.log
+problems.old

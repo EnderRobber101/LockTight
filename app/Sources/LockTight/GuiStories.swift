@@ -85,6 +85,7 @@ extension SelfTest {
             case "held": try await heldStory(model, t, passphrase)
             case "cut": try await cutStory(model, t, passphrase)
             case "gone": try await goneStory(model, t, passphrase)
+            case "timer": try await timerStory(model, t, passphrase)
             default: check(false, "there is a story \(name)")
             }
         } catch {
@@ -119,6 +120,125 @@ extension SelfTest {
     static func lock(_ h: Hands) async throws {
         try await press(h, "Lock")
         try await see(h, "LockTight is locked", within: 30)
+    }
+
+    /// The automatic lock says when it comes, can be put off, and does not cut off a copy. The time
+    /// is moved here, and what the vault says about the use of the folder.
+    static func timerStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let drive = folder(t, "drive"), src = folder(t, "src/photos")
+        for i in 0..<4 { write(src.appendingPathComponent("\(i).bin"), 3_000_000) }
+        var made = await makeVault(t, drive, passphrase)
+        made = await tool(passphrase, ["put", src.path, "-y"]) && made
+        await model.start()
+        let main = mainWindow(model)
+        let menu = Hands("Menu", MenuContent().environment(model), size: NSSize(width: 340, height: 500))
+        try step(main, "a vault", made)
+        func opened(_ minutes: Double) { model.unlockedAt = Date().addingTimeInterval(-minutes * 60) }
+        func says(_ s: AutoLockPolicy.Step) async -> Bool {
+            await wait("the timer to say \(s)", timeout: 15) { model.lockStep == s }
+        }
+
+        print("== The last minutes")
+        try await unlock(main, passphrase)
+        try await see(main, "Automatic lock")
+        try await see(main, "Locks in")
+        try step(main, "nothing is asked an hour before", !main.dump().contains("Stay Unlocked"))
+        opened(56)
+        try step(main, "four minutes before the lock", await says(.soon))
+        try step(main, "it is told: \(Notifier.last)", Notifier.last.hasPrefix("LockTight locks in 5 minutes")
+                 && Notifier.last.contains("for another hour") && Notifier.standing == [.lockSoon])
+        try step(main, "the menu bar shows \(model.menuText ?? "nothing")", model.menuText == "4 min")
+        try await see(menu, "Stay Unlocked")
+        try await press(main, "Stay Unlocked")
+        try step(main, "nothing next to the icon any more", model.menuText == nil)
+        try step(main, "another hour, and the notification is gone", model.lockStep == .open && Notifier.standing.isEmpty
+                 && (model.autoLockDeadline ?? .distantPast).timeIntervalSinceNow > 59 * 60)
+        opened(57)
+        try step(main, "told again", await says(.soon) && Notifier.standing == [.lockSoon])
+        Notifier.answered(Notifier.stayUnlocked)
+        try step(main, "its button does the same", model.lockStep == .open && Notifier.standing.isEmpty && model.phase == .unlocked)
+        let general = Hands("General", GeneralSettings().environment(model), size: NSSize(width: 560, height: 700))
+        try await press(general, "Tell me 5 minutes before")
+        opened(57)
+        try step(main, "not told when that is off", await says(.soon) && Notifier.standing.isEmpty && model.menuText == nil)
+        try await press(general, "Tell me 5 minutes before")
+        try await pick(general, "4 hours")
+        try step(main, "a longer time counts at once", await says(.open))
+        try await pick(general, "1 hour")
+
+        print("== Notifications are turned off")
+        try step(main, "nothing is said while they are on", !main.dump().contains("Notifications are off"))
+        Notifier.pretendOff = true
+        await model.checkNotifications()
+        try await see(main, "Notifications are off for LockTight")
+        try await see(general, "Only the menu bar shows it")
+        try await press(main, "Open System Settings…")
+        try await press(general, "Open System Settings…")
+        try step(main, "both open System Settings", Notifier.settingsOpened == 2)
+        try await press(main, "No Thanks")
+        try step(main, "not said again", model.settings.askedAboutNotifications && !main.dump().contains("Notifications are off"))
+        Notifier.pretendOff = false
+        await model.checkNotifications()
+        try step(general, "they are on again", await wait("the hint to go") { !general.dump().contains("Notifications are off") })
+        general.window.orderOut(nil)
+
+        print("== A copy is running")
+        model.pretendUse = FolderUse(writtenAgo: 2)
+        opened(70)
+        try step(main, "the lock waits", await says(.wait(.copy)))
+        try await see(main, "Locks when the copying is done")
+        try await see(menu, "Locks when the copying is done")
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        try step(main, "still unlocked", model.phase == .unlocked)
+        opened(60 + 12 * 60 + 1)
+        try await see(main, "LockTight is locked", within: 30)
+        try await unlock(main, passphrase)
+        opened(70)
+        try step(main, "it waits again", await says(.wait(.copy)))
+        model.pretendUse = FolderUse(writtenAgo: 60)
+        try await see(main, "LockTight is locked", within: 30)
+
+        print("== Locking by hand, or going to sleep, in the middle of a copy")
+        model.pretendUse = FolderUse(readAgo: 1)
+        try await unlock(main, passphrase)
+        _ = await wait("the use of the folder") { model.copying }
+        try await press(main, "Lock")
+        try await see(main, "An app is copying files")
+        try await see(menu, "Locks when the copying is done")
+        try step(main, "still unlocked", model.phase == .unlocked && model.lockWhenIdle && model.quitWouldCutOffCopy)
+        try await press(menu, "Cancel")
+        try step(main, "and stays so", !model.lockWhenIdle)
+        try await press(main, "Lock")
+        try await press(main, "Lock Now")
+        try await see(main, "LockTight is locked", within: 30)
+        try await unlock(main, passphrase)
+        _ = await wait("the use of the folder") { model.copying }
+        model.macWillSleep()
+        try step(main, "asleep with the copy", model.phase == .unlocked && model.lockWhenIdle)
+        model.pretendUse = FolderUse(readAgo: 11)
+        try await see(main, "LockTight is locked", within: 30)
+
+        print("== Offline files")
+        model.pretendUse = nil
+        try await unlock(main, passphrase)
+        try await model.control?.send(.pin("/photos"))
+        try await open(main, "Offline Files")
+        try await see(main, "/photos")
+        _ = await wait("the download", timeout: 30) { (model.status?.ssd.pinnedBytes ?? 0) > 8_000_000 && model.status?.inUse?.offlineLeft == nil }
+        try step(main, "they are here", (model.status?.ssd.pinnedBytes ?? 0) > 8_000_000 && model.status?.offlineProblem == nil)
+        model.pretendUse = FolderUse(offlineLeft: 5_000_000_000, offlineAgo: 100)
+        try await see(main, "Downloading: ")
+        opened(70)
+        try step(main, "the lock waits for them", await says(.wait(.download)))
+        try await press(main, "Lock")
+        try await see(main, "LockTight is locked", within: 30)
+        try await unlock(main, passphrase)
+        try await open(main, "Offline Files")
+        try await see(main, "/photos")
+        try await press(main, "Remove")
+        try await see(main, "Nothing kept offline")
+        model.pretendUse = nil
+        try await lock(main)
     }
 
     /// A small vault that "another Mac" made, or this one if `home` is nil.
@@ -191,12 +311,12 @@ extension SelfTest {
         try lose(lists[1])
         try await type(main, passphrase, as: "the passphrase")
         try await press(main, "Unlock")
-        try await see(main, "Drive lost the newest file list", within: 60)
+        try await see(main, "The newest file list is missing", within: 60)
         try await press(main, "Restore File List…")
         try await type(main, passphrase, as: "the passphrase")
         try await press(main, "Check This Mac's Copy")
         try await press(main, "Put This Mac's Copy Back", within: 60)
-        try await see(main, "The file list is back on Drive", within: 60)
+        try await see(main, "The file list is back in storage", within: 60)
         try await unlock(main, passphrase)
         try await open(main, "Check & Repair")
         try await press(main, "Full Check…")
@@ -357,6 +477,10 @@ extension SelfTest {
         try await lock(main)
         try step(main, "with the disk back, nothing is said any more", !(await main.shows("is not there", within: 1)))
 
+        let noted = model.problemLog.lines()
+        try step(main, "the problem is noted, without the folder: \(noted.last ?? "nothing")",
+                 noted.contains { $0.hasSuffix(": storage gone") } && !noted.contains { $0.contains("lt-gui") || $0.contains("/disk") })
+
         print("== The disk is there after all")
         try files.moveItem(at: disk, to: away)
         try await tryToUnlock()
@@ -445,7 +569,7 @@ extension SelfTest {
             if try u.resourceValues(forKeys: [.fileSizeKey]).fileSize == 1 << 20 { try files.removeItem(at: u) }
         }
         try await tryToUnlock()
-        try await see(main, "Drive lost the newest file list", within: 60)
+        try await see(main, "The newest file list is missing", within: 60)
         try await press(main, "Delete Vault…")
         try await type(main, model.vault?.shortId ?? "", 0, as: "the vault's ID")
         try await type(main, passphrase, 1, as: "the passphrase")
@@ -1174,7 +1298,7 @@ extension SelfTest {
         try await press(main, "Discard My Edit")
         _ = await wait("no edit to be held back") { !main.dump().contains("held back") }
         try await press(main, "Upload These Changes")
-        try await see(main, "Replace or delete files on Drive?")
+        try await see(main, "Replace or delete files in the vault?")
         try await press(main, "Upload")
         try await jobEnds(main, model, "the replacement is uploaded")
         try await lock(main)
@@ -1316,11 +1440,36 @@ extension SelfTest {
         try await open(main, "Account & Security")
         try await see(main, "20+2")
 
+        print("== Opening at login")
+        model.settings.autoUploadEnabled = true
+        try await open(main, "Overview")
+        try await see(main, "Open LockTight when you log in?")
+        try await press(main, "No Thanks")
+        try step(main, "it is not asked again", !main.dump().contains("Open LockTight when you log in?")
+                 && model.settings.askedAboutLogin && model.login.state == .off)
+        model.settings.askedAboutLogin = false
+        try await see(main, "Open LockTight when you log in?")
+        try await press(main, "Open at Login")
+        try step(main, "it opens at login", !main.dump().contains("Open LockTight when you log in?") && model.login.state == .on)
+
         print("== The settings window")
-        let general = Hands("General", GeneralSettings().environment(model), size: NSSize(width: 560, height: 560))
+        let general = Hands("General", GeneralSettings().environment(model), size: NSSize(width: 560, height: 700))
+        try await press(general, "Open LockTight when you log in")
+        try step(general, "no longer at login", model.login.state == .off)
+        model.settings.autoUploadEnabled = false
+        let saved = t.appendingPathComponent("report.txt")
+        Hands.picks = [saved]
+        try await press(general, "Save Problem Report…")
+        try await see(general, "Saved")
+        let report = (try? String(contentsOf: saved, encoding: .utf8)) ?? ""
+        let names = [model.vault?.id, model.vault?.name, model.vault.map { String($0.id.prefix(8)) }, NSUserName(), t.lastPathComponent,
+                     model.mountpoint, "/Users/", ".bin", "drive/"].compactMap { $0 }.filter { !$0.isEmpty }
+        try step(general, "the report says what is known here", report.contains("Vault version") && report.contains("Last job")
+                 && report.contains("1 in folders") && report.contains(" LockTight "))
+        try step(general, "and no names: \(names.filter { report.contains($0) })", !names.contains { report.contains($0) })
         try await pick(general, "4 hours")
         try step(general, "it locks after 4 hours", model.settings.autoLockMinutes == 240)
-        for (label, value) in [("Stay unlocked", SleepLock.never), ("Lock, but let a running job finish first", .afterJob)] {
+        for (label, value) in [("Stay unlocked", SleepLock.never), ("Lock, but let what is running finish first", .afterJob)] {
             try await pick(general, label)
             try step(general, "asleep: \(label)", model.settings.onSleep == value)
         }
@@ -1338,9 +1487,12 @@ extension SelfTest {
         speed.window.orderOut(nil)
         let uploads = Hands("Uploads", Form { AutoUploadSettings() }.formStyle(.grouped).environment(model),
                             size: NSSize(width: 560, height: 760))
-        try step(uploads, "automatic uploads are off", !main.dump().contains("Every") && !model.settings.autoUploadEnabled)
+        try step(uploads, "automatic uploads are off", !uploads.dump().contains("Every") && !model.settings.autoUploadEnabled)
         try await press(uploads, "Upload Finder changes automatically")
         try await see(uploads, "Next upload")
+        try await see(uploads, "Automatic uploads run only while LockTight is open")
+        try await press(uploads, "Open at Login")
+        try step(uploads, "the hint is gone", model.login.state == .on && !uploads.dump().contains("run only while"))
         for c in AutoUploadSchedule.choices.suffix(2) {
             try await pick(uploads, c.label)
             try step(uploads, "it uploads every \(c.label)", model.settings.autoUploadChoice == c)

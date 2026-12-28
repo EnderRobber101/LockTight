@@ -144,6 +144,9 @@ public struct VaultEntry: Codable, Equatable, Identifiable, Sendable {
     /// Where the vault's files are, within a sentence.
     public var place: String { backend.hasPrefix("local:") ? "the folder \(backend.dropFirst(6))" : backendLabel }
 
+    /// The folder that holds the vault's files, within a sentence.
+    public var filesFolder: String { backend == "drive" ? "My Drive/LockTight" : "its folder" }
+
     /// "Google Drive" or the stand-in folder for a local backend.
     public var backendLabel: String {
         if backend == "drive" { return "Google Drive" }
@@ -402,6 +405,8 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var notes: [String]?
     /// Why what is kept offline is not all on this Mac.
     public var offlineProblem: String?
+    /// What apps do in the folder (older mounts do not report it).
+    public var inUse: FolderUse?
 
     /// What the mode allows at once (older mounts do not report it).
     public var downloadsAtOnce: Int?
@@ -415,6 +420,46 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var needsKit: Bool { kit != nil && kit != .confirmed }
     /// Something the person must do first stands in the way of every upload.
     public var takesNoFiles: Bool { readOnly || hasPending || needsKit }
+}
+
+/// What apps do in the LockTight folder, and what is being downloaded for it. Locking takes the
+/// folder away from them.
+public struct FolderUse: Codable, Equatable, Sendable {
+    /// Seconds since an app last read a file there, and since one last changed something.
+    public var readAgo: UInt64?
+    public var writtenAgo: UInt64?
+    /// Bytes of the offline files that are still being downloaded, and seconds since the last
+    /// piece of them came.
+    public var offlineLeft: UInt64?
+    public var offlineAgo: UInt64?
+
+    public init(readAgo: UInt64? = nil, writtenAgo: UInt64? = nil, offlineLeft: UInt64? = nil, offlineAgo: UInt64? = nil) {
+        self.readAgo = readAgo
+        self.writtenAgo = writtenAgo
+        self.offlineLeft = offlineLeft
+        self.offlineAgo = offlineAgo
+    }
+
+    /// An app that copies many files makes short pauses between them.
+    public static let quiet: UInt64 = 60
+    /// Somebody who locks by hand should not have to wait as long.
+    public static let quietByHand: UInt64 = 10
+    /// A piece of an offline file can take minutes on a slow connection.
+    public static let quietDownload: UInt64 = 300
+
+    /// Whether an app read or changed files there in the last seconds: it copies something, or
+    /// plays a film.
+    public func copying(within seconds: UInt64 = quiet) -> Bool {
+        [readAgo, writtenAgo].contains { $0.map { $0 < seconds } ?? false }
+    }
+
+    /// The same, so many seconds later and without any news.
+    public func later(by seconds: TimeInterval) -> FolderUse {
+        func add(_ ago: UInt64?) -> UInt64? { ago.map { $0 + UInt64(max(0, seconds)) } }
+        return FolderUse(readAgo: add(readAgo), writtenAgo: add(writtenAgo), offlineLeft: offlineLeft, offlineAgo: add(offlineAgo))
+    }
+
+    public var downloading: Bool { offlineLeft != nil && (offlineAgo ?? 0) < FolderUse.quietDownload }
 }
 
 /// Room on this Mac for changes that wait in the LockTight folder.

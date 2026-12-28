@@ -76,6 +76,44 @@ enum Snapshot {
         render(MainWindow().environment(some).frame(width: 900, height: 620), "window-offline-incomplete", dir)
         some.section = .check
         render(MainWindow().environment(some).frame(width: 900, height: 620), "window-check-incomplete", dir)
+        // Opening at login is asked once. And LockTight was opened from its disk image.
+        let first = AppModel(preview: .unlocked, login: LoginItem(pretend: .off))
+        first.settings.askedAboutLogin = false
+        first.vaults = [vault]
+        first.mountpoint = "/Users/you/LockTight"
+        first.status = sampleStatus(job: "null", lastJob: "null", staged: 0)
+        render(MainWindow().environment(first).frame(width: 900, height: 620), "window-login", dir)
+        render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(first), "settings-uploads-login", dir)
+        render(GeneralSettings().environment(AppModel(preview: .locked, login: LoginItem(pretend: .needsApproval))).frame(width: 520),
+               "settings-login-approval", dir)
+        let mute = AppModel(preview: .unlocked)
+        Notifier.pretendOff = true
+        mute.notificationsOff = true
+        mute.settings.askedAboutNotifications = false
+        mute.vaults = [vault]
+        mute.mountpoint = "/Users/you/LockTight"
+        mute.status = sampleStatus(job: "null", lastJob: "null", staged: 0)
+        render(MainWindow().environment(mute).frame(width: 900, height: 620), "window-notifications-off", dir)
+        render(GeneralSettings().environment(mute).frame(width: 520), "settings-notifications-off", dir)
+        Notifier.pretendOff = nil
+        let inImage = AppModel(preview: .locked, login: LoginItem(pretend: .off, misplaced: true))
+        inImage.vaults = [vault]
+        render(MainWindow().environment(inImage).frame(width: 900, height: 620), "window-in-disk-image", dir)
+        // The automatic lock: a few minutes before, and while it waits for a copy or a download.
+        some.section = .overview
+        some.unlockedAt = Date().addingTimeInterval(-56 * 60)
+        some.lockStep = .soon
+        render(MainWindow().environment(some).frame(width: 900, height: 620), "window-lock-soon", dir)
+        render(MenuContent().environment(some), "menu-lock-soon", dir)
+        some.lockStep = .wait(.copy)
+        render(MenuContent().environment(some), "menu-lock-waits", dir)
+        some.lockWhenIdle = true
+        render(MenuContent().environment(some), "menu-lock-asked", dir)
+        some.lockWhenIdle = false
+        some.lockStep = .wait(.download)
+        some.section = .offline
+        some.status?.inUse = FolderUse(offlineLeft: 23_400_000_000, offlineAgo: 1)
+        render(MainWindow().environment(some).frame(width: 900, height: 620), "window-offline-downloading", dir)
         let unsure = AppModel(preview: .locking)
         unsure.vaults = [vault]
         unsure.lockProblem = "LockTight asked the vault to lock, but its process is still running, so the vault's keys may still be in this Mac's memory. LockTight keeps trying. To be sure, restart this Mac."

@@ -716,6 +716,7 @@ struct BackupStatusView: View {
                 .frame(width: 320)
                 Text("A missed time runs when the Mac is next awake, on mains power and on an ordinary network (not a phone hotspot).")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                LoginHint(what: "Scheduled backups")
                 Divider()
                 Text("Skipped names").font(.callout)
                 FlowTags(tags: s.excludes) { t in Task { await backups.change(removeExcludes: [t]) } }

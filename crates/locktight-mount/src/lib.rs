@@ -3,6 +3,7 @@
 //! prefetching, Standard / Slow Internet modes, pinning for offline use and read-only browsing
 //! inside `.zip` files.
 
+pub mod activity;
 pub mod actor;
 pub mod approval;
 pub mod cache;

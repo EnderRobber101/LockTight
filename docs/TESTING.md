@@ -1,4 +1,51 @@
-# Testing LockTight yourself
+# Testing LockTight
+
+## Automated test suites
+
+### Rust engine, CLI, and mount
+
+```bash
+cargo test --workspace                                      # full unit & integration suite
+CHAOS_OPS=500 cargo test -p locktight-core --test chaos     # longer randomized chaos run
+CHAOS_SEED=1234 CHAOS_OPS=300 cargo test -p locktight-core --test chaos -- --nocapture
+cargo test --release -p locktight-core --test large -- --ignored --nocapture   # 650 MB, 256 MiB blobs
+cargo test --release -p locktight-core --lib -- --ignored --nocapture          # AES-GCM benchmark
+```
+
+Concurrency and scale scripts (require `cargo build --release -p locktight-cli --features test-tools`):
+
+```bash
+scripts/at-once-test.py                                     # concurrent clients (1–2 minutes)
+scripts/scale-test.py                                       # 100,000 files (several minutes)
+```
+
+### Mac app
+
+```bash
+(cd app && swift test)                                      # app logic + end-to-end CLI tests
+scripts/app-plumbing-test.sh                                # CLI and control-socket plumbing
+scripts/app-signin-test.sh                                  # simulated Google sign-out (needs test-tools)
+scripts/gui-test.sh                                         # live UI window stories (needs test-tools)
+scripts/build-app.sh && scripts/app-selftest.sh             # built app unlock/status/lock self-test
+app/.build/debug/LockTight --snapshot /tmp/lt-snap          # render every screen to PNG
+```
+
+### End-to-end and live Google Drive scripts
+
+What each suite verifies is summarized in [ARCHITECTURE.md](ARCHITECTURE.md#tests):
+- `scripts/mount-smoke-test.sh`: end-to-end Finder mount test on a local folder stand-in.
+- `scripts/feature-tests.sh`: exercises every CLI command and ~20 simulated damage/repair cases.
+- `scripts/live-repair-test.sh vault|backup`: runs live damage/repair tests against a dedicated
+  Google test account (`LIVE_TOKEN_FILE`) using a `--features test-tools` build (or `LIVE_TARGET=local:/path` for a local dry run).
+- `scripts/live-repair-selftest.sh`: tests the safety guards of `live-repair-test.sh` against a local mock server.
+- `scripts/live-bigfile-test.py`: uploads a 600 MB file to a throwaway Drive vault and verifies restore on a simulated second Mac.
+- `scripts/live-pause-test.py`: tests Pause, Resume, Stop, and Finder tags on a throwaway Drive vault.
+- `scripts/live-outage-test.py`: tests connection drops, interrupted uploads, Clean Up, and automatic upload on a throwaway Drive vault.
+- `scripts/live-speed-test.sh [MIB]`: benchmarks upload/download throughput against a throwaway Drive vault.
+
+---
+
+## Step-by-step manual walkthroughs
 
 Two scripts test LockTight end to end with the real `locktight` command. Each one:
 - builds a throwaway vault in a temporary folder, with a local folder standing in for Google
@@ -186,7 +233,8 @@ scripts/gui-test.sh
 This opens the real windows of a debug build outside the visible screen, and uses them by the texts on them: a vault from
 the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, uploads that
 are paused, stopped or cut off, damage and repair, a forgotten passphrase, places that are missing, changes that are
-held back, and vaults whose files are gone. Each of the eleven parts ends with `PASS` and its number of steps.
+held back, vaults whose files are gone, and the timer of the automatic lock. Each of the twelve parts prints its steps, and the
+last line is `PASS` with the number of parts and steps.
 
 ### Touch ID (about 3 minutes, needs a person)
 
@@ -252,6 +300,11 @@ a real setup.
      shows its downloads and uploads at a time, and the menu bar picker follows.
    - **Settings** (from the menu): auto-lock time, cache sizes, internet speed. Touch ID needs a
      fingerprint in System Settings → Touch ID & Password first.
+   - **Settings → General → Save Problem Report…**: save it and open the file. It has versions and settings, and no
+     names.
+   - **The automatic lock** (takes 15 minutes): in Settings → General choose **15 minutes**. After 10 minutes a
+     notification says that LockTight locks soon. Click **Stay Unlocked**, and the time starts again. Set it back to 1 hour
+     afterwards.
    - **Overview → Storage**: room left on the disk holding the trial folder, the vault's size,
      wasted space and the last check (after the Full Check above: "everything intact").
    - **Lock** from the menu: `~/LockTight` disappears. Unlock again with the passphrase.

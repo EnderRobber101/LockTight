@@ -90,6 +90,8 @@ pub struct Status {
     /// Why what is kept offline is not all on this Mac.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_problem: Option<String>,
+    /// What apps do in the folder, and what is being downloaded for it.
+    pub in_use: crate::activity::InUse,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -836,8 +838,13 @@ impl Mount {
             let mut asked = (Vec::new(), 0u32);
             // How many rounds nothing has changed.
             let mut quiet = (0u64, 0u32);
+            let mut awake = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                awake = match me.fs.store.activity.moving() {
+                    true => awake.or_else(|| Some(locktight_core::power::stay_awake())),
+                    false => None,
+                };
                 let fs = me.fs.clone();
                 let r = tokio::task::spawn_blocking(move || {
                     let flushed = fs.st.lock().unwrap().ov.flush();
@@ -949,6 +956,7 @@ impl Mount {
             signed_out_since: locktight_core::backend::signed_out_since(),
             disk,
             offline_problem: self.fs.offline_problem(),
+            in_use: self.fs.store.activity.in_use(),
         }
     }
 
@@ -1104,6 +1112,11 @@ impl Mount {
     fn end_job<T>(&self, kind: &str, r: &Result<T>, data: serde_json::Value) {
         let stopped = self.progress.control.is_stopping() && matches!(r, Err(Error::Cancelled));
         self.progress.control.end();
+        if let Err(e) = r
+            && !stopped
+        {
+            tracing::warn!(kind = %format!("{kind}: {}", e.kind()), "{kind}: {e}");
+        }
         *self.last_job.lock().unwrap() = Some(JobResult {
             kind: kind.to_string(),
             ok: r.is_ok(),
@@ -1852,7 +1865,11 @@ impl Mount {
                 Request::Discard { path } => {
                     serde_json::json!({ "discarded": self.discard(path.as_deref())? })
                 }
-                Request::Pin { path } => self.pin(&path).await?,
+                Request::Pin {
+                    path,
+                    background: true,
+                } => self.fs.pin_soon(&path).await?,
+                Request::Pin { path, .. } => self.pin(&path).await?,
                 Request::Unpin { path } => self.unpin(&path).await?,
                 Request::Pins => serde_json::json!({ "pins": self.fs.pins() }),
                 Request::Mode { slow, mode } => {

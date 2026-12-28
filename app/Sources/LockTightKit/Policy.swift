@@ -6,7 +6,8 @@ import Foundation
 ///
 /// The timer runs from the moment of unlocking (not from the last use), as in the plan's
 /// "re-authentication timeout". A running job (upload, check, repair) postpones the lock until
-/// it ends, because locking stops the job.
+/// it ends, because locking stops the job. So does an app that copies files: locking takes the
+/// folder away from it, in the middle of a file.
 public struct AutoLockPolicy: Equatable, Sendable {
     /// Minutes after unlocking; nil = never.
     public var minutes: Int?
@@ -26,17 +27,68 @@ public struct AutoLockPolicy: Equatable, Sendable {
         minutes.map { unlockedAt.addingTimeInterval(TimeInterval($0 * 60)) }
     }
 
-    /// `openFor`: seconds since the unlock, by a `Stopwatch`.
-    public func shouldLock(openFor: TimeInterval, jobRunning: Bool) -> Bool {
-        guard let m = minutes else { return false }
-        return openFor >= TimeInterval(m * 60) && !jobRunning
+    /// What the timer says now.
+    public enum Step: Equatable, Sendable {
+        case open
+        /// Only a few minutes are left. The person is told, and can put it off.
+        case soon
+        /// The time is over, and this finishes first.
+        case wait(Reason)
+        case lock
+    }
+
+    public enum Reason: Equatable, Sendable { case job, copy, download }
+
+    /// How long before the lock the person is told. An app with changes that are not saved yet
+    /// cannot save them in the folder afterwards, and LockTight cannot see that there are any.
+    public static let notice: TimeInterval = 5 * 60
+    /// Copies and downloads put the lock off for so long at most. An app that reads in the folder
+    /// all the time must not keep the vault open for days.
+    public static let longestWait: TimeInterval = 12 * 3600
+    /// If the vault gives no answer for so long, it hangs, and so does its job.
+    public static let longestSilence: TimeInterval = 10 * 60
+
+    /// `openFor`: seconds since the unlock, by a `Stopwatch`. `use`: what the vault said last.
+    /// `silentFor`: seconds without an answer from it since then.
+    public func step(openFor: TimeInterval, jobRunning: Bool, use: FolderUse?, silentFor: TimeInterval = 0) -> Step {
+        guard let m = minutes else { return .open }
+        let over = openFor - TimeInterval(m * 60)
+        if over < -AutoLockPolicy.notice { return .open }
+        if over < 0 { return .soon }
+        if jobRunning, silentFor < AutoLockPolicy.longestSilence { return .wait(.job) }
+        if let use = use?.later(by: silentFor), over < AutoLockPolicy.longestWait {
+            if use.copying() { return .wait(.copy) }
+            if use.downloading { return .wait(.download) }
+        }
+        return .lock
+    }
+
+    /// "for another hour", as the button that puts the lock off promises it.
+    public var another: String {
+        guard let m = minutes else { return "" }
+        if m == 60 { return "for another hour" }
+        return "for another \(AutoLockPolicy.label(m))"
     }
 }
 
 /// The time since a moment. It goes on while the Mac sleeps, and does not change when somebody
 /// sets the Mac's clock.
 public struct Stopwatch: Sendable {
-    private let start = ContinuousClock.now
+    private let start: ContinuousClock.Instant
+
+    /// `ago`: it began this many seconds ago.
+    public init(ago: TimeInterval = 0) { start = ContinuousClock.now - .seconds(ago) }
+
+    public var elapsed: TimeInterval {
+        let d = start.duration(to: .now).components
+        return TimeInterval(d.seconds) + TimeInterval(d.attoseconds) / 1e18
+    }
+}
+
+/// The time since a moment, without the time that the Mac slept.
+public struct AwakeStopwatch: Sendable {
+    private let start = SuspendingClock.now
+
     public init() {}
 
     public var elapsed: TimeInterval {
@@ -61,8 +113,8 @@ extension Date {
 public enum SleepLock: String, CaseIterable, Identifiable, Sendable {
     /// Lock before the Mac sleeps. A running upload, check or repair stops.
     case now
-    /// Lock before the Mac sleeps, unless a job runs: then the vault stays open through the sleep,
-    /// and locks when the job has finished after waking up.
+    /// Lock before the Mac sleeps, unless a job runs or files are being copied: then the vault
+    /// stays open through the sleep, and locks when that has finished after waking up.
     case afterJob
     case never
 
@@ -70,8 +122,8 @@ public enum SleepLock: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .now: return "Lock, and stop a running job"
-        case .afterJob: return "Lock, but let a running job finish first"
+        case .now: return "Lock, and stop what is running"
+        case .afterJob: return "Lock, but let what is running finish first"
         case .never: return "Stay unlocked"
         }
     }
@@ -79,9 +131,9 @@ public enum SleepLock: String, CaseIterable, Identifiable, Sendable {
     public var explanation: String {
         switch self {
         case .now:
-            return "macOS waits up to 15 seconds while LockTight locks. A running upload stops and starts over after you unlock; nothing half-uploaded gets into the vault. If LockTight cannot confirm the lock in that time, it says so and tries again when the Mac wakes."
+            return "macOS waits up to 15 seconds while LockTight locks. A running upload stops and starts over after you unlock; nothing half-uploaded gets into the vault. Files that an app is copying in the LockTight folder are cut off. If LockTight cannot confirm the lock in that time, it says so and tries again when the Mac wakes."
         case .afterJob:
-            return "If an upload, check or repair is running or paused, the vault stays unlocked while the Mac sleeps, and its keys stay in memory. It locks when the job ends after waking up. Without a job it locks before the Mac sleeps."
+            return "If an upload, check or repair is running or paused, or an app is copying files in the LockTight folder, the vault stays unlocked while the Mac sleeps, and its keys stay in memory. It locks when that has finished after waking up. Otherwise it locks before the Mac sleeps."
         case .never:
             return "Only the timer above and the Lock button lock the vault."
         }
@@ -89,10 +141,11 @@ public enum SleepLock: String, CaseIterable, Identifiable, Sendable {
 
     public enum Action: Equatable, Sendable { case lock, lockWhenIdle, nothing }
 
-    public func action(jobRunning: Bool) -> Action {
+    /// `busy`: a job runs, or an app copies files in the folder.
+    public func action(busy: Bool) -> Action {
         switch self {
         case .now: return .lock
-        case .afterJob: return jobRunning ? .lockWhenIdle : .lock
+        case .afterJob: return busy ? .lockWhenIdle : .lock
         case .never: return .nothing
         }
     }

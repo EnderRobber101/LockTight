@@ -15,7 +15,7 @@ license-file = "LICENSE"
 # Which build of this version it is. Settings shows it, and the installer has it in its name. Raise it
 # for every new installer, so that two of them can be told apart.
 [workspace.metadata.locktight]
-build = 1
+build = 2
 
 [profile.release]
 lto = "thin"

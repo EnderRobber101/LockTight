@@ -81,11 +81,19 @@ another way and a list of common problems.
   bar.
 - **In the app:** open **Upload** and drop files on the page. They go to Google Drive right away.
 
-Click the lock icon in the menu bar to open LockTight, upload, or lock the vault. LockTight locks by
-itself after a while and when the Mac sleeps. If an upload is running when the Mac goes to sleep, the
-vault stays unlocked until the upload has finished after waking up. **Settings → General** has the times,
-and a choice to lock at once instead. If LockTight says **The vault may not be locked yet**, wait a moment
-or restart the Mac.
+Click the lock icon in the menu bar to open LockTight, upload, or lock the vault.
+
+**LockTight locks by itself** one hour after you unlock it, and when the Mac sleeps. Five minutes before, a notification
+says so, and you can click **Stay Unlocked**. The lock icon in the menu bar shows the minutes that are left. Save what
+you have open in the LockTight folder by then. An upload or a copy that is running finishes first, also when the Mac
+goes to sleep in between. **Settings → General** has other times, and a choice to lock at once instead. If LockTight
+says **The vault may not be locked yet**, wait a moment or restart the Mac.
+
+**Allow notifications** when macOS asks. LockTight also tells you when an upload or a backup fails. If they are turned off, the
+Overview page has a button that opens the right page of System Settings.
+
+**Let LockTight open when you log in.** It asks you once on the Overview page. Uploads and backups on a schedule run only
+while LockTight is open.
 
 In Google Drive you see one folder, `LockTight`, with files that have random names. Do not rename,
 move or delete them. **What Google Sees** in the app shows what each one is.
@@ -130,12 +138,17 @@ simpler to upload all changes before you update.
   waited continues.
 - **"One step is left".** Google Drive is not turned on for your project yet. Do step 2.3, wait a
   minute and click **Check Again**.
-- **"Drive lost the newest file list".** Someone or something removed or replaced it on Drive. Click
+- **"The newest file list is missing".** Someone or something removed or replaced it on Drive. Click
   **Restore File List…**. This Mac kept a copy and puts it back.
 - **"One Finder edit was cut off".** The Mac lost power while a file was being saved. Open **Finder
   Changes** and keep what is left, or discard the edit to go back to the version in the vault.
 - **An app other than Finder cannot open files in the LockTight folder.** Allow it in **System Settings
   → Privacy & Security → Files & Folders → Network Volumes**.
+- **"Move LockTight to Applications".** The app still runs from the installer window. Quit LockTight, drag it onto
+  Applications and open it from there.
+- **Something went wrong, and I want to report it.** Open **Settings → General** and click **Save Problem Report…**. The
+  text file has versions, settings and what went wrong when, and no names of your files. LockTight does not send it
+  anywhere.
 - **I forgot my passphrase.** Open LockTight's window, click **Forgot Your Passphrase?**, enter your 24 words
   and choose a new one. Changes that were not uploaded yet stay on this Mac.
 - **"The vault's folder is not there".** Connect the disk or the server that has the vault, and unlock again. If

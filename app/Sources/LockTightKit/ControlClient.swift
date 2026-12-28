@@ -217,9 +217,11 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
         return r
     }
 
+    /// Keep `path` offline. It is noted at once and downloaded while the vault is open.
     public static func pin(_ path: String) -> ControlRequest {
         var r = ControlRequest(cmd: "pin")
         r.path = path
+        r.background = true
         return r
     }
 

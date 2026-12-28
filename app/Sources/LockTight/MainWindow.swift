@@ -67,6 +67,7 @@ struct MainWindow: View {
             } else {
                 TintIcon(symbol: "lock.fill", tint: .sky, size: 64)
                 Text("LockTight is locked").font(.title2.weight(.semibold))
+                MisplacedCard().frame(width: 420)
                 SignInCard().frame(width: 420)
                 if model.fileListLost != nil { FileListLostCard().frame(width: 420) }
                 if model.storageGone != nil || model.vaultGone != nil { FilesGoneCard().frame(width: 420) }
@@ -120,11 +121,7 @@ struct MainWindow: View {
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
             .safeAreaInset(edge: .bottom) {
-                Button {
-                    Task { await model.lock() }
-                } label: {
-                    Label("Lock", systemImage: "lock.fill").frame(maxWidth: .infinity)
-                }
+                LockButton { Label($0, systemImage: "lock.fill").frame(maxWidth: .infinity) }
                 .controlSize(.large)
                 .padding(10)
             }
@@ -188,7 +185,10 @@ struct OverviewView: View {
         Page(.overview) {
             Group {
                 VStack(alignment: .leading, spacing: 14) {
+                    MisplacedCard()
                     statusCard
+                    LoginCard()
+                    NotificationsCard()
                     WriteStateBanners()
                     if let j = model.job {
                         Card { JobProgressView(job: j) }
@@ -212,6 +212,7 @@ struct OverviewView: View {
                     StorageBox()
                     cacheCard
                 }
+                .task { await model.checkNotifications() }
             }
         }
     }
@@ -234,8 +235,8 @@ struct OverviewView: View {
                                 .help(st.internetMode.summary)
                         }
                     }
-                    if let d = model.autoLockDeadline {
-                        InfoRow(label: "Locks") { Text(d, style: .relative).foregroundStyle(.primary) }
+                    if model.autoLockDeadline != nil {
+                        InfoRow(label: "Automatic lock") { LockLine() }
                     }
                     InfoRow(label: "Vault ID") {
                         Text(v.id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)

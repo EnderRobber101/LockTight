@@ -651,6 +651,13 @@ status 1 and a message. The app shows it. The staged changes are there at the ne
   pinning, the pages still missing are compared with the disk's free space, and 5 GiB is always
   left free. A page that several small files share counts once. After each sync, new files under pinned folders are
   downloaded too, with the same check. What could not be downloaded is said (`offline_problem`) and tried again.
+  With `"background": true`, as the app sends it, the pin is written down first and the answer comes before the download
+  (`pin_soon`). The check of the free space then counts what is still to come for all pins. The CLI's `pin` waits for the
+  download.
+* **Use of the folder** (`activity.rs`): the mount notes when an app last read what is in a file, when one last changed
+  something, and how many bytes of the pins are still being downloaded. The status has them as `in_use` (`read_ago`,
+  `written_ago`, `offline_left`, `offline_ago`, in seconds and bytes). Names that macOS makes for itself do not
+  count. While data moves, macOS is asked not to sleep from idleness.
 
 **Connections.** `upload_client()` sends blobs over HTTP/1.1, one connection each, and
 `Progress::watch` gives up after 3 minutes without movement. `http_client()` does everything else
@@ -688,7 +695,8 @@ blobs stream one at a time. Parity files upload with the same limit.
   entries return "permission denied".
 * **Names:** names that are not UTF-8 are read as code page 437, as the ZIP format says. A `\` is part of the name there,
   because it is the second byte of letters in Japanese and Chinese archives. A folder that one archive spells in two ways
-  is one folder.
+  is one folder. An archive whose names are mostly common syllables of code page 949 has its Korean names read with that,
+  through CoreFoundation (`is_korean`, `korean_name` in `zip.rs`).
 * **Nothing is downloaded for a listing.** The archive's directory is read when its folder is opened. If that fails for
   the connection, the folder gives an error and is not remembered as empty.
 * **Turning it off:** `--no-zip-folders` hides the folders.
@@ -733,6 +741,7 @@ the moment it passes a secret on.
 | `LockTightKit/ControlClient` | JSON lines over the mount's Unix control socket (same user only). Uploads, commits, checks and repairs run as background jobs in the daemon; the app polls `status` (every 2 s, 1 s while a job runs) for progress and the last job's result. |
 | `LockTightKit/QuickUnlock` | Touch ID (below). |
 | `LockTightKit/Policy` | Auto-lock rules, cache size choices, recovery-word confirmation, the QR code. |
+| `LockTightKit/ProblemLog` | Reads the tool's `problems.log` and puts the text of the problem report together. |
 | `LockTight` (app) | Menu bar extra, main window (Overview, Finder Changes, Upload, Offline Files, Check & Repair), Settings, first-run setup and the recovery kit. |
 
 **Plans and tokens.** Anything that changes the vault is previewed first (`changes`,
@@ -757,9 +766,15 @@ Turning Touch ID off removes both the file and the key-file slot, so an old copy
 opens nothing. The passphrase slot is never affected.
 
 **Locking.**
-- **Auto-lock:** 15 minutes to 24 hours, or never, counted from unlocking.
+- **Auto-lock:** 15 minutes to 24 hours, or never, counted from unlocking, or from the last **Stay Unlocked**.
+  `AutoLockPolicy.step` gives one of four answers right after each status: `open`; `soon` in the last 5 minutes, when a
+  notification is posted; `wait` when the time is over and a job, a copy (something moved in the last 60 seconds) or a
+  download (in the last 5 minutes) goes on; and `lock`. Copies and downloads get at most 12 hours.
+  Without an answer from the mount the last status gets older (`FolderUse.later`), and after 10 minutes a job does not count
+  either.
 - **Sleep** (`SleepLock` in `Policy.swift`): `afterJob` (the default) locks before the Mac sleeps unless a
-  job runs, and then locks when the job has ended after waking up. `now` always locks and stops the job.
+  job runs or an app copied something in the last 10 seconds, and then locks when that has ended after waking up. `now`
+  always locks and stops the job.
   `never` does nothing. Locking before sleep blocks the `willSleep` notification for up to 15 seconds.
   It sends `{"cmd":"unmount","now":true}`: the mount stops its job, unmounts by force if needed, and ends
   its process within 12 seconds whatever it waits for. The app then waits for the process itself
@@ -772,9 +787,23 @@ opens nothing. The passphrase slot is never affected.
   still lists the volume. The vault is locked then. The app says both, and the next mount removes the volume.
 - **Jobs:** if an upload, check or repair is running, the timed lock waits until it ends, because locking
   stops the job.
-- **Quit:** quitting asks first if a job would stop, then locks before exiting.
+- **By hand:** Lock waits for a job, and for a copy that moved in the last 10 seconds. For a copy the button then
+  says **Lock Now**.
+- **Quit:** quitting asks first if a job or a copy would stop, then locks before exiting. Logging out or shutting down does
+  not ask about a copy.
 - **Other mounts:** a mount started in Terminal is shown as unlocked and is locked through its
   control socket.
+
+**Problems.** The tool writes warnings and errors to `problems.log` in LockTight's folder (`problems.rs` in the CLI, mode
+0600, moved to `problems.old` at 128 KB). A line has the time, the level, the place in the code and a `kind`: fixed words and
+numbers that the code gives for this purpose, such as `storage gone` or `read: io 5` (`Error::kind()`). The message itself is
+left out, because it can have names in it. A wrong passphrase and other answers that are no problem of LockTight are not
+noted. `LOCKTIGHT_LOG` still shows everything on stderr. The app adds a line with its version when that has changed, and
+**Save Problem Report…** writes the log with versions, settings and numbers of the status to a file. Nothing is sent.
+
+**Opening at login.** `LoginItem` wraps `SMAppService.mainApp`. An app on a read-only volume (the disk image) is not
+registered, because macOS would look for it there. In a self-test it only pretends, so no test changes the login items of
+the Mac.
 
 **Recovery kit.** After `init --json`, the app shows the 24 words and a QR code of them, offers
 printing (one page, through the macOS print system, which the screen warns about), asks the user
@@ -1009,7 +1038,9 @@ counts as due.
 | `scripts/at-once-test.py` | Many commands at once on one vault and on one backup |
 | `scripts/scale-test.py` | A vault with 100,000 files: how long each command takes and how much memory it needs |
 | `gone` (10), `gone_for_good` (CLI, 17), `leave` (mount, 8) | A vault whose files are gone: what is said, what is asked, what is saved, and that nothing in storage changes. A deletion is cut off after every request and finished later, on a disk and on the fake Drive. A removal is killed at 40 moments and leaves the whole vault or nothing. In random vaults, the files that are found are exactly those that Finder can read without the storage |
-| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 11 stories |
+| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 12 stories |
+| `activity` (mount, 3), `offline_files` (12) | When the folder counts as used, and that what was asked for offline is remembered before it is downloaded, also when the vault locks or the connection is lost in between |
+| `problems` (CLI, 4) | The log of problems has only fixed words and numbers, stays small, and does not repeat itself |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
 | `locked_memory` | Everything still works when macOS refuses to lock keys in memory, and nothing claims that they are locked. |
 | mount unit tests | File id layout, RAM LRU and SSD pins, read runs, zip directory parsing and DOS dates, overlay persistence, which mounts count as ours, the kernel mount-table lookup |
@@ -1018,7 +1049,7 @@ counts as due.
 | `hostile` (mount, 7) | Clients that vanish, a message that claims 2 GB, a list that claims more than it has, 64 silent connections, copies refused while the Mac still has room (small files and rewriting in place still work), positions past the end, crafted ZIP64 files. |
 | `overlay` (mount) | The mount's filesystem driven as the NFS server drives it, on a local mock Drive. Reads match the vault, and the SSD cache holds no plaintext. **Zip browsing:** stored and deflated entries, ranged reads, read-only. **Finder-style edits:** create, write, `.DS_Store`, nested mkdir, a move into a new folder, deleting a non-empty then an empty folder, a copy-on-write partial write, truncate and rewrite, a three-way name swap, symlink, `touch`, and refusing to move a folder into itself. The exact Pre-Flight Diff. A stale preview refused. After commit: every expected file reads back from the vault and deleted items are gone, `.DS_Store` stayed local, file ids held before the commit still read the new data, and a fresh mount shows the same tree. Staged changes survive a restart, and discarding one item or everything works. Slow mode downloads only the requested page where Normal mode reads ahead. Pinned data survives a full eviction, is read with zero downloads and does not count toward the cache limit. The cache unit tests also check that kept-offline pages stay outside the limit, and `speed` that the download limit holds and can change while downloads run. **Tampering:** every SSD cache page flipped → the next read downloads fresh copies and returns the right bytes, and the bad pages are replaced. A blob damaged on Drive while mounted → reads of the damaged range return an I/O error, never wrong bytes; other ranges read correctly; nothing damaged is cached. |
 | `scripts/feature-tests.sh` | The real CLI on a throwaway local vault (1 MiB blobs, 4+2 parity), 191 checks in about 3 minutes. Every everyday command, `check` pause and continue, passphrase change, and a second Mac recovering. **What Google could see:** names, sizes, no markers, entropy. **About 20 kinds of damage on Drive:** flipped bits, deleted, truncated, swapped and replaced blobs, damaged parity, more loss than parity covers, the Active Tail, catalog rollback, tampering and swaps, the settings file, the lease, stray files, an emptied folder. **On this Mac:** the tail copy, the catalog database, the key file. Each case checks that the damage is noticed, that no wrong bytes are ever returned, and that repair restores everything bit for bit. Steps in [TESTING.md](TESTING.md). |
-| app unit tests | `cd app && swift test` (77 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
+| app unit tests | `cd app && swift test` (79 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
 | app `IntegrationTests` | The real CLI and a real hidden mount, driven exactly as the app drives them: `init --json`, a wrong passphrase failing before mounting with the CLI's message, quick unlock enabled and the key sealed and unsealed, unlock with it, live status, an upload previewed and run (a stale token refused), pin and unpin, mode and cache changes, a Full Check, an empty repair plan, lock by closing stdin (unmounted event, clean exit, mount gone), `verify`, and after `quick-unlock disable` the old key refused. About 8 s. |
 | `scripts/app-plumbing-test.sh` | 120 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
 | `scripts/app-selftest.sh` | The built app binary (`LockTight --selftest`) runs its own model against a throwaway vault: starts locked, a wrong passphrase refused with a clear message, unlock, live status, the auto-lock timer, Slow mode applied live, lock, mount gone. |

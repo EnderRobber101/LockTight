@@ -37,7 +37,7 @@ struct MenuContent: View {
                 UnlockForm(compact: true)
                 if model.fileListLost != nil {
                     Button { openMain(.overview) } label: {
-                        Label("Drive lost the newest file list. Restore It…", systemImage: "doc.badge.arrow.up")
+                        Label("The newest file list is missing. Restore It…", systemImage: "doc.badge.arrow.up")
                     }
                     .buttonStyle(.borderless)
                 }
@@ -184,7 +184,7 @@ struct MenuContent: View {
             .buttonStyle(.borderedProminent)
             .tint(Tint.peach.base)
             .controlSize(.large)
-            .help("LockTight stopped partway through an upload. Nothing more goes to Drive until you review it.")
+            .help("LockTight stopped partway through an upload. Nothing more is uploaded until you review it.")
         } else if let st = model.status, st.stagedItems > 0, model.job?.kind != "commit" {
             Button { openMain(.changes) } label: {
                 Label("Upload \(st.stagedItems) Change\(st.stagedItems == 1 ? "" : "s")…", systemImage: "arrow.up.circle.fill")
@@ -193,7 +193,7 @@ struct MenuContent: View {
             .buttonStyle(.borderedProminent)
             .tint(Tint.peach.base)
             .controlSize(.large)
-            .help("Finder changes are kept on this Mac until you upload them. This shows exactly what will change on Drive first.")
+            .help("Finder changes are kept on this Mac until you upload them. This shows exactly what will change in the vault first.")
         }
         // While something waits to upload by itself, and always while that is paused.
         if model.autoUploadsPaused || (model.settings.autoUploadEnabled && (model.status?.stagedItems ?? 0) > 0) {
@@ -232,19 +232,10 @@ struct MenuContent: View {
         .help(model.settings.internetMode.summary + ". Each mode is explained in the LockTight window under Internet Speed.")
 
         HStack {
-            if model.lockWhenIdle {
-                Text("Locks when the job finishes").font(.caption).foregroundStyle(.secondary)
-                Button("Cancel") { model.cancelLockWhenIdle() }.buttonStyle(.borderless).font(.caption)
-            } else if let d = model.autoLockDeadline {
-                Text("Locks in \(d, style: .relative)").font(.caption).foregroundStyle(.secondary)
-            }
+            LockLine().font(.caption)
             Spacer()
-            Button {
-                Task { await model.lock() }
-            } label: {
-                Label("Lock", systemImage: "lock")
-            }
-            .keyboardShortcut("l")
+            LockButton { Label($0, systemImage: "lock") }
+                .keyboardShortcut("l")
         }
     }
 
@@ -257,6 +248,68 @@ struct MenuContent: View {
         if let section { model.section = section }
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "main")
+    }
+}
+
+/// Locks the vault, or as soon as a job or a copy is done. When only a copy holds that up, it
+/// locks at once the second time.
+struct LockButton<L: View>: View {
+    @Environment(AppModel.self) private var model
+    @ViewBuilder var label: (String) -> L
+
+    private var now: Bool { model.lockWhenIdle && !model.jobRunning }
+
+    var body: some View {
+        Button {
+            Task { now ? await model.lockNow() : await model.lock() }
+        } label: {
+            label(now ? "Lock Now" : "Lock")
+        }
+    }
+}
+
+/// When the vault locks by itself, and the button that puts it off. In the menu and on Overview.
+struct LockLine: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.lockWhenIdle {
+            line(Text(model.jobRunning ? "Locks when the job finishes" : "Locks when the copying is done")) {
+                Button("Cancel") { model.cancelLockWhenIdle() }
+            }
+        } else {
+            switch model.lockStep {
+            case .open, .lock:
+                if let d = model.autoLockDeadline { line(remaining(d)) {} }
+            case .soon:
+                if let d = model.autoLockDeadline { line(remaining(d), urgent: true) { stay } }
+            case .wait(let what):
+                line(Text(LockLine.waits(what))) { stay }
+            }
+        }
+    }
+
+    static func waits(_ what: AutoLockPolicy.Reason) -> String {
+        switch what {
+        case .job: return "Locks when the job finishes"
+        case .copy: return "Locks when the copying is done"
+        case .download: return "Locks when your offline files are here"
+        }
+    }
+
+    private var stay: some View {
+        Button("Stay Unlocked") { model.stayUnlocked() }
+            .help("LockTight stays unlocked \(model.autoLock.another).")
+    }
+
+    private func remaining(_ d: Date) -> Text { Text("Locks in \(d, style: .relative)") }
+
+    private func line(_ text: Text, urgent: Bool = false, @ViewBuilder button: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            text.foregroundStyle(urgent ? AnyShapeStyle(Tint.peach.base) : AnyShapeStyle(.secondary))
+                .fixedSize(horizontal: false, vertical: true)
+            button().controlSize(.small)
+        }
     }
 }
 

@@ -94,8 +94,9 @@ fn to_disk(f: &File) -> std::io::Result<()> {
     }
 }
 
-fn disk_err(what: &str, e: std::io::Error) -> nfsstat3 {
-    tracing::warn!("{what}: {e}");
+fn disk_err(what: &'static str, e: std::io::Error) -> nfsstat3 {
+    let n = e.raw_os_error().unwrap_or(0);
+    tracing::warn!(kind = %format!("{what}: io {n}"), "{what}: {e}");
     disk_status(&e)
 }
 
@@ -149,8 +150,8 @@ impl Drop for PartFile {
     }
 }
 
-fn io_err(what: &str, e: impl std::fmt::Display) -> nfsstat3 {
-    tracing::warn!("{what}: {e}");
+fn io_err(what: &'static str, e: impl std::fmt::Display) -> nfsstat3 {
+    tracing::warn!(kind = what, "{what}: {e}");
     nfsstat3::NFS3ERR_IO
 }
 
@@ -2031,12 +2032,13 @@ impl MountFs {
 
     /// Why a catalog file could not be read, for the client. If its data may be somewhere else,
     /// the client asks again later.
-    fn read_err(&self, what: &str, e: Error) -> nfsstat3 {
+    fn read_err(&self, what: &'static str, e: Error) -> nfsstat3 {
         if matches!(e, Error::NotFound(_)) && self.may_have_moved() {
             tracing::info!("{what}: {e}; looking for where it is now");
             return nfsstat3::NFS3ERR_JUKEBOX;
         }
-        io_err(what, e)
+        tracing::warn!(kind = %format!("{what}: {}", e.kind()), "{what}: {e}");
+        nfsstat3::NFS3ERR_IO
     }
 
     /// Data is gone from storage. Whether that may be because another Mac has moved it since the
@@ -2345,6 +2347,7 @@ impl MountFs {
         if n.dir {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
+        self.store.activity.read(&n.name);
         if n.encrypted || (n.method != 0 && n.method != 8) {
             tracing::info!(
                 "zip entry {} is encrypted or uses an unsupported method",
@@ -2781,6 +2784,7 @@ impl MountFs {
                 Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
                 Kind::File => {}
             }
+            self.store.activity.read(v.name());
             let r = self.read_view(id, key, &v, offset, count).await;
             if r.is_err() {
                 // When its upload ended meanwhile, the contents are somewhere else now.
@@ -2866,6 +2870,7 @@ impl MountFs {
                     if let Some(why) = st.ov.unreadable(key) {
                         return Err(io_err("write staged file", why));
                     }
+                    self.store.activity.written(v.name());
                     let staged = v.base_data().is_none();
                     if staged {
                         st.ov.will_change(key).map_err(|e| nfs_err(&e))?;
@@ -3217,6 +3222,7 @@ impl MountFs {
                         .map_err(|e| nfs_err(&e))?;
                     let k = r.key;
                     st.put_file(r, &[]).map_err(|e| nfs_err(&e))?;
+                    self.store.activity.written(&name);
                     st.touch_dir(dir);
                     let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
                     let a = self.attr(&st, &v);
@@ -3253,6 +3259,7 @@ impl MountFs {
         let r = Self::new_row(&mut st, dir, &name, Kind::Dir, mode).map_err(|e| nfs_err(&e))?;
         let k = r.key;
         st.put(r).map_err(|e| nfs_err(&e))?;
+        self.store.activity.written(&name);
         st.touch_dir(dir);
         let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
         let a = self.attr(&st, &v);
@@ -3309,6 +3316,7 @@ impl MountFs {
             None if name.ends_with(ZIP_SUFFIX) => return Err(nfsstat3::NFS3ERR_ROFS),
             None => return Err(nfsstat3::NFS3ERR_NOENT),
         };
+        self.store.activity.written(name);
         self.remove_key(&mut st, k)
     }
 
@@ -3330,6 +3338,7 @@ impl MountFs {
         if sv.kind() == Kind::Dir && st.is_within(td, src) {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
+        self.store.activity.written(&to_name);
         let mut gone = None;
         let mut kept = Vec::new();
         if let Some(dst) = st.lookup(td, &to_name) {
@@ -3572,6 +3581,42 @@ impl MountFs {
             "pages": pages.len(),
             "downloaded": downloaded,
         }))
+    }
+
+    /// Keep `path` offline from now on, and download what is missing in the background. It goes on
+    /// after the vault was locked, and after a lost connection. What there is no room for is
+    /// refused right away, and that includes what is still being downloaded for the others.
+    pub async fn pin_soon(self: &Arc<Self>, path: &str) -> Result<serde_json::Value> {
+        let path = normalize(path);
+        let (me, it) = (self.clone(), path.clone());
+        let (files, all, pages) = tokio::task::spawn_blocking(move || {
+            let nodes = me.files_under(&it)?;
+            let pages = me.pages_of(&nodes)?;
+            let mut all = me.pinned_pages()?;
+            all.extend(pages.iter().copied());
+            Ok::<_, Error>((nodes.len(), all.into_iter().collect::<Vec<_>>(), pages))
+        })
+        .await
+        .map_err(|e| Error::Backend(e.to_string()))??;
+        let missing = self.store.missing_pages(&all).await?;
+        let new: HashSet<PageId> = pages.iter().copied().collect();
+        if missing.iter().any(|p| new.contains(p)) {
+            self.store.check_room(&path, missing.len())?;
+        }
+        {
+            let st = self.st.lock().unwrap();
+            let key = st
+                .find(&path)
+                .ok_or_else(|| Error::NotFound(path.clone()))?;
+            let kept = st.kept(key);
+            self.store.pages.change_pins(|pins| {
+                // It may be there already, under an earlier name.
+                pins.retain(|p, k| st.find_kept(p, k) != Some(key));
+                pins.insert(path.clone(), kept);
+            })?;
+        }
+        self.repin_background();
+        Ok(serde_json::json!({ "path": path, "files": files, "pages": pages.len() }))
     }
 
     pub async fn unpin(self: &Arc<Self>, path: &str) -> Result<serde_json::Value> {

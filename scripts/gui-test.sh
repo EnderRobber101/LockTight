@@ -12,7 +12,8 @@
 # settings), words (a setup that was cut off, new recovery words, a second vault), places (a backup
 # whose folder moved or is empty, the backup of an earlier key), held (Finder edits that wait for a
 # decision, an unfinished upload), gone (a vault whose disk is lost, that another Mac deleted, or
-# without its file list, and how it leaves this Mac).
+# without its file list, and how it leaves this Mac), timer (the automatic lock: the notice before it,
+# putting it off, and copies that it waits for).
 set -uo pipefail
 exec </dev/null
 cd "$(dirname "$0")/.."
@@ -21,7 +22,7 @@ LT="${LT:-$PWD/target/release/locktight}"
     echo "build the test tools first: cargo build --release -p locktight-cli --features test-tools"
     exit 2
 }
-[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held gone
+[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held gone timer
 
 T=$(mktemp -d "${TMPDIR%/}/lt-gui.XXXXXX")
 cleanup() {

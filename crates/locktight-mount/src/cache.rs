@@ -214,6 +214,8 @@ pub struct PageCache {
     pinned: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Tests pretend this much is free (`u64::MAX`: ask the disk).
+    pretend_free: AtomicU64,
 }
 
 /// Something that the person keeps offline, besides its path. Paths change.
@@ -372,6 +374,7 @@ impl PageCache {
             pinned: AtomicU64::new(pinned),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            pretend_free: AtomicU64::new(u64::MAX),
         };
         // Reading works without it, on a full disk for example.
         if !same && let Err(e) = me.save_pins(&pins) {
@@ -484,7 +487,17 @@ impl PageCache {
 
     /// Free space on the disk that holds the cache.
     pub fn disk_free(&self) -> Option<u64> {
-        disk_free(&self.dir)
+        match self.pretend_free.load(Ordering::Relaxed) {
+            u64::MAX => disk_free(&self.dir),
+            free => Some(free),
+        }
+    }
+
+    /// For tests: act as if this many bytes were free.
+    #[doc(hidden)]
+    pub fn pretend_free(&self, free: Option<u64>) {
+        self.pretend_free
+            .store(free.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn path(&self, blob: &[u8; 16], page: u64) -> PathBuf {

@@ -1,5 +1,4 @@
 import LockTightKit
-import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -22,45 +21,66 @@ struct GeneralSettings: View {
     var body: some View {
         @Bindable var settings = model.settings
         Form {
-            Picker("Lock automatically after", selection: $settings.autoLockMinutes) {
-                ForEach(AutoLockPolicy.choices, id: \.self) { m in
-                    Text(AutoLockPolicy.label(m)).tag(m)
+            SwiftUI.Section {
+                Picker("Lock automatically after", selection: $settings.autoLockMinutes) {
+                    ForEach(AutoLockPolicy.choices, id: \.self) { m in
+                        Text(AutoLockPolicy.label(m)).tag(m)
+                    }
                 }
+                note("Counted from unlocking. An upload, a check, a repair, a copy in the LockTight folder and a download of offline files finish first. Copies and downloads get at most 12 hours for that.")
+                Toggle("Tell me 5 minutes before", isOn: $settings.autoLockNotice)
+                    .disabled(settings.autoLockMinutes == nil)
+                note("Save what you have open in the LockTight folder by then. The notification has a button to stay unlocked.")
+                if model.notificationsOff {
+                    HStack {
+                        Label("Notifications are off for LockTight. Only the menu bar shows it.", systemImage: "bell.slash")
+                            .font(.caption).foregroundStyle(Tint.peach.base)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Open System Settings…") { Notifier.openSettings() }.controlSize(.small)
+                    }
+                }
+                Picker("When the Mac goes to sleep", selection: $settings.onSleep) {
+                    ForEach(SleepLock.allCases) { Text($0.label).tag($0) }
+                }
+                note(settings.onSleep.explanation)
             }
-            Text("Counted from unlocking. If an upload, check or repair is running, LockTight locks when it finishes.")
-                .font(.caption).foregroundStyle(.secondary)
-            Picker("When the Mac goes to sleep", selection: $settings.onSleep) {
-                ForEach(SleepLock.allCases) { Text($0.label).tag($0) }
+            SwiftUI.Section {
+                if model.vaults.count > 1 {
+                    VaultPicker()
+                }
+                LabeledContent("In Finder at", value: model.settings.mountURL.path)
+                note("To create or recover another vault, lock LockTight and choose Create or Recover Another Vault in its window.")
             }
-            Text(settings.onSleep.explanation)
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if model.vaults.count > 1 {
-                VaultPicker()
+            SwiftUI.Section {
+                OpenAtLoginToggle()
             }
-            Text("To create or recover another vault, lock LockTight and choose Create or Recover Another Vault in its window.")
-                .font(.caption).foregroundStyle(.secondary)
-            LabeledContent("In Finder at", value: model.settings.mountURL.path)
-            OpenAtLoginToggle()
-            AboutRow()
+            SwiftUI.Section {
+                ProblemReportRow()
+                AboutRow()
+            }
         }
         .formStyle(.grouped)
+        .task { await model.checkNotifications() }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 /// The version, and the licenses that come with the app.
 struct AboutRow: View {
     var body: some View {
-        LabeledContent("LockTight \(info("CFBundleShortVersionString") ?? "") (build \(info("CFBundleVersion") ?? "?"), beta)") {
+        LabeledContent("LockTight \(AppVersion.short), beta") {
             HStack(spacing: 8) {
                 file("License", "LICENSE", nil)
                 file("Third-Party Notices", "THIRD_PARTY_NOTICES", "txt")
             }
         }
-        .help("Built from commit \(info("LTSourceCommit") ?? "unknown")")
+        .help("Built from commit \(AppVersion.info("LTSourceCommit") ?? "unknown")")
     }
-
-    private func info(_ key: String) -> String? { Bundle.main.infoDictionary?[key] as? String }
 
     @ViewBuilder
     func file(_ title: String, _ name: String, _ ext: String?) -> some View {
@@ -71,42 +91,6 @@ struct AboutRow: View {
                 NSWorkspace.shared.open([url], withApplicationAt: textEdit, configuration: NSWorkspace.OpenConfiguration())
             }
         }
-    }
-}
-
-/// Start LockTight when you log in, so scheduled backups and the menu bar icon are there.
-struct OpenAtLoginToggle: View {
-    @State private var enabled = SMAppService.mainApp.status == .enabled
-    @State private var error: String?
-
-    var body: some View {
-        Toggle("Open LockTight when you log in", isOn: Binding(
-            get: { enabled },
-            set: { set($0) }
-        ))
-        if SMAppService.mainApp.status == .requiresApproval {
-            Text("macOS asks you to allow it in System Settings → General → Login Items.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        if let error {
-            Text(error).font(.caption).foregroundStyle(.orange)
-        }
-        Text("Scheduled backups run only while LockTight is open.")
-            .font(.caption).foregroundStyle(.secondary)
-    }
-
-    func set(_ on: Bool) {
-        error = nil
-        do {
-            if on {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
-        } catch {
-            self.error = "macOS didn't allow it: \(error.localizedDescription)"
-        }
-        enabled = SMAppService.mainApp.status == .enabled
     }
 }
 
@@ -146,6 +130,7 @@ struct AutoUploadSettings: View {
                 Text("Pick a time when this Mac is usually on and on your Wi-Fi. LockTight has to be unlocked to upload: if it's locked then, or the Mac is asleep or offline, it uploads at the next chance.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                LoginHint(what: "Automatic uploads")
             }
             SwiftUI.Section {
                 Toggle("Also on phone hotspots and in Low Data Mode", isOn: $settings.autoUploadOnMetered)

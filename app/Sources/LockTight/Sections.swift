@@ -101,7 +101,7 @@ struct ChangesView: View {
         .onChange(of: model.jobRunning) { _, running in
             if !running { Task { await load() } }
         }
-        .confirmationDialog("Replace or delete files on Drive?", isPresented: $confirmUpload) {
+        .confirmationDialog("Replace or delete files in the vault?", isPresented: $confirmUpload) {
             Button("Upload") { if let plan { commit(plan) } }
         } message: {
             Text("This upload replaces or deletes \(plan?.changes.destructiveCount ?? 0) file(s) in the vault. Deleted files can be restored until the next cleanup.")
@@ -377,7 +377,14 @@ struct OfflineView: View {
             if let st = model.status {
                 Text("\(Fmt.bytes(st.ssd.pinnedBytes)) kept offline" + (st.ssd.diskFree.map { " · \(Fmt.bytes($0)) free on this Mac (keeping files offline always leaves 5 GB free)" } ?? "") + " · cache \(Fmt.bytes(st.ssd.bytes)) of \(Fmt.bytes(st.ssd.cap))")
                     .foregroundStyle(.secondary)
-                if let p = st.offlineProblem {
+                if let left = st.inUse?.offlineLeft {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Downloading: \(Fmt.bytes(left)) left. It goes on by itself after a lock or a lost connection.")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if let p = st.offlineProblem {
                     Label("Not all of this is on this Mac yet: \(p). LockTight tries again every 10 minutes.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Tint.peach.base)
                         .fixedSize(horizontal: false, vertical: true)
@@ -405,7 +412,7 @@ struct OfflineView: View {
                 return true
             }
             HStack {
-                if busy { ProgressView().controlSize(.small); Text("Downloading…").foregroundStyle(.secondary) }
+                if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Make Available Offline…", action: choose)
             }
@@ -452,7 +459,8 @@ struct OfflineView: View {
         busy = true
         defer { busy = false }
         for p in paths {
-            do { try await c.send(.pin(p), timeout: 3600) } catch { model.show(error) }
+            // Only what has to be downloaded is worked out here. That takes a moment for a big folder.
+            do { try await c.send(.pin(p), timeout: 300) } catch { model.show(error) }
         }
         await load()
         await model.poll()
@@ -641,7 +649,7 @@ struct CheckView: View {
                 // A lost list is not for a repair, which then points here.
                 if repair?.unrepairable.isEmpty != true {
                     HStack {
-                        Text("Drive lost the vault's newest file list? Publish this Mac's checked copy.")
+                        Text("The vault's newest file list is missing? Publish this Mac's checked copy.")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("Restore File List…") { recoveringCatalog = true }

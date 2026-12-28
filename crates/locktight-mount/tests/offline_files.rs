@@ -1,6 +1,7 @@
 //! What the person keeps offline stays offline: after renames, edits, deletes and restores, here
 //! or on another Mac. And what no longer belongs to it does not stay on the disk for good.
 
+use locktight_core::backend::faulty::FaultyBackend;
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{BackendSpec, DynBackend, RetryPolicy};
 use locktight_core::crypto::KdfParams;
@@ -132,10 +133,28 @@ impl Fx {
         Fx::again(tmp, id, words).await
     }
 
+    /// The same, and the storage is reached through `line`.
+    async fn restart_on(self, line: Arc<FaultyBackend>) -> Fx {
+        let Fx { tmp, v, fs, words } = self;
+        let id = v.vault_id();
+        drop((v, fs));
+        Fx::again_on(tmp, id, words, line).await
+    }
+
     async fn again(tmp: tempfile::TempDir, id: [u8; 16], words: String) -> Fx {
+        let storage = drive(tmp.path()).1;
+        Fx::again_on(tmp, id, words, storage).await
+    }
+
+    async fn again_on(
+        tmp: tempfile::TempDir,
+        id: [u8; 16],
+        words: String,
+        storage: DynBackend,
+    ) -> Fx {
         let root = tmp.path().to_path_buf();
         let home = Home::new(root.join("home")).unwrap();
-        let mut v = Vault::unlock(&home, id, drive(&root).1, b"pass", settings())
+        let mut v = Vault::unlock(&home, id, storage, b"pass", settings())
             .await
             .unwrap();
         let fs = open(&mut v, &root).await;
@@ -419,6 +438,157 @@ async fn what_could_not_be_downloaded_is_said_and_tried_again() {
         "/Docs/keep/e",
     ];
     fx.expect(&["/Docs/keep"], &all).await;
+}
+
+async fn until(what: &str, is: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if is() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The vault locks, or the connection is lost, while a folder is being downloaded for offline use.
+/// It was asked for once, and that is enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_asked_for_is_remembered_before_it_is_here() {
+    let mut fx = Fx::new().await;
+    let root = fx.root();
+    for i in 0..12 {
+        put(&mut fx.v, &root, &format!("/Docs/big/{i}"), 100 + i).await;
+    }
+    let line = Arc::new(FaultyBackend::new(drive(&root).1, 0.0, 1));
+    let fx = fx.restart_on(line.clone()).await;
+    let idle = fx.fs.store.activity.in_use();
+    assert_eq!((idle.offline_left, idle.offline_ago), (None, None));
+    // The first piece takes long.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    line.at_call(0, move || {
+        let _ = wait.recv();
+    });
+    let r = fx.fs.pin_soon("/Docs/big").await.unwrap();
+    assert_eq!(
+        (r["path"].as_str(), r["files"].as_u64()),
+        (Some("/Docs/big"), Some(12))
+    );
+    assert_eq!(fx.fs.pins(), ["/Docs/big", "/Docs/keep"]);
+    let a = &fx.fs.store.activity;
+    until("it is being downloaded", || {
+        a.in_use().offline_left.is_some()
+    })
+    .await;
+    let left = a.in_use().offline_left.unwrap();
+    assert!(left > 0 && left <= (12 * 3) << 20, "{left} bytes are left");
+    assert_eq!(a.in_use().offline_ago, Some(0));
+    assert!(a.moving());
+    assert_eq!(fx.fs.offline_problem(), None);
+    // Now there is no connection. It is not tried again for each of the other pieces.
+    line.set_transient_rate(1.0);
+    go.send(()).unwrap();
+    until("the reason is known", || fx.fs.offline_problem().is_some()).await;
+    assert_eq!(a.in_use().offline_left, None);
+    assert!(!a.moving() || a.in_use().read_ago.is_some());
+    let tries = line.injected();
+    assert!(tries < 60, "{tries} tries without a connection");
+    assert_eq!(fx.fs.pins(), ["/Docs/big", "/Docs/keep"]);
+    // Lock, and unlock when there is one.
+    let fx = fx.restart().await;
+    let mut all = vec!["/Docs/keep/a".to_string(), "/Docs/keep/b".into()];
+    all.extend((0..12).map(|i| format!("/Docs/big/{i}")));
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    fx.expect(&["/Docs/big", "/Docs/keep"], &all).await;
+    until("nothing is left", || {
+        fx.fs.store.activity.in_use().offline_left.is_none()
+    })
+    .await;
+    // It can be taken back, and what is here already is marked at once.
+    fx.fs.unpin("/Docs/big").await.unwrap();
+    fx.expect(&["/Docs/keep"], &["/Docs/keep/a", "/Docs/keep/b"])
+        .await;
+    fx.fs.pin_soon("/Docs/big").await.unwrap();
+    fx.expect(&["/Docs/big", "/Docs/keep"], &all).await;
+    let e = fx.fs.pin_soon("/Docs/nothing").await.unwrap_err();
+    assert!(e.to_string().contains("nothing"), "{e}");
+}
+
+/// Two folders fit one by one, and not together. The second is refused when it is asked for, not
+/// when half of it is here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn there_is_room_for_all_that_is_promised() {
+    const MB: u64 = 1 << 20;
+    let mut fx = Fx::new().await;
+    let root = fx.root();
+    for (dir, i) in [("one", 0), ("one", 1), ("two", 2), ("two", 3)] {
+        put(&mut fx.v, &root, &format!("/Docs/{dir}/{i}"), 200 + i).await;
+    }
+    let line = Arc::new(FaultyBackend::new(drive(&root).1, 0.0, 1));
+    let fx = fx.restart_on(line.clone()).await;
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    line.at_call(0, move || {
+        let _ = wait.recv();
+    });
+    // Each needs 5 or 6 pages of about 1 MB.
+    let free = locktight_mount::data::PIN_RESERVE + 8 * MB;
+    fx.fs.store.pages.pretend_free(Some(free));
+    fx.fs.pin_soon("/Docs/one").await.unwrap();
+    until("it is being downloaded", || {
+        fx.fs.store.activity.in_use().offline_left.is_some()
+    })
+    .await;
+    let e = fx.fs.pin_soon("/Docs/two").await.unwrap_err().to_string();
+    assert!(e.contains("/Docs/two") && e.contains("is free"), "{e}");
+    assert_eq!(fx.fs.pins(), ["/Docs/keep", "/Docs/one"]);
+    go.send(()).unwrap();
+    let keep = ["/Docs/keep/a", "/Docs/keep/b"];
+    let one = ["/Docs/one/0", "/Docs/one/1"];
+    let files = [&keep[..], &one[..]].concat();
+    fx.expect(&["/Docs/keep", "/Docs/one"], &files).await;
+    assert_eq!(fx.fs.offline_problem(), None);
+    fx.fs.pin_soon("/Docs/two").await.unwrap();
+    let files = [&files[..], &["/Docs/two/2", "/Docs/two/3"]].concat();
+    fx.expect(&["/Docs/keep", "/Docs/one", "/Docs/two"], &files)
+        .await;
+}
+
+/// The automatic lock waits while an app copies something into the folder or out of it. A window
+/// that only shows the folder does not hold it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_status_says_when_the_folder_was_last_used() {
+    let mut fx = Fx::new().await;
+    for what in ["read", "write", "folder", "rename", "remove", "looked at"] {
+        fx = fx.restart().await;
+        let (fs, docs) = (fx.fs.clone(), fx.ino("/Docs").await.unwrap());
+        let a = fx.ino("/Docs/keep/a").await.unwrap();
+        assert_eq!(fs.store.activity.in_use(), Default::default(), "{what}");
+        match what {
+            "read" => drop(fs.op_read(a, 0, 1000).await.unwrap()),
+            "write" => drop(fs.op_write(a, 0, b"new").await.unwrap()),
+            "folder" => drop(fs.op_mkdir(docs, &n("new")).await.unwrap()),
+            "rename" => fx.rename(("/Docs", "other"), ("/Docs", "it")).await,
+            "remove" => fs.op_remove(docs, &n("it")).await.unwrap(),
+            _ => {
+                let (id, _) = fs
+                    .op_create(docs, &n(".DS_Store"), Some(sattr3::default()))
+                    .await
+                    .unwrap();
+                fs.op_write(id, 0, b"window").await.unwrap();
+                fs.op_read(id, 0, 1000).await.unwrap();
+                fs.op_getattr(docs).await.unwrap();
+                fs.op_readdir(docs, 0, 100).await.unwrap();
+            }
+        }
+        let now = fs.store.activity.in_use();
+        let used = (now.read_ago.is_some(), now.written_ago.is_some());
+        let want = match what {
+            "read" => (true, false),
+            "looked at" => (false, false),
+            _ => (false, true),
+        };
+        assert_eq!(used, want, "{what}");
+        assert_eq!(fs.store.activity.moving(), what != "looked at", "{what}");
+    }
 }
 
 /// What should be there: files and folders by a number that they keep, and where they are.

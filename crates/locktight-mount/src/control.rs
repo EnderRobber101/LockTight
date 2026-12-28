@@ -165,8 +165,12 @@ pub enum Request {
     Discard {
         path: Option<String>,
     },
+    /// Keep a file or folder on this Mac. With `background`, it is noted at once and downloaded
+    /// while the vault is open; `in_use` in the status says how much is left.
     Pin {
         path: String,
+        #[serde(default)]
+        background: bool,
     },
     Unpin {
         path: String,

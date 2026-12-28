@@ -7,6 +7,7 @@
 //! Blob ids are never reused for different contents (the Active Tail is rewritten under a new
 //! id), so a cached page can never be stale.
 
+use crate::activity::Activity;
 use crate::cache::{PAGE_FRAMES, PageCache, RamCache, RamKey};
 use crate::speed::{Limiter, Speed, SpeedCell};
 use locktight_core::backend::{DynBackend, RetryPolicy, read_around, read_if_good};
@@ -19,7 +20,7 @@ use locktight_core::reader::{BlobLoc, ChunkRef, ReadCtx};
 use locktight_core::{Error, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Semaphore;
 
@@ -61,6 +62,8 @@ pub struct Store {
     bytes_downloaded: AtomicU64,
     requests: AtomicU64,
     prefetched: AtomicU64,
+    /// When apps, and the downloads of what is kept offline, last moved data.
+    pub activity: Activity,
 }
 
 impl Store {
@@ -94,6 +97,7 @@ impl Store {
             bytes_downloaded: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             prefetched: AtomicU64::new(0),
+            activity: Activity::default(),
         })
     }
 
@@ -573,14 +577,25 @@ impl Store {
     /// fetched in parallel, as many at a time as parallel downloads are allowed.
     pub async fn pin_pages(&self, pages: &[PageId], go_on: impl Fn() -> bool) -> Result<()> {
         use futures::StreamExt;
-        let mut s = futures::stream::iter(runs(pages))
+        let runs = runs(pages);
+        let bytes = |p0: u64, p1: u64| (p1 - p0) * self.page_size();
+        let all = runs.iter().map(|(_, p0, p1)| bytes(*p0, *p1)).sum();
+        let left = &self.activity.downloading(all);
+        // Without a connection, or a sign-in, the other downloads fail too, each after a while.
+        let stopped = &AtomicBool::new(false);
+        let mut s = futures::stream::iter(runs)
             .map(|(blob, p0, p1)| {
-                let more = go_on();
+                let more = go_on() && !stopped.load(Ordering::Relaxed);
                 async move {
-                    match more {
+                    let r = match more {
                         true => self.fetch_missing(blob, p0, p1, true).await,
                         false => Ok(()),
+                    };
+                    if r.as_ref().is_err_and(|e| !e.is_about_the_object()) {
+                        stopped.store(true, Ordering::Relaxed);
                     }
+                    left.done(bytes(p0, p1), more && r.is_ok());
+                    r
                 }
             })
             .buffer_unordered(self.speed().downloads());

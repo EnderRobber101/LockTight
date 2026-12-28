@@ -137,6 +137,55 @@ impl From<rusqlite::Error> for Error {
 }
 
 impl Error {
+    /// What kind of error it is, in fixed words that never have the name of a file in them.
+    pub fn kind(&self) -> String {
+        let words = match self {
+            Error::Io(e) => {
+                return match e.raw_os_error() {
+                    Some(n) => format!("io {n}"),
+                    None => format!("io {}", format!("{:?}", e.kind()).to_lowercase()),
+                };
+            }
+            Error::Sql(rusqlite::Error::SqliteFailure(e, _)) => {
+                return format!("sql {}", e.extended_code.get());
+            }
+            Error::Sql(_) => "sql",
+            Error::Json(_) => "json",
+            Error::Crypto(_) => "crypto",
+            Error::BadPassphrase => "wrong passphrase",
+            Error::BadRecoveryKit(_) => "bad recovery kit",
+            Error::KeyPassphraseNeeded => "key passphrase needed",
+            Error::Integrity(_) => "integrity",
+            Error::Backend(_) => "backend",
+            Error::Transient(_) => "transient",
+            Error::Network(_) => "network",
+            Error::NotFound(_) => "not found",
+            Error::StorageGone(_) => "storage gone",
+            Error::VaultGone(_) => "vault gone",
+            Error::Exists(_) => "exists",
+            Error::Invalid(_) => "invalid",
+            Error::Locked(_) => "locked",
+            Error::Rollback(_) => "rollback",
+            Error::Busy(_) => "busy",
+            Error::ReadOnly(_) => "read only",
+            Error::KitPending => "kit pending",
+            Error::PendingUpload(_) => "pending upload",
+            Error::Stale(_) => "stale",
+            Error::Refused(_) => "refused",
+            Error::Auth(_) => "auth",
+            Error::SignedOut => "signed out",
+            Error::SignInKept(_) => "sign-in kept",
+            Error::ApiOff => "api off",
+            Error::DailyLimit => "daily limit",
+            Error::NoRoom(_) => "no room",
+            Error::UploadLost(_) => "upload lost",
+            Error::UploadDamaged(_) => "upload damaged",
+            Error::Cancelled => "cancelled",
+            Error::NewerVersion(_) => "newer version",
+        };
+        words.into()
+    }
+
     /// Whether retrying the same operation may succeed.
     pub fn is_transient(&self) -> bool {
         matches!(self, Error::Transient(_) | Error::Network(_))

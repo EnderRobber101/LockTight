@@ -73,7 +73,8 @@ item says who has to do it.
    without going through macOS's own prompts.
 7. **Version numbers: done for v1 (2026-12-26).** The version (`1.0.0`) and the build number (`1`) are in
    `Cargo.toml`. They go into the app's `Info.plist`, Settings and the name of the installer, and the git tag
-   `v1` marks the source. Raise the build number for every new installer, and the version for each release.
+   `v1` marks the source. Raise the build number for every new installer, and the version for each release. For the
+   next installer it is already raised to `2` (2026-12-27).
 
 ## Still to verify on the real Google Drive
 

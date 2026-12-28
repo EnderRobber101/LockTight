@@ -19,7 +19,7 @@ struct WriteStateBanners: View {
                 Card("An earlier upload did not finish", symbol: "exclamationmark.arrow.circlepath", tint: .peach) {
                     HStack(alignment: .center) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("LockTight stopped partway (\(p.summary)). Nothing more is sent to Drive until you review it.")
+                            Text("LockTight stopped partway (\(p.summary)). Nothing more is uploaded until you review it.")
                                 .fixedSize(horizontal: false, vertical: true)
                             if p.repairInterrupted && !p.resumable {
                                 Text("Finish it from Check & Repair.")
@@ -73,7 +73,7 @@ struct ResumeSheet: View {
                         .foregroundStyle(Tint.mint.base)
                 } else {
                     if let v = p.publishVersion {
-                        Text("This publishes version \(v) of the vault's file list (Drive has version \(p.remoteVersion)). It makes these changes:")
+                        Text("This publishes version \(v) of the vault's file list (version \(p.remoteVersion) is published now). It makes these changes:")
                             .fixedSize(horizontal: false, vertical: true)
                         ScrollView {
                             DiffView(changes: p.changes, summary: p.summary)
@@ -92,7 +92,7 @@ struct ResumeSheet: View {
                     .foregroundStyle(Tint.rose.base)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                HStack { ProgressView().controlSize(.small); Text("Comparing with Drive…").foregroundStyle(.secondary) }
+                HStack { ProgressView().controlSize(.small); Text("Comparing with what is stored…").foregroundStyle(.secondary) }
             }
             HStack {
                 Spacer()
@@ -168,7 +168,7 @@ struct TakeoverSheet: View {
                     .foregroundStyle(Tint.rose.base)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                HStack { ProgressView().controlSize(.small); Text("Checking Drive…").foregroundStyle(.secondary) }
+                HStack { ProgressView().controlSize(.small); Text("Checking what is stored…").foregroundStyle(.secondary) }
             }
             HStack {
                 Spacer()
@@ -215,9 +215,9 @@ struct FileListLostCard: View {
     @State private var deleting = false
 
     var body: some View {
-        Card("Drive lost the newest file list", symbol: "doc.badge.arrow.up", tint: .lavender) {
+        Card("The newest file list is missing", symbol: "doc.badge.arrow.up", tint: .lavender) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("The vault's newest file list is missing on Drive, or an older one is in its place. LockTight does not open it, so that nothing is overwritten. This Mac kept a copy and can put it back.")
+                Text("The vault's newest file list is not in storage, or an older one is in its place. LockTight does not open it, so that nothing is overwritten. This Mac kept a copy and can put it back.")
                     .fixedSize(horizontal: false, vertical: true)
                 if let why = model.fileListLost, !why.isEmpty {
                     Text(why).font(.caption).foregroundStyle(.secondary)
@@ -257,12 +257,12 @@ struct CatalogRecoverySheet: View {
                 TintIcon(symbol: "doc.badge.arrow.up", tint: .lavender, size: 30)
                 Text("Restore the file list from this Mac?").font(.title3.weight(.semibold))
             }
-            Text("Use this only when LockTight reports that the vault's newest file list is missing or was rolled back on Drive. This Mac's copy is checked first.")
+            Text("Use this only when LockTight reports that the vault's newest file list is missing or went back to an older one. This Mac's copy is checked first.")
                 .fixedSize(horizontal: false, vertical: true)
             if let p = plan {
                 details(p)
             } else if working {
-                HStack { ProgressView().controlSize(.small); Text("Checking Drive…").foregroundStyle(.secondary) }
+                HStack { ProgressView().controlSize(.small); Text("Checking what is stored…").foregroundStyle(.secondary) }
             } else if locked {
                 SecureField("Passphrase", text: $passphrase)
                     .textFieldStyle(.roundedBorder)
@@ -307,10 +307,10 @@ struct CatalogRecoverySheet: View {
             }
             GridRow {
                 Text("Checked").foregroundStyle(.secondary)
-                Text(p.signedCopy ? "The signed file, as it was on Drive" : "This Mac's working copy, signed again")
+                Text(p.signedCopy ? "The signed file, as it was published" : "This Mac's working copy, signed again")
             }
             GridRow {
-                Text("On Drive").foregroundStyle(.secondary)
+                Text("In storage").foregroundStyle(.secondary)
                 Text(p.remoteVersions.isEmpty ? "no copies"
                     : p.remoteVersions.map { "version \($0)" }.joined(separator: ", ")
                     + (p.remoteCopyDamaged ? " (this version's copy is damaged)" : ""))
@@ -359,7 +359,7 @@ struct CatalogRecoverySheet: View {
             if locked {
                 try await model.restoreFileList(token: p.token, secrets: ["PASSPHRASE": passphrase])
                 shown = false
-                model.show("The file list is back on Drive. Unlock the vault as usual.")
+                model.show("The file list is back in storage. Unlock the vault as usual.")
             } else if let c = model.control {
                 try await c.send(.catalogRecovery(token: p.token))
                 shown = false

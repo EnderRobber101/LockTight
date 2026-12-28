@@ -18,7 +18,7 @@ struct DeletedView: View {
     }
 
     var body: some View {
-        Page(.deleted, scrolls: false, subtitle: "Deleted files and folders can be restored until Clean Up removes them for good. Until then they still use space on Drive.") {
+        Page(.deleted, scrolls: false, subtitle: "Deleted files and folders can be restored until Clean Up removes them for good. Until then they still use space.") {
             if let j = model.job { Card { JobProgressView(job: j) } }
             List {
                 ForEach(items) { row($0) }
@@ -133,7 +133,7 @@ struct CleanupView: View {
                                         ("Files deleted more than 30 days ago", 30)]
 
     var body: some View {
-        Page(.cleanup, subtitle: "Frees space on Drive: removes deleted files for good, unused and stray blobs, and repacks blobs that are mostly empty or have no parity. Only this vault's files in My Drive/LockTight are touched, and you see exactly what goes first.") {
+        Page(.cleanup, subtitle: "Frees storage space: removes deleted files for good, unused and stray blobs, and repacks blobs that are mostly empty or have no parity. Only this vault's files in \(model.vault?.filesFolder ?? "its folder") are touched, and you see exactly what goes first.") {
             Group {
                 VStack(alignment: .leading, spacing: 14) {
                     if let j = model.job { Card { JobProgressView(job: j) } }
@@ -290,7 +290,7 @@ struct CleanupView: View {
 
     /// What Clean Up never touches.
     func onlyOursText(_ p: CleanupPlanReply) -> String {
-        var t = "Only this vault's own files in My Drive/LockTight are touched: files named with its keys that nothing in it uses."
+        var t = "Only this vault's own files in \(model.vault?.filesFolder ?? "its folder") are touched: files named with its keys that nothing in it uses."
         if let n = p.foreign, n > 0 {
             t += n == 1
                 ? " The 1 other file in that folder (another vault's, a backup's or your own) stays as it is."
@@ -378,7 +378,7 @@ struct InspectView: View {
                             "orphan", "stray", "other"]
 
     var body: some View {
-        Page(.inspect, scrolls: false, subtitle: "Exactly what Google can see in My Drive/LockTight: random names, sizes and encrypted bytes. What each file is, and what it's responsible for, is worked out on this Mac with your keys; Google can't tell any of it.") {
+        Page(.inspect, scrolls: false, subtitle: "Exactly what \(model.vault?.backend == "drive" ? "Google can see in My Drive/LockTight" : "anyone who can open the vault's folder sees"): random names, sizes and encrypted bytes. What each file is, and what it's responsible for, is worked out on this Mac with your keys. Nobody else can tell any of it.") {
             if let r = reply {
                 let rows = r.items.enumerated().map { Row(id: $0.offset, item: $0.element) }
                 summary(r)

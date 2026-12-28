@@ -201,7 +201,7 @@ struct DiskCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .help("Shows exactly what will change on Drive first.")
+                    .help("Shows exactly what will change in the vault first.")
                 }
             }
             .padding(12)
@@ -236,7 +236,7 @@ struct TransferWaitLabel: View {
                 .foregroundStyle(Tint.peach.base)
             }
             Text(patient
-                ? "It continues by itself, however long that takes. What is already on Drive is not sent again.\(staysUnlocked ? " LockTight stays unlocked until then." : "")"
+                ? "It continues by itself, however long that takes. What was already sent is not sent again.\(staysUnlocked ? " LockTight stays unlocked until then." : "")"
                 : "It continues by itself when the connection is back. After 15 minutes it stops, and nothing half done is kept.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -302,8 +302,8 @@ struct JobProgressView: View {
             TransferControls(
                 state: job.kind == "check" ? .fixed : job.transferState, noun: "upload",
                 stopNote: job.kind == "commit"
-                    ? "What it sent so far is removed from Drive. Your Finder changes stay on this Mac, and the next upload starts over. Pause keeps what was sent."
-                    : "What it sent so far is removed from Drive, and none of these files are added to the vault. Pause keeps what was sent.",
+                    ? "What it sent so far is removed again. Your Finder changes stay on this Mac, and the next upload starts over. Pause keeps what was sent."
+                    : "What it sent so far is removed again, and none of these files are added to the vault. Pause keeps what was sent.",
                 pause: { Task { await model.pauseUpload() } },
                 resume: { Task { await model.resumeUpload() } },
                 stop: { Task { await model.stopUpload() } })
@@ -336,7 +336,7 @@ struct DiffView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(summary).font(.headline).fixedSize(horizontal: false, vertical: true)
             if changes.destructiveCount > 0 {
-                Label("\(changes.destructiveCount) file\(changes.destructiveCount == 1 ? "" : "s") on Drive would be replaced or deleted. Deleted files can be restored until the next cleanup.",
+                Label("\(changes.destructiveCount) file\(changes.destructiveCount == 1 ? "" : "s") in the vault would be replaced or deleted. Deleted files can be restored until the next cleanup.",
                       systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Tint.peach.base)
                     .font(.callout)
@@ -500,7 +500,7 @@ struct Page<Content: View>: View {
 
     private var stack: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: subtitle == nil ? .center : .top, spacing: 12) {
                 if let symbol { TintIcon(symbol: symbol, tint: tint, size: 34) }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.title2.weight(.semibold))

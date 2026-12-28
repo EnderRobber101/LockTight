@@ -9,6 +9,12 @@ final class AppSettings {
 
     /// Minutes after unlocking; nil = never.
     var autoLockMinutes: Int? { didSet { d.set(autoLockMinutes ?? 0, forKey: "autoLockMinutes") } }
+    /// A notification a few minutes before that.
+    var autoLockNotice: Bool { didSet { d.set(autoLockNotice, forKey: "autoLockNotice") } }
+    /// The person has answered whether LockTight should open at login.
+    var askedAboutLogin: Bool { didSet { d.set(askedAboutLogin, forKey: "askedAboutLogin") } }
+    /// The person wants no notifications.
+    var askedAboutNotifications: Bool { didSet { d.set(askedAboutNotifications, forKey: "askedAboutNotifications") } }
     var onSleep: SleepLock { didSet { d.set(onSleep.rawValue, forKey: "onSleep") } }
     var internetMode: InternetMode { didSet { d.set(internetMode.rawValue, forKey: "internetMode") } }
     var ssdCache: UInt64 { didSet { d.set(Double(ssdCache), forKey: "ssdCache") } }
@@ -69,12 +75,15 @@ final class AppSettings {
 
     init(defaults: UserDefaults = .standard) {
         d = defaults
-        d.register(defaults: ["autoLockMinutes": 60, "lockOnSleep": true, "slowMode": false,
+        d.register(defaults: ["autoLockMinutes": 60, "autoLockNotice": true, "lockOnSleep": true, "slowMode": false,
                               "ssdCache": Double(10 << 30), "ramCache": Double(1 << 30),
                               "zipFolders": true, "autoUploadEnabled": true, "autoUploadEvery": 1,
                               "autoUploadUnit": "days", "autoUploadStart": 12 * 60, "autoUploadAskAbove": 50])
         let m = d.integer(forKey: "autoLockMinutes")
         autoLockMinutes = m == 0 ? nil : m
+        autoLockNotice = d.bool(forKey: "autoLockNotice")
+        askedAboutLogin = d.bool(forKey: "askedAboutLogin")
+        askedAboutNotifications = d.bool(forKey: "askedAboutNotifications")
         // `lockOnSleep` is the setting before there were three choices.
         onSleep = SleepLock(rawValue: d.string(forKey: "onSleep") ?? "")
             ?? (d.bool(forKey: "lockOnSleep") ? .afterJob : .never)
@@ -212,19 +221,34 @@ final class AppModel {
 
     let settings: AppSettings
     let backups: BackupModel
+    let login: LoginItem
     var phase: Phase = .starting
     var vaults: [VaultEntry] = []
     var status: MountStatus?
+    /// Since the vault gave no answer. Nil: it answered the last time.
+    @ObservationIgnored private var silent: AwakeStopwatch?
     /// The storage overview (room left on Drive, the vault's size, the last check). Refreshed
     /// on unlock, after uploads and repairs, and every 15 minutes.
     var storage: StorageReply?
     var storageUpdated: Date?
     var storageLoading = false
     var mountpoint: String?
+    /// When the time of the automatic lock began: at the unlock, or when it was put off.
     var unlockedAt: Date? {
-        didSet { open = unlockedAt.map { _ in Stopwatch() } }
+        didSet {
+            open = unlockedAt.map { Stopwatch(ago: max(0, -$0.timeIntervalSinceNow)) }
+            lockStep = .open
+        }
     }
     @ObservationIgnored private var open: Stopwatch?
+    /// For the self-tests: what the vault says about the use of the folder.
+    @ObservationIgnored var pretendUse: FolderUse?
+    /// What the timer of the automatic lock says.
+    var lockStep = AutoLockPolicy.Step.open {
+        didSet {
+            if lockStep == .open { Notifier.withdraw(.lockSoon) }
+        }
+    }
     var banner: Banner?
     var section: Section = .overview
     /// Why Touch ID can't be used, or nil if it can.
@@ -287,12 +311,14 @@ final class AppModel {
     init(settings: AppSettings? = nil) {
         self.settings = settings ?? AppSettings()
         backups = BackupModel()
+        login = LoginItem()
     }
 
     /// A model frozen in one state, for screenshots of the views.
-    init(preview phase: Phase, backups: BackupModel? = nil) {
+    init(preview phase: Phase, backups: BackupModel? = nil, login: LoginItem? = nil) {
         settings = AppSettings(defaults: UserDefaults(suiteName: "locktight-preview") ?? .standard)
         self.backups = backups ?? BackupModel(preview: nil, sets: [])
+        self.login = login ?? LoginItem(pretend: .on)
         self.phase = phase
     }
 
@@ -335,9 +361,27 @@ final class AppModel {
         return v.quickUnlock && quickStore.exists(vaultId: v.id)
     }
 
-    var autoLockDeadline: Date? {
-        guard let t = unlockedAt else { return nil }
-        return AutoLockPolicy(minutes: settings.autoLockMinutes).deadline(unlockedAt: t)
+    var autoLock: AutoLockPolicy { AutoLockPolicy(minutes: settings.autoLockMinutes) }
+
+    var autoLockDeadline: Date? { unlockedAt.flatMap { autoLock.deadline(unlockedAt: $0) } }
+
+    /// An app copies files in the LockTight folder right now. Somebody who locks or quits then
+    /// would cut it off.
+    var copying: Bool { status?.inUse?.copying(within: FolderUse.quietByHand) ?? false }
+
+    /// This Mac shows no notifications of LockTight.
+    var notificationsOff = false
+
+    func checkNotifications() async {
+        let off = await Notifier.areOff()
+        if notificationsOff != off { notificationsOff = off }
+    }
+
+    /// Next to the icon in the menu bar: how long until the lock. A notification can be missed, or
+    /// they are turned off.
+    var menuText: String? {
+        guard lockStep == .soon, settings.autoLockNotice, let d = autoLockDeadline else { return nil }
+        return "\(max(1, Int((d.timeIntervalSince(now) / 60).rounded(.up)))) min"
     }
 
     var menuSymbol: String {
@@ -445,6 +489,8 @@ final class AppModel {
 
     func start() async {
         CLI.ignoreSigpipe()
+        Notifier.begin(open: { [weak self] in self?.requestWindow() },
+                       stayUnlocked: { [weak self] in self?.stayUnlocked() })
         guard let bin = CLI.locate() else {
             phase = .noCLI
             requestWindow()
@@ -479,6 +525,7 @@ final class AppModel {
             }
         }
         await refreshVaults()
+        problemLog.begin("\(AppVersion.full), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
         // A menu bar icon alone is easy to miss after installing.
         if phase == .setup { requestWindow() }
         await checkSignIn()
@@ -619,6 +666,10 @@ final class AppModel {
             lastJobSeen = nil
             lockWhenIdle = false
             phase = .unlocked
+            Task {
+                await Notifier.prepare()
+                await checkNotifications()
+            }
             startPolling()
             // Another Mac may have renamed the vault.
             Task { await refreshVaults() }
@@ -683,6 +734,7 @@ final class AppModel {
         socketPath = nil
         mountpoint = nil
         status = nil
+        silent = nil
         storage = nil
         storageUpdated = nil
         storageWarned = nil
@@ -722,7 +774,20 @@ final class AppModel {
             }
             return
         }
+        if copying {
+            lockWhenIdle = true
+            show("An app is copying files in the LockTight folder, so LockTight locks when that is done. Lock Now cuts it off.")
+            return
+        }
         await lockNow()
+    }
+
+    /// The time of the automatic lock starts again. Whoever sits here with the vault open can also
+    /// choose a longer time in Settings, so this takes no passphrase either.
+    func stayUnlocked() {
+        guard phase == .unlocked else { return }
+        unlockedAt = Date()
+        lockWhenIdle = false
     }
 
     /// Lock even if a job is running (quitting).
@@ -775,6 +840,9 @@ final class AppModel {
     /// Before quitting: whether a job would be stopped.
     var quitWouldStopJob: Bool { phase == .unlocked && ownsMount && jobRunning }
 
+    /// Before quitting: whether an app would be cut off in the middle of a copy.
+    var quitWouldCutOffCopy: Bool { phase == .unlocked && ownsMount && copying }
+
     func cancelLockWhenIdle() {
         lockWhenIdle = false
         banner = nil
@@ -783,7 +851,7 @@ final class AppModel {
     func macWillSleep() {
         // A vault that is just being unlocked has the passphrase, and soon the keys.
         guard phase == .unlocked || (phase == .unlocking && daemon != nil) else { return }
-        switch settings.onSleep.action(jobRunning: jobRunning) {
+        switch settings.onSleep.action(busy: jobRunning || copying) {
         case .nothing: break
         case .lockWhenIdle: lockWhenIdle = true
         case .lock: lockBeforeSleep()
@@ -820,22 +888,40 @@ final class AppModel {
         await attachedEnded()
     }
 
-    /// Every 10 s, and after each status poll: the auto-lock timer, lock-when-idle and the
-    /// auto upload.
+    /// Every 10 s, and after each status poll: the auto upload, the sign-in, and a lock that was
+    /// not confirmed.
     private func tick() {
         now = Date()
         if let t = settings.autoUploadsPausedUntil, AutoUploadPause.isOver(t, now: now) { resumeAutoUploads() }
         maybeAutoUpload()
         Task { await checkSignIn() }
         if lockProblem != nil { Task { await retryLock() } }
+    }
+
+    /// The automatic lock, and a lock that waited for something. Only right after the vault was
+    /// asked: a copy may have begun since the answer before.
+    private func checkLock() {
         guard phase == .unlocked, let open else { return }
-        if lockWhenIdle && !jobRunning {
+        let quiet = silent?.elapsed ?? 0
+        let busy = jobRunning && quiet < AutoLockPolicy.longestSilence
+        let use = status?.inUse?.later(by: quiet)
+        if lockWhenIdle && !busy && use?.copying(within: FolderUse.quietByHand) != true {
             Task { await lockNow() }
             return
         }
-        if AutoLockPolicy(minutes: settings.autoLockMinutes).shouldLock(openFor: open.elapsed, jobRunning: jobRunning) {
-            Task { await lockNow() }
-        }
+        let step = autoLock.step(openFor: open.elapsed, jobRunning: jobRunning, use: status?.inUse, silentFor: quiet)
+        guard step != lockStep || step == .lock else { return }
+        let before = lockStep
+        lockStep = step
+        if step == .lock { Task { await lockNow() } }
+        if step == .soon, before == .open, settings.autoLockNotice { tellAboutLock() }
+    }
+
+    private func tellAboutLock() {
+        let first = jobRunning ? "What LockTight does now finishes first. " : ""
+        Notifier.post("LockTight locks in \(Int(AutoLockPolicy.notice / 60)) minutes",
+                      "\(first)Save what you have open in the LockTight folder, or stay unlocked \(autoLock.another).",
+                      force: true, kind: .lockSoon)
     }
 
     // MARK: Auto upload
@@ -1055,9 +1141,11 @@ final class AppModel {
     func poll() async {
         guard let c = control, phase == .unlocked else { return }
         do {
-            let st = try await c.send(.status, as: MountStatus.self, timeout: 10)
+            var st = try await c.send(.status, as: MountStatus.self, timeout: 10)
+            if let pretendUse { st.inUse = pretendUse }
             let previous = status
             status = st
+            silent = nil
             if settings.internetMode != st.internetMode { settings.internetMode = st.internetMode }
             if st.signedOutSince != nil || st.job?.needsSignIn == true {
                 noteSignedOut()
@@ -1087,11 +1175,16 @@ final class AppModel {
             }
             applyNetworkPolicy()
             tick()
+            checkLock()
         } catch {
             if !ownsMount {
                 // The Terminal mount was unmounted.
                 clearUnlocked()
                 await refreshVaults()
+            } else {
+                // It is busy, or it hangs. Then the lock must not wait for it.
+                if silent == nil { silent = AwakeStopwatch() }
+                checkLock()
             }
         }
     }
@@ -1170,7 +1263,7 @@ final class AppModel {
             } else {
                 show("Finder changes uploaded.")
             }
-            Notifier.post("Finder changes uploaded", "Your changes are now in the vault on Google Drive.")
+            Notifier.post("Finder changes uploaded", "Your changes are now in the vault.")
         case "repair":
             show("Repair finished.")
             Notifier.post("Repair finished", "Damaged blobs were rebuilt and checked.")
