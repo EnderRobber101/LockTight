@@ -130,6 +130,8 @@ def page_shell(title: str, active: str, base: str, body_html: str) -> str:
     LockTight · Experimental macOS encrypted storage &amp; backup ·
     <a href="{REPO_URL}" target="_blank" rel="noopener">GitHub</a> ·
     <a href="{REPO_URL}/releases" target="_blank" rel="noopener">Releases</a> ·
+    <a href="{base}/privacy/">Privacy</a> ·
+    <a href="{base}/terms/">Terms</a> ·
     <a href="{REPO_URL}/blob/main/LICENSE" target="_blank" rel="noopener">Apache 2.0 + Commons Clause</a>
   </footer>
 </body>
@@ -328,6 +330,22 @@ def build_doc_page(base: str, fn: str, slug: str, label: str, md_text: str) -> s
     return page_shell(f"{label} — LockTight Docs", "docs", base, body)
 
 
+def build_simple_page(base: str, title: str, source_rel: str, md_text: str) -> str:
+    rendered = render_markdown(md_text, base)
+    body = f"""
+  <main class="container narrow">
+    <div class="doc-meta">
+      <span>Source: <code>{html.escape(source_rel)}</code></span>
+      <a href="{REPO_URL}/blob/main/{html.escape(source_rel)}" target="_blank" rel="noopener">View raw Markdown on GitHub ↗</a>
+    </div>
+    <article class="prose">
+      {rendered}
+    </article>
+  </main>
+"""
+    return page_shell(f"{title} — LockTight", "", base, body)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build LockTight GitHub Pages site")
     parser.add_argument("--base", default="", help="Base URL path (e.g. /LockTight)")
@@ -358,6 +376,19 @@ def main() -> None:
     setup_md = (docs_dir / "SETUP.md").read_text(encoding="utf-8")
     (install_dir / "index.html").write_text(build_install(base, setup_md), encoding="utf-8")
 
+    # Privacy Policy & Terms of Service pages
+    for slug, title, md_name in [
+        ("privacy", "Privacy Policy", "privacy.md"),
+        ("terms", "Terms of Service", "terms.md"),
+    ]:
+        pdir = out_dir / slug
+        pdir.mkdir(parents=True)
+        md_text = (site_src / md_name).read_text(encoding="utf-8")
+        (pdir / "index.html").write_text(
+            build_simple_page(base, title, f"site/{md_name}", md_text),
+            encoding="utf-8",
+        )
+
     # Docs overview + individual rendered docs pages
     docs_out = out_dir / "docs"
     docs_out.mkdir(parents=True)
@@ -375,7 +406,7 @@ def main() -> None:
             encoding="utf-8",
         )
 
-    print(f"Built LockTight site in {out_dir} ({len(DOCS) + 3} HTML pages)")
+    print(f"Built LockTight site in {out_dir} ({len(DOCS) + 5} HTML pages)")
 
 
 if __name__ == "__main__":
