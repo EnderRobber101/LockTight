@@ -92,7 +92,8 @@ Requires **macOS 14 or later on Apple silicon** (M1+).
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, module breakdown, and what the tests cover |
 | [docs/DESIGN.md](docs/DESIGN.md) | Threat model, cryptography spec, file formats, review findings, and known limitations |
 | [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) | Starting point for anyone reviewing the cryptography |
-| [docs/RELEASE.md](docs/RELEASE.md) | Release checklist and what still needs live verification |
+| [docs/RELEASE.md](docs/RELEASE.md) | Release checklist, upgrade compatibility policy, and verification status |
+| [docs/LOCAL_SHARING.md](docs/LOCAL_SHARING.md) | Planned design draft for optional WebDAV-over-HTTPS local/VPN sharing |
 
 ## Repository Layout
 

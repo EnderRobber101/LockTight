@@ -3,6 +3,29 @@
 What is left before LockTight is published, as source code or as an app for other people. Each
 item says who has to do it.
 
+## Compatibility & Migration Policy (Every Release)
+
+Starting from **`v1` (`1.0.0`, build 1)** onward, every new build or release **must** preserve
+user data across upgrades:
+
+1. **Backward compatibility or lossless migration is mandatory.** A newer LockTight release must
+   either open vaults, backups, recovery kits, keyfiles, and local state (`config.json`,
+   `keyfile.json`, `catalog.db`, `stage/`, `cache/`, and app preferences) created by all prior
+   released builds directly, **or** automatically migrate them without losing any files—including
+   uncommitted Finder changes waiting in `stage/`.
+2. **Never mutate existing on-Drive formats or KDF labels in place.** The protocol constants in
+   `crates/locktight-core/src/consts.rs` (`SUITE_V1`, magic bytes, HKDF labels, AAD labels) are
+   immutable. Any format or schema change must introduce a new version identifier, keep full read
+   (or clean upgrade) support for older versions, and fail safely with an "update LockTight" error
+   if an older build encounters a newer format.
+3. **Frozen compatibility fixtures must always pass.** Run `format_v1.rs`
+   (`crates/locktight-core/tests/fixtures/v1`), `third_review.rs` (`fixtures/dc6ac3c`), and
+   `FormatTests.swift` before every release. Never regenerate or overwrite an existing fixture
+   directory—add a new fixture directory alongside older ones when introducing a new format version.
+4. **Document any user-visible upgrade steps.** If an upgrade triggers any one-time user action
+   (such as re-confirming recovery words or reviewing held-back edits), document it under
+   **Updating** in [SETUP.md](SETUP.md) and in the GitHub Release notes before publishing.
+
 ## Status (2026-12-26)
 
 - **Code:** formatted with `rustfmt`, no warnings from the Rust code checker (`cargo clippy`,
