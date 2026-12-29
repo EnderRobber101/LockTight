@@ -256,6 +256,11 @@ impl VaultKeys {
         hkdf_key(self.mk.expose(), salt, &[KDF_LOCK, &self.vault_id])
     }
 
+    /// Key for encrypting local-only WebDAV sharing configuration (`sharing.enc`) on this Mac.
+    pub fn sharing_key(&self) -> SecretKey32 {
+        hkdf_key(self.mk.expose(), &self.vault_id, &[KDF_LOCAL_SHARING])
+    }
+
     /// The catalog signing keypair is derived from MK, so verification never has to trust a public
     /// key read back from Drive.
     pub fn signer(&self) -> HybridSigner {

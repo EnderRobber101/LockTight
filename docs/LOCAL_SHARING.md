@@ -1,7 +1,10 @@
 # Local Network Sharing (WebDAV over HTTPS)
 
-> **Status: Planned / Finalized Design Specification** — Not implemented yet. Ready for Phase 1
-> implementation after design review.
+> **Status: Stage 1 In Progress (Incomplete)** — Core platform-independent Rust engine
+> (`crates/locktight-share`) and its automated security/WebDAV/ACL/pagination test suite are
+> implemented and passing. macOS `locktight-mount` daemon wiring (`VaultFs` → `ShareFs`,
+> `control.rs` requests, interface enumeration) and Phase 2 SwiftUI UI + Bonjour remain to be built
+> on macOS.
 
 ## 1. Goal
 

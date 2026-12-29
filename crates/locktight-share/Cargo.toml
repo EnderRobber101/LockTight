@@ -1,0 +1,39 @@
+[package]
+name = "locktight-share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Optional WebDAV-over-HTTPS local/VPN sharing engine for LockTight"
+
+[dependencies]
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+getrandom = "0.4"
+hex = "0.4"
+hkdf = "0.13"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+ipnet = { version = "2", features = ["serde"] }
+percent-encoding = "2"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12", "std"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", features = ["zeroize"] }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "io-util", "sync", "fs", "rt", "macros", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = "0.1"
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

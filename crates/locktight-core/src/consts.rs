@@ -57,6 +57,7 @@ pub const KDF_LOCAL_WRAP: &[u8] = b"locktight/local-wrap/v1";
 /// AAD domain for the quick-unlock slot (a random key the Mac app keeps sealed by the Secure
 /// Enclave behind Touch ID).
 pub const KDF_QUICK_WRAP: &[u8] = b"locktight/quick-unlock/v1";
+pub const KDF_LOCAL_SHARING: &[u8] = b"locktight/local-sharing/v1";
 pub const KDF_NAMES: &[u8] = b"locktight/names/v1";
 pub const KDF_CONFIG_NAME: &[u8] = b"locktight/config-name/v1";
 pub const KDF_LOCK: &[u8] = b"locktight/lock/v1";

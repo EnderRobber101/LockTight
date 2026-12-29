@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OURS = {"locktight-cli", "locktight-core", "locktight-mount"}
+OURS = {"locktight-cli", "locktight-core", "locktight-mount", "locktight-share"}
 NAMES = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
 # CC0 asks for no notice, and this library ships no file for it.
 NO_TEXT_NEEDED = {"CC0-1.0"}
