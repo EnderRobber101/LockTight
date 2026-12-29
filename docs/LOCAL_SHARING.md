@@ -1,7 +1,7 @@
 # Local Network Sharing (WebDAV over HTTPS)
 
-> **Status: Planned / Design Draft** — Not implemented yet. This document defines the planned
-> architecture, security controls, and UI for optional local-network and VPN-subnet sharing.
+> **Status: Planned / Finalized Design Specification** — Not implemented yet. Ready for Phase 1
+> implementation after design review.
 
 ## 1. Goal
 
@@ -23,18 +23,20 @@ devices (phones, tablets, other computers) on your local network or private VPN 
 
 ## 3. Share Model: Whole Vault & Multiple Scoped Folder Shares
 
-Multiple independent shares are served over a single HTTPS listener (e.g.,
+Multiple independent shares are served over a single per-vault HTTPS listener (e.g.,
 `https://<host>:8443/<slug>/`):
 
-| Field | Design Decision |
+| Field | Finalized Decision |
 |---|---|
+| **Port** | **Fixed configurable port per vault** (default `8443`, editable in the Sharing UI; future additional vaults default to `8444`, `8445`, etc.) so client bookmarks remain stable across unlocks while preserving per-vault daemon isolation |
 | **Share slug** | Mounted at `/<slug>/` (e.g., `/media/`, `/inbox/`, `/vault/`) |
 | **Vault root folder** | `/` (whole vault) or any specific folder inside the vault (e.g., `/Movies`, `/Phone Drops`) |
-| **Permissions (per share)** | **Read-Only** *(default)*, **Read / Write**, or **Drop-box (upload-only)** (can upload new files only; cannot list, overwrite, or delete existing files) |
+| **Permissions (per share)** | **Read-Only** *(default)*, **Read / Write**, or **Drop-box (upload-only)** (upload new files only; cannot list, overwrite, or delete existing files) |
+| **Read-only vault guard** | If this Mac is not the current vault writer (`this_mac_writes == false`) or the 24 recovery words are unconfirmed (`kit == .unfinished`), Read/Write shares are automatically downgraded to Read-Only and Drop-box shares are disabled, with a clear UI banner explaining why |
 | **Credentials (per share)** | Set in the LockTight app; persisted locally and **never changed unless changed/rotated by the user**. Completely separate from the vault passphrase |
-| **Per-share toggle** | Independent **On / Off** toggle for each share. Shares stay pinned to their exact vault path—if the folder is moved, renamed, or deleted, only that share is automatically disabled and highlighted with a yellow/amber warning explaining why |
-| **Master lock behavior** | User-configurable setting with two options: **Always reset to Off when vault locks** *(default)* or **Stay enabled whenever the vault is unlocked** |
-| **Idle auto-off timer** | Optional timer to auto-disable Local Sharing after a period of inactivity (e.g., 30 min, 1 h, 4 h, or **Never**) |
+| **Per-share toggle & path pinning** | Independent **On / Off** toggle per share. Shares stay pinned to their **exact vault path**—if the pinned folder is moved, renamed, or deleted, only that share is automatically disabled and highlighted with a yellow/amber warning explaining why |
+| **Master lock behavior** | User-configurable setting with two choices: **Always reset to Off when vault locks** *(default)* or **Stay enabled whenever the vault is unlocked** |
+| **Idle auto-off timer** | Optional timer to auto-disable Local Sharing after inactivity (e.g., `30 min`, `1 h`, `4 h`, or **Never**) |
 
 ### Example setup
 - `/media/` → `/Movies & Photos`, **Read-Only**, dedicated login for phones/TVs.
@@ -43,21 +45,26 @@ Multiple independent shares are served over a single HTTPS listener (e.g.,
 
 ## 4. Network Reachability, Access Control & Discovery
 
-### Supported Networks
-- **Local LAN** (`192.168.x.x`, `10.x.x.x`, `172.16.x.x–172.31.x.x`, `.local`, IPv6 link-local/ULA)
-- **Tailscale & NetBird VPN subnets** (RFC 6598 CGNAT `100.64.0.0/10`, `utun*`/`wt*` interfaces, and MagicDNS/NetBird hostnames)
-- The Sharing tab displays all reachable URLs grouped by network (e.g., Local Wi-Fi, Tailscale, NetBird).
+### Supported Networks & Interface Binding
+- **Default:** Listen on **all local & VPN interfaces**, covering local LAN (`192.168.x.x`,
+  `10.x.x.x`, `172.16.x.x–172.31.x.x`, `.local`, IPv6 link-local/ULA) and **Tailscale / NetBird**
+  subnets (RFC 6598 CGNAT `100.64.0.0/10`, `utun*`/`wt*` interfaces, and MagicDNS/NetBird hostnames).
+- **Optional interface picker:** Users can also narrow binding to specific interfaces (e.g., home
+  Wi-Fi `en0` or Tailscale `utun*` only).
+- **Public-IP safety guard:** Publicly routable internet IPs are rejected automatically (even in
+  Blocklist mode) unless explicitly added to the Allowlist.
+- The Sharing page displays all reachable URLs grouped by network (Local Wi-Fi, Tailscale, NetBird).
 
 ### IP Access Control (Allowlist / Blocklist)
-Two user-selectable firewall modes enforced at the TLS/HTTP connection layer before auth:
+Two user-selectable firewall modes enforced before authentication:
 1. **Allowlist mode *(Default)*:** Block every IP except explicitly allowed IPs or CIDR subnets
    (e.g., `192.168.1.42`, `100.80.12.5`, `100.64.0.0/10`).
-2. **Blocklist mode *(Optional)*:** Allow connections on bound local/VPN networks except explicitly
-   blocked IPs or CIDR subnets.
+2. **Blocklist mode *(Optional)*:** Allow connections on local/VPN ranges except explicitly blocked
+   IPs or CIDR subnets.
 
-One-click onboarding: when an unlisted device attempts to connect in Allowlist mode, it is
-immediately rejected and appears in the connection log with a one-click **Allow IP** button so the
-user does not have to hunt for the device's IP manually.
+One-click onboarding: when an unlisted device tries to connect in Allowlist mode, it is immediately
+rejected and appears in the Connections table with a one-click **Allow IP** button—no manual IP
+lookup needed.
 
 ### Network Discovery (Bonjour / mDNS)
 - **Toggleable setting (Default: Off):** *"Advertise on local network (Bonjour)"*.
@@ -69,64 +76,73 @@ user does not have to hunt for the device's IP manually.
 
 ## 5. Connection Monitor, Blocking & Scalable Log UI
 
-All connection and attempt tracking runs inside `locktight mount` (in memory only, never uploaded
-or written into `problems.log`) and is queried paginated over `m.sock`:
+All connection and attempt tracking runs in memory inside `locktight mount` (never uploaded or
+written into `problems.log`) and is queried paginated over `m.sock`:
 
-- **Grouped per-IP rows** (cleaner than raw interleaved log lines):
-  - Client IP address + network label (e.g. `LAN`, `Tailscale/VPN`)
+- **Grouped per-IP rows** (cleaner than interleaved raw logs):
+  - Client IP address + network label (`LAN`, `Tailscale/VPN`, etc.)
   - Current status badge (`Active`, `Allowed`, `Blocked`, `Auth failed`)
-  - **Attempt count** (total requests / connection attempts from that IP)
+  - **Attempt count** (total connection/request attempts from that IP)
   - **Last attempt timestamp** (relative time + exact date/time)
   - One-click row actions: **Allow IP** (when blocked) or **Block & Disconnect** (when active/allowed)
-- **Expandable details per IP:** Clicking a row expands to show that IP's recent individual
-  attempts (timestamp, requested share/path, result), capped to a per-IP ring buffer (e.g., last 50
-  events per IP).
-- **Sorting options:**
+- **Expandable details per IP:** Expanding a row shows that IP's recent individual attempts
+  (timestamp, share slug, outcome), bounded to a per-IP ring buffer (last 50 events per IP).
+- **Sorting:**
   - **Last connection attempt** (newest first)
-  - **By IP / Subnet** using true numeric IPv4/IPv6 ordering (`IpAddr` bytes, so `192.168.1.9`
-    sorts before `192.168.1.10` and subnets group naturally)
-- **Filtering & pagination for large lists (1,000+ IPs):**
-  - Paginated in pages of **50 IPs** (requested page-by-page over the control socket so SwiftUI
-    never lays out thousands of rows at once).
+  - **By IP / Subnet** using true numeric IPv4/IPv6 ordering (`IpAddr` integer order so
+    `192.168.1.9` sorts before `192.168.1.10` and subnets group naturally)
+- **Pagination & DoS cap (1,000+ IPs):**
+  - Paginated at **50 IPs per page** on the Rust daemon side so SwiftUI never renders thousands of
+    rows at once and `m.sock` payloads stay small.
   - Filter tabs (`All`, `Active`, `Blocked`) and a **Clear Log** button.
-  - Hard memory cap in the Rust daemon (e.g., LRU limit of 10,000 unique IPs) to prevent memory
-    exhaustion from LAN scanners or floods.
+  - Hard LRU memory cap in Rust (e.g., 10,000 unique IPs) to prevent OOM from LAN scans or floods.
 
-## 6. TLS Certificates & Security Model
+## 6. TLS Certificates, Credentials & Confinement
 
-### TLS (Option A: Simple Self-Signed Certificate)
+### TLS (Self-Signed Certificate)
 - **Mandatory HTTPS (TLS 1.3):** Plain HTTP is never served.
-- **Per-Mac self-signed certificate:** Generated automatically on first enable (with SANs covering
-  the Mac's `.local` hostname, LAN IPs, and Tailscale/NetBird IPs).
-- LockTight displays the certificate's **SHA-256 fingerprint** in the Sharing tab so users can
-  verify it on first connect (accept once in phone/Mac/Linux WebDAV clients).
-- *(Optional future enhancement: allow supplying a custom/Tailscale `*.ts.net` certificate for
-  warning-free access in browsers and stock Windows Explorer without installing a custom Root CA.)*
+- **Per-Mac self-signed certificate:** Generated automatically on first enable with SANs covering
+  the Mac's `.local` hostname, LAN IPs, and Tailscale/NetBird IPs.
+- LockTight displays the certificate's **SHA-256 fingerprint** in the Sharing page for one-time
+  verification on clients.
+- **Stable across DHCP IP changes:** Keep the same certificate when the Mac's DHCP IP changes (so
+  clients using `.local` or Tailscale/NetBird don't see false "certificate changed!" warnings), and
+  display a non-intrusive banner with a one-click **Update Certificate** button whenever a new IP
+  is detected.
+- *(Optional future enhancement: allow supplying a custom/Tailscale `*.ts.net` certificate.)*
 
-### Confinement & Auth Hardening
-- **`ScopedFs` adapter over `VaultFs`:**
-  - Resolves every request strictly inside the share's `root_path`; rejects `..`, NUL bytes, and
-    encoded traversal.
-  - **WebDAV `MOVE` / `COPY` `Destination` header:** Strictly validates that both source and
-    destination stay within the *same* authenticated share's `root_path`.
-  - **Symlinks:** Refuses to read or traverse any symlink target pointing outside the share's
-    `root_path`.
-  - **Drop-box mode:** Allows `PUT` (new files only—refuses overwriting existing files with `409` /
-    `412`) and `MKCOL`; denies `GET`, `PROPFIND` listing, `DELETE`, `MOVE`, and `COPY`.
-- **Share credential storage:** Share passwords are stored locally in the vault's data folder
-  encrypted at rest with **AES-256-GCM** using a dedicated subkey derived from the vault's master
-  key via HKDF-SHA-512 (never uploaded to Google Drive, and completely unreadable while the vault
-  is locked). While unlocked, the Sharing tab masks passwords (`••••••••`) with **Show / Copy
-  Password** and QR code support without triggering extra macOS Keychain prompts on rebuilds.
-- **No share enumeration:** Requests to `/` or unknown share slugs return `401`/`404` without
-  revealing which shares exist.
-- **Brute-force protection:** Constant-time credential verification plus per-IP rate limiting /
-  temporary lockout after repeated failed logins.
-- **Instant kill switch:** Disabling Local Sharing, blocking an IP, toggling a share off, locking
-  the vault, quitting, or sleeping immediately aborts affected connections and stops the listener
-  (zero root or leftover OS daemons).
+### Vault-Key Encrypted Storage & Backward Compatibility
+- **Local-only encrypted file:** All sharing config (shares, passwords, port, interface selection,
+  ACL rules, lock/idle preferences, TLS key/cert) lives in a new optional local file
+  `vaults/<id>/sharing.enc` encrypted at rest with **AES-256-GCM** using a dedicated HKDF-SHA-512
+  subkey (`KDF_LOCAL_SHARING = b"locktight/local-sharing/v1"`) derived from the vault's master key.
+- **Never uploaded to Google Drive** and unreadable while the vault is locked.
+- **Zero `v1` compatibility risk:** No on-Drive format, `config.json`, `keyfile.json`, or
+  `catalog.db` schema is changed; vaults from `v1` (`1.0.0 build 1`) open seamlessly with sharing
+  off by default.
+- While unlocked, the Sharing page masks passwords (`••••••••`) with **Show / Copy Password** and
+  QR code support without triggering extra macOS Keychain prompts on rebuilds.
 
-## 7. Integration with `locktight-mount` & Vault Lifecycle
+### Confinement & Upload Safety (`ScopedFs`)
+- **Path confinement:** Resolves every request strictly under the share's `root_path`; rejects
+  `..`, NUL bytes, and encoded traversal.
+- **WebDAV `MOVE` / `COPY` `Destination` header:** Validates that both source and `Destination`
+  stay inside the *same* authenticated share's `root_path`.
+- **Symlinks:** Refuses to read or traverse any symlink target pointing outside the share's
+  `root_path`.
+- **Drop-box mode:** Allows `PUT` (new files only—returns `409`/`412` on existing paths) and
+  `MKCOL`; denies `GET`, `PROPFIND` listing, `DELETE`, `MOVE`, and `COPY`.
+- **Atomic uploads & disk-space floor:** Buffer each WebDAV `PUT` to a temporary file inside
+  staging and publish into `stage/` only after the full HTTP body completes cleanly. Delete partial
+  temp files immediately on disconnect, enforce LockTight's 5 GB free-disk floor, and handle macOS
+  clutter (`.DS_Store`, `._*`) safely so Finder WebDAV copies do not abort.
+- **No share enumeration & brute-force protection:** Requests to `/` or unknown slugs return
+  `401`/`404` without listing shares; constant-time credential checks + per-IP rate limiting /
+  lockout after repeated auth failures.
+- **Instant kill switch:** Turning off Local Sharing, blocking an IP, toggling a share off, locking
+  the vault, quitting, or sleeping immediately aborts affected connections and stops the listener.
+
+## 7. Auto-Lock, Sleep & Vault Lifecycle
 
 ```text
                     ┌──────────────────────┐
@@ -139,33 +155,73 @@ or written into `problems.log`) and is queried paginated over `m.sock`:
                     └──────────────────────┘
 ```
 
-- **Staging & Pre-Flight Diff:** Writes from Read/Write or Drop-box shares go into the vault's
-  normal `stage/` overlay—showing up in **Finder Changes** and obeying Pre-Flight Diff and
-  bulk-delete guards before uploading to Google Drive.
-- **Activity & open-write tracking:** Active WebDAV transfers/streams feed into `Activity` so
-  auto-lock waits for active transfers; in-progress HTTP `PUT` uploads are tracked cleanly so
-  scheduled uploads never grab half-written files.
-- **Control socket (`control.rs`):** Extended with sharing commands (start/stop listener, manage
-  shares, update ACL mode/IPs, disconnect/block client, fetch paginated IP log).
-- **macOS permission:** Requires `NSLocalNetworkUsageDescription` in `Info.plist` for macOS Local
-  Network privacy prompts.
+- **Activity & auto-lock:** Active WebDAV downloads/streams and uploads feed into `Activity`
+  (`activity.rs`), delaying auto-lock and idle sleep just like Finder copies. Idle mounted clients
+  (not transferring data) do **not** delay auto-lock.
+- **Sleep behavior:** Manual Mac sleep or lid close locks the vault and cuts LAN connections
+  immediately.
+- **Optional keep-awake toggle (when vault auto-lock is set to Never):** Offer an opt-in
+  *"Prevent idle sleep while Local Sharing is active"* switch using LockTight's existing IOKit
+  `IOPMAssertion` (`power.rs`). Clearly note in the UI that macOS hardware still forces sleep if a
+  MacBook lid is closed without external display + AC power (clamshell mode).
+- **Staging & Pre-Flight Diff:** Completed writes from Read/Write or Drop-box shares appear in
+  **Finder Changes** and pass through Pre-Flight Diff and bulk-delete safeguards before uploading
+  to Google Drive.
 
-## 8. Mac App UI: Dedicated Sharing Tab
+## 8. Mac App UI
 
-All sharing controls and connection details live together in a dedicated **Sharing** page/tab:
-- **Master toggle** + lock-behavior option (*Reset to Off on lock* vs. *Stay on whenever unlocked*) +
-  **Idle auto-off timer** (*30 min / 1 h / 4 h / Never*)
-- **Connection Details card:** Copyable URLs (LAN, Tailscale/NetBird), port, TLS SHA-256
-  fingerprint, Bonjour discovery toggle (default Off), and optional QR code per share
-- **Shares list:** Add/edit/remove shares (folder picker, URL slug, Read-Only / Read-Write /
-  Drop-box, username & password management, and an individual **On / Off toggle** per share; shares
-  whose pinned folder was moved/renamed/deleted are auto-disabled and highlighted with an amber/yellow
-  warning badge and message)
-- **Access Control card:** Switch between *Allowlist only (default)* and *Blocklist*, manage
-  allowed/blocked IPs & CIDR subnets
-- **Connections & Attempts card:** Paginated (50/page) per-IP table with sorting (*Last attempt* /
-  *IP & subnet*), filters (*All / Active / Blocked*), expandable per-IP attempt history, and
-  one-click **Allow IP** / **Block & Disconnect** actions
-- **Menu bar indicator:** Shows when Local Sharing is active (active client/share count) with a
-  quick **Turn Off Sharing** action
+- **Main Window sidebar page (`Local Sharing`):**
+  - Master toggle, lock-behavior option (*Reset to Off on lock* vs. *Stay on whenever unlocked*),
+    idle auto-off timer (*30 min / 1 h / 4 h / Never*), and optional keep-awake toggle (when
+    auto-lock = Never).
+  - **Connection Details card:** Editable port (default `8443`), interface selector (*All local &
+    VPN* or specific interfaces), copyable URLs grouped by network (LAN, Tailscale, NetBird), TLS
+    SHA-256 fingerprint (+ **Update Certificate** banner if a new IP is detected), Bonjour toggle
+    (default Off), and per-share QR code.
+  - **Shares list:** Add/edit/remove shares (exact-path folder picker, URL slug, Read-Only /
+    Read-Write / Drop-box, persistent username & password with Show/Copy/Rotate, individual
+    **On / Off** toggle, and amber/yellow auto-disable warning when a pinned folder is moved/missing).
+  - **Access Control card:** *Allowlist only (default)* vs. *Blocklist*, managing IPs and CIDR subnets.
+  - **Connections & Attempts table:** Paginated (50/page), sortable by *Last attempt* or numeric
+    *IP / subnet*, filterable (*All / Active / Blocked*), expandable per-IP attempt history, and
+    one-click **Allow IP** / **Block & Disconnect** buttons.
+- **Menu bar popover:** Compact indicator when Local Sharing is active (share/client count) with a
+  one-click **Turn Off Sharing** button.
 
+## 9. Phased Implementation Plan & Pre-Build Checklist
+
+### Pre-Build Checklist
+1. **Verify dependencies before adding crates:** Audit minimal Rust crates needed (`tokio-rustls`,
+   `rcgen`, `ipnet`, `hyper`/`dav-server` or minimal WebDAV handler) and confirm MSRV >= 1.89 and
+   license compatibility (`scripts/make-notices.py`).
+2. **macOS build & test environment:** Phase 1's pure-Rust logic (`ScopedFs`, ACL, paginated IP
+   tracker, `sharing.enc` crypto, WebDAV server tests) can be built and unit-tested cleanly on
+   Linux or macOS; Phase 2 (SwiftUI page, Bonjour `NetService`, `NSLocalNetworkUsageDescription`
+   in `Info.plist`, full `mount` integration, and real iPhone/Finder/Tailscale testing) runs on
+   macOS.
+3. **Compatibility tests:** Confirm `format_v1.rs` and `FormatTests.swift` remain untouched and
+   green (`docs/RELEASE.md` policy).
+
+### Phase 1 — Rust Engine, Security & Control Protocol (`crates/locktight-core`, `crates/locktight-mount`, `crates/locktight-cli`)
+- Add `KDF_LOCAL_SHARING` constant in `consts.rs` and encrypted `sharing.enc` persistence (strictly
+  local, `0600` permissions).
+- Implement `ScopedFs` wrapper over `VaultFs` with path-traversal, symlink, `Destination` header,
+  Drop-box, read-only vault, atomic temp `PUT`, 5 GB disk floor, and Finder clutter handling.
+- Implement IP ACL (`Allowlist` default / `Blocklist`, CIDR matching, public-IP guard) and bounded
+  per-IP LRU connection/attempt tracker with numeric `IpAddr` sorting and 50/page pagination.
+- Implement TLS 1.3 WebDAV HTTPS listener (self-signed cert via `rcgen` with SANs + SHA-256
+  fingerprint, interface binding, constant-time auth + brute-force lockout, instant shutdown).
+- Extend `control.rs` and `Mount` with sharing control requests + status fields, and write
+  exhaustive automated tests (hostile traversal/symlink/`MOVE` escapes, Drop-box enforcement, ACL
+  blocking, brute-force throttling, interrupted `PUT` cleanup, 1,000+ IP pagination/sorting, and
+  instant disconnect on lock).
+
+### Phase 2 — SwiftUI Mac App & macOS Integration (`app/`, `scripts/build-app.sh`)
+- Add `NSLocalNetworkUsageDescription` to `Info.plist` in `scripts/build-app.sh`.
+- Add `LockTightKit` models and control-client methods for sharing config, shares, ACL, paginated
+  IP log, and certificate status.
+- Build the Main Window **Local Sharing** sidebar page (shares, connection URLs, QR code, TLS
+  fingerprint, interface picker, ACL editor, 50/page IP table) and Menu Bar quick status/Off toggle.
+- Add opt-in Bonjour `_webdavs._tcp` advertisement (default Off) and idle/keep-awake integration.
+- Add `LockTightKitTests`, `GuiStories` / `Snapshot` coverage, and real-device verification with
+  macOS Finder (`⌘K`), iOS WebDAV app, and Tailscale/NetBird.
