@@ -70,9 +70,17 @@ Requires **macOS 14 or later on Apple silicon** (M1+).
 
 ## Quick Start
 
-1. **Install or build:** Follow [docs/SETUP.md](docs/SETUP.md) for the full walkthrough, or build
-   it yourself on a Mac:
+> [!NOTE]
+> **Check the latest commit message before building `main`:** if it ends with `(incomplete)`,
+> `main` currently contains unfinished work-in-progress changes and will not build or work as a
+> complete app. Check out the last known good build commit below (or the latest release tag such as
+> `v1`) before building.
+
+1. **Install or build:** Follow [docs/SETUP.md](docs/SETUP.md) for the full walkthrough (or grab
+   the prebuilt installer from [Releases](https://github.com/EnderRobber101/LockTight/releases)), or
+   build the last known good commit yourself on a Mac:
    ```bash
+   git checkout 8b55706          # last known good build (or `git checkout v1` for the v1 release)
    scripts/build-app.sh          # builds build/LockTight.app
    open build/LockTight.app
    ```
