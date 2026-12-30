@@ -7,6 +7,7 @@ use crate::commit::{self, Prepared};
 use crate::control::{self, MountInfo, Request, Response};
 use crate::data::Store;
 use crate::fs::{MountFs, NfsFs, State, Unnoted};
+use crate::sharing::Sharing;
 use crate::stage::Overlay;
 use locktight_core::consts::APP_NAME;
 use locktight_core::maintenance::{DefragPlan, GcPlan};
@@ -19,7 +20,7 @@ use locktight_core::{Error, Result};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -35,6 +36,11 @@ const RAM_IDLE: Duration = Duration::from_secs(10 * 60);
 const SSD_IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Pull other Macs' changes this often.
 const AUTO_SYNC: Duration = Duration::from_secs(10 * 60);
+/// How many seconds macOS relies on what it knows about a file or folder in the volume before it
+/// asks again: at least, and at most. Its own values are 5 and 60, because a server is usually far
+/// away. This one is on the same Mac, and other devices change files too (Local Sharing, other
+/// Macs). With 60 seconds, a photo from a phone would show up a minute late.
+const ATTR_CACHE: (u32, u32) = (1, 2);
 
 #[derive(Clone, Debug)]
 pub struct MountOptions {
@@ -60,6 +66,9 @@ pub struct Status {
     pub vault_version: u64,
     pub staged_items: usize,
     pub staged_bytes: u64,
+    /// The number of the newest of these changes. Every later one has a higher number, so whoever
+    /// remembers this one knows whether something changed since. 0: nothing is staged.
+    pub last_change: u64,
     /// Staged items that are held back until the person decides (see `stage`).
     pub incomplete_items: usize,
     /// What happened to staged changes that the person did not do.
@@ -92,6 +101,7 @@ pub struct Status {
     pub offline_problem: Option<String>,
     /// What apps do in the folder, and what is being downloaded for it.
     pub in_use: crate::activity::InUse,
+    pub sharing: crate::sharing::Summary,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,6 +114,8 @@ pub struct CommitReport {
     /// What a scheduled upload left out for now, and how many of these were being saved just then.
     pub waiting: Vec<LeftOut>,
     pub being_saved: usize,
+    /// The newest change that it looked at. Those with a higher number came while it ran.
+    pub last_change: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -299,6 +311,8 @@ type VaultInfo = (
 
 pub struct Mount {
     pub fs: Arc<MountFs>,
+    /// Local Sharing. It ends before anything else does.
+    pub sharing: Arc<Sharing>,
     vault: VaultActor,
     /// The speed mode the vault's next job runs with (uploads, restores, checks).
     job_speed: Arc<crate::speed::SpeedCell>,
@@ -320,8 +334,35 @@ pub struct Mount {
     /// The kernel's id of our mount, so that nothing else at the folder is ever unmounted.
     fsid: Mutex<Option<[i32; 2]>>,
     pub shutdown: tokio::sync::Notify,
+    /// For tests: how long macOS seems to need before it lets go of the volume.
+    unmount_takes_ms: AtomicU64,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     info: Mutex<VaultInfo>,
+}
+
+/// Whether this Mac may change the vault: it is the one that writes, and somebody has the recovery
+/// words.
+fn can_write((_, this_mac_writes, kit): &VaultInfo) -> bool {
+    *this_mac_writes && *kit != locktight_core::kit::KitState::Unfinished
+}
+
+/// macOS lets a program that an app started have only 256 files and connections open at once.
+/// Many devices with several connections each would come close to that.
+fn raise_file_limit() {
+    const ENOUGH: libc::rlim_t = 10_240;
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both only read or write the struct.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < ENOUGH {
+            l.rlim_cur = ENOUGH.min(l.rlim_max);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &l) != 0 {
+                tracing::warn!("macOS keeps its limit of open files");
+            }
+        }
+    }
 }
 
 fn uid_gid() -> (u32, u32) {
@@ -542,6 +583,7 @@ impl Mount {
 
         let socket = control::socket_path(&vault_dir);
         let _ = std::fs::remove_file(&socket);
+        raise_file_limit();
         let progress = vault.progress.clone();
         let info = (
             vault.pending_work()?,
@@ -549,7 +591,9 @@ impl Mount {
             vault.kit_state(),
         );
         let job_speed = Arc::new(crate::speed::SpeedCell::new(opts.speed));
+        let (id, key) = (vault.vault_id(), vault.sharing_key());
         let m = Arc::new(Mount {
+            sharing: Sharing::new(fs.clone(), &vault_dir, id, key, can_write(&info)),
             fs,
             vault: VaultActor::spawn(vault, job_speed.clone())?,
             job_speed,
@@ -569,6 +613,7 @@ impl Mount {
             mounted: AtomicBool::new(false),
             fsid: Mutex::new(None),
             shutdown: tokio::sync::Notify::new(),
+            unmount_takes_ms: AtomicU64::new(0),
             tasks: Mutex::new(vec![server]),
             info: Mutex::new(info),
         });
@@ -586,14 +631,17 @@ impl Mount {
             control::info_path(&vault_dir),
             serde_json::to_vec_pretty(&info)?,
         )?;
+        m.sharing.unlocked().await;
         Ok(m)
     }
 
     fn mount_options(&self) -> String {
         let mut o = format!(
             "vers=3,tcp,port={p},mountport={p},soft,intr,timeo=100,retrans=12,locallocks,\
-             rsize=1048576,wsize=1048576,dsize=65536",
-            p = self.port
+             rsize=1048576,wsize=1048576,dsize=65536,acregmin={min},acregmax={max},acdirmin={min},acdirmax={max}",
+            p = self.port,
+            min = ATTR_CACHE.0,
+            max = ATTR_CACHE.1,
         );
         if self.nobrowse {
             o.push_str(",nobrowse");
@@ -656,6 +704,7 @@ impl Mount {
             read_size: 1 << 20,
             write_size: 1 << 20,
             readdir_size: 65536,
+            attr_cache: ATTR_CACHE,
             timeo_tenths: 100,
             retrans: 12,
         });
@@ -719,6 +768,7 @@ impl Mount {
     /// Take the volume away without touching anything else. Without a server, macOS and every
     /// program that uses the folder would wait for it for minutes.
     pub async fn abandon(&self) {
+        self.sharing.kill();
         let id = *self.fsid.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = id {
             let until = std::time::Instant::now() + UNMOUNT_LIMIT;
@@ -731,11 +781,19 @@ impl Mount {
         let _ = std::fs::remove_file(control::info_path(&self.vault_dir));
     }
 
+    /// For tests: as if macOS needed this long before it lets go of the volume.
+    pub fn pretend_slow_unmount(&self, d: Duration) {
+        self.unmount_takes_ms
+            .store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// Unmount within a set time (the NFS server keeps running until the kernel lets go).
     pub async fn unmount(&self, force: bool) -> Result<()> {
         if !self.mounted.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let pretend = self.unmount_takes_ms.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(pretend)).await;
         if let Err(e) = self.fs.settle_all().and_then(|()| self.fs.note_closed()) {
             tracing::warn!("saving staged changes: {e}");
         }
@@ -788,15 +846,24 @@ impl Mount {
     /// With `force` everything stops, whatever macOS does with the volume, so that this process
     /// can end and the keys go with it. If macOS still lists the volume, the reason is returned:
     /// it is empty, and the next unlock removes it.
+    ///
+    /// Local Sharing ends in every case. If the vault stays open, the caller decides whether it
+    /// comes back ([`Sharing::unlocked`]).
     pub async fn stop(&self, force: bool) -> Result<Option<String>> {
+        if force {
+            self.end_upload();
+        }
+        self.sharing.locked().await;
         let left = match self.unmount(force).await {
             Ok(()) => None,
             Err(e) if force => Some(e.to_string()),
             Err(e) => return Err(e),
         };
         // An upload still running or paused (the app quit) ends properly, so what it sent is
-        // removed now and not left for Clean Up.
-        if self.progress.control.stop() {
+        // removed now and not left for Clean Up. One that is publishing its list of files gets the
+        // time for it, or the next start would ask about an unfinished upload.
+        let c = &self.progress.control;
+        if c.stop() || c.is_stopping() || c.is_finishing() {
             let until = std::time::Instant::now() + Duration::from_secs(10);
             while self.job.lock().unwrap().is_some() && std::time::Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -814,6 +881,14 @@ impl Mount {
         self.fs.keep_copy(true);
         self.place.lock().unwrap().take();
         Ok(left)
+    }
+
+    /// Stop an upload, for a process that ends whatever macOS does with the volume. This comes
+    /// before unmounting, which can take macOS many seconds while another network volume hangs: the
+    /// upload would go on in that time. Its last step cannot be stopped, and [`Mount::stop`] waits
+    /// for that.
+    pub fn end_upload(&self) {
+        self.progress.control.stop();
     }
 
     fn start_background(self: &Arc<Self>) {
@@ -904,29 +979,17 @@ impl Mount {
                 }
             }
         });
+        let sharing = tokio::spawn(self.sharing.clone().keep());
         self.tasks
             .lock()
             .unwrap()
-            .extend([flush, maint, cache, lists]);
+            .extend([flush, maint, cache, lists, sharing]);
     }
 
     pub fn status(&self) -> Status {
         let disk = self.fs.disk_room();
         let st = self.fs.st.lock().unwrap();
-        let mut staged = 0;
-        let mut local = 0;
-        for r in st.ov.rows() {
-            if !r.deleted && st.local_only(r.key) {
-                local += st.described_by(r).is_none() as usize;
-            } else if r.is_base() || !r.deleted {
-                staged += 1;
-            }
-        }
-        staged += st
-            .tag_changes()
-            .iter()
-            .filter(|c| st.ov.get(c.key).is_none())
-            .count();
+        let waiting = st.waiting();
         // Each lock is taken and released in its own statement: a guard used inside the
         // struct literal below would live to its end and deadlock `job_view`.
         let job = self.job_view();
@@ -939,11 +1002,12 @@ impl Mount {
             uploads_at_once: self.job_speed.get().uploads(),
             zip_folders: self.fs.zip_folders.load(Ordering::Relaxed),
             vault_version: st.cat.meta_u64("snapshot_version").unwrap_or(0),
-            staged_items: staged,
+            staged_items: waiting.items,
             staged_bytes: st.ov.staged_bytes(),
+            last_change: waiting.last_change,
             incomplete_items: st.ov.incomplete().len(),
             notes: st.ov.notes().to_vec(),
-            local_only_items: local,
+            local_only_items: waiting.local,
             committing: job.as_ref().is_some_and(|j| j.kind == "commit"),
             job,
             last_job,
@@ -957,6 +1021,7 @@ impl Mount {
             disk,
             offline_problem: self.fs.offline_problem(),
             in_use: self.fs.store.activity.in_use(),
+            sharing: self.sharing.summary(),
         }
     }
 
@@ -973,6 +1038,7 @@ impl Mount {
             })
             .await;
         if let Ok((i, notes)) = r {
+            self.sharing.set_writable(can_write(&i));
             *self.info.lock().unwrap() = i;
             for n in notes {
                 if let Err(e) = self.fs.st.lock().unwrap().ov.add_note(n) {
@@ -1782,6 +1848,7 @@ impl Mount {
                         "diff": p.changes.render(200),
                         "being_saved": p.being_saved(),
                         "waiting": p.waiting,
+                        "last_change": p.last_change,
                         "changes": p.changes,
                     })
                 }
@@ -1917,6 +1984,7 @@ impl Mount {
                     serde_json::json!({ "pages_freed": freed, "status": self.status() })
                 }
                 Request::Sync => self.sync().await?,
+                Request::Sharing { ask } => self.sharing.request(ask).await?,
                 Request::Unmount { now } => {
                     if now {
                         // Ending the process is what takes the keys out of memory. Edits that are
@@ -1926,13 +1994,19 @@ impl Mount {
                             // SAFETY: ends the process at once; nothing runs after it.
                             unsafe { libc::_exit(LOCKED_AT_ONCE_EXIT) }
                         });
+                        self.end_upload();
                     } else if self.job_view().is_some() {
                         return Err(Error::Invalid(format!(
                             "{} is running; wait for it (or pause the check) before locking",
                             self.what_runs()
                         )));
                     }
-                    self.unmount(now).await?;
+                    self.sharing.locked().await;
+                    if let Err(e) = self.unmount(now).await {
+                        // The vault is still open.
+                        self.sharing.unlocked().await;
+                        return Err(e);
+                    }
                     self.shutdown.notify_waiters();
                     serde_json::json!({ "unmounted": true, "pid": std::process::id() })
                 }
@@ -2226,7 +2300,7 @@ pub fn preview_for(fs: &MountFs, scheduled: bool) -> Result<Prepared> {
     let mut st = fs.st.lock().unwrap();
     st.ov.check_contents()?;
     st.hold_conflicts()?;
-    commit::prepare_for(&st, scheduled.then_some(commit::QUIET))
+    commit::prepare_for(&st, scheduled.then(|| fs.quiet()))
 }
 
 fn over_limit(prep: &Prepared, max_replaced_or_deleted: Option<usize>) -> Result<()> {
@@ -2346,7 +2420,7 @@ async fn commit_held(
         let mut st = fs.st.lock().unwrap();
         st.ov.check_contents()?;
         st.hold_conflicts()?;
-        let quiet = max_replaced_or_deleted.map(|_| commit::QUIET);
+        let quiet = max_replaced_or_deleted.map(|_| fs.quiet());
         let prep = commit::prepare_for(&st, quiet)?;
         if let Some(t) = token
             && t != prep.token
@@ -2363,6 +2437,7 @@ async fn commit_held(
             version: vault.version(),
             being_saved: prep.being_saved(),
             waiting: prep.waiting,
+            last_change: prep.last_change,
             changes: prep.changes,
             files_uploaded: 0,
             bytes_stored: 0,
@@ -2431,6 +2506,7 @@ async fn commit_held(
         version: vault.version(),
         being_saved: prep.being_saved(),
         waiting: prep.waiting,
+        last_change: prep.last_change,
         changes: prep.changes,
         files_uploaded: files,
         bytes_stored: stored,

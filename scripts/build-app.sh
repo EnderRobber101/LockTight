@@ -94,6 +94,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>LockTight announces that it shares folders, so that your other devices in this network find your Mac. It does that only if you switched it on under Local Sharing.</string>
+    <key>NSBonjourServices</key><array><string>_webdavs._tcp</string></array>
     <key>NSHumanReadableCopyright</key><string>LockTight: post-quantum encrypted storage on Google Drive.</string>
 </dict>
 </plist>

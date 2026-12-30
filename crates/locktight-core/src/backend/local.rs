@@ -471,6 +471,46 @@ impl BlobUpload for LocalUpload {
 mod tests {
     use super::*;
 
+    /// Another program replaces files while this one looks at them. A copy that is gone by the time
+    /// it is read is not a damaged one.
+    #[tokio::test]
+    async fn a_copy_that_goes_away_is_not_a_damaged_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let b = LocalBackend::new(tmp.path());
+        b.prepare().await.unwrap();
+        let root = tmp.path().join(APP_NAME);
+        std::fs::write(root.join("a"), b"whole").unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    std::fs::write(root.join(".new"), b"whole").unwrap();
+                    std::fs::rename(root.join(".new"), root.join("a~2")).unwrap();
+                    std::fs::remove_file(root.join("a~2")).unwrap();
+                }
+            });
+            let looks = s.spawn(|| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let (mut one, mut two, mut wrong) = (0, 0, 0);
+                for _ in 0..20_000 {
+                    let l = rt.block_on(b.get_copies(ObjectKind::Catalog, "a")).unwrap();
+                    wrong += u32::from(l.iter().any(|(_, d)| &d[..] != b"whole"));
+                    match l.len() {
+                        1 => one += 1,
+                        n => two += n / 2,
+                    }
+                }
+                (one, two, wrong)
+            });
+            let seen = looks.join();
+            done.store(true, Ordering::SeqCst);
+            let (one, two, wrong) = seen.unwrap();
+            assert!(one > 0 && two > 0, "{one} {two}");
+            assert_eq!(wrong, 0, "of {}", one + two);
+        });
+    }
+
     /// Nobody empties the trash of a disk, so people have to see it and what it takes.
     #[tokio::test]
     async fn the_trash_is_a_folder_that_people_see() {

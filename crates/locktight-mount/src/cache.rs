@@ -921,46 +921,59 @@ mod tests {
         let all = std::env::var("EVERY_BIT").is_ok();
         let one =
             |at: usize, bit: u8| 1 << (at % 8) == bit && (file[at] != 0 || at.is_multiple_of(61));
-        let flips = (0..file.len() * 8)
+        let flips: Vec<(usize, u8)> = (0..file.len() * 8)
             .map(|i| (i / 8, 1u8 << (i % 8)))
-            .filter(|(at, bit)| all || *at < 128 || one(*at, *bit));
-        let (mut bad, mut n) = (Vec::new(), 0);
-        for (at, bit) in flips {
+            .filter(|(at, bit)| all || *at < 128 || one(*at, *bit))
+            .collect();
+        // What is wrong with the cache in folder `d` then.
+        let goes_on = |d: &Path, at: usize, bit: u8| -> Result<Option<&str>> {
             let mut b = file.clone();
             b[at] ^= bit;
+            let p = d.join("index.db");
             checked_db::remove(&p);
             std::fs::write(&p, b).unwrap();
-            std::fs::write(d.path().join(PINS), &list).unwrap();
-            let _ = std::fs::remove_dir_all(d.path().join("pages"));
-            let goes_on = || -> Result<Option<&str>> {
-                let c = PageCache::open(d.path(), 3000)?;
-                if c.lost_pins() || c.pins().keys().ne(["/kept"]) {
-                    return Ok(Some("what is kept offline"));
-                }
-                c.compare_with_files(&HashSet::new())?;
-                c.put(&[3; 16], 0, &[3; 20], false);
-                c.put(&[4; 16], 7, &[4; 30], true);
-                if c.get(&[3; 16], 0).is_none() || !c.contains(&[4; 16], 7) {
-                    return Ok(Some("a page does not stay"));
-                }
-                if !c.set_pinned(&[([3; 16], 0)].into())?.is_empty() {
-                    return Ok(Some("a page cannot be kept"));
-                }
-                c.mark_pinned(&[3; 16], &[0])?;
-                c.clear_unpinned();
-                if (c.stats().pages, c.stats().pinned_pages) != (1, 1) {
-                    return Ok(Some("pages do not go"));
-                }
-                c.change_pins(|p| p.clear())?;
-                Ok((!PageCache::open(d.path(), 3000)?.pins().is_empty()).then_some("pins stay"))
-            };
-            match goes_on() {
-                Ok(None) => n += 1,
-                Ok(Some(e)) => bad.push(format!("byte {at} ^ {bit}: {e}")),
-                Err(e) => bad.push(format!("byte {at} ^ {bit}: {e}")),
+            std::fs::write(d.join(PINS), &list).unwrap();
+            let _ = std::fs::remove_dir_all(d.join("pages"));
+            let c = PageCache::open(d, 3000)?;
+            if c.lost_pins() || c.pins().keys().ne(["/kept"]) {
+                return Ok(Some("what is kept offline"));
             }
-        }
-        println!("{n} fine, {} bad", bad.len());
+            c.compare_with_files(&HashSet::new())?;
+            c.put(&[3; 16], 0, &[3; 20], false);
+            c.put(&[4; 16], 7, &[4; 30], true);
+            if c.get(&[3; 16], 0).is_none() || !c.contains(&[4; 16], 7) {
+                return Ok(Some("a page does not stay"));
+            }
+            if !c.set_pinned(&[([3; 16], 0)].into())?.is_empty() {
+                return Ok(Some("a page cannot be kept"));
+            }
+            c.mark_pinned(&[3; 16], &[0])?;
+            c.clear_unpinned();
+            if (c.stats().pages, c.stats().pinned_pages) != (1, 1) {
+                return Ok(Some("pages do not go"));
+            }
+            c.change_pins(|p| p.clear())?;
+            Ok((!PageCache::open(d, 3000)?.pins().is_empty()).then_some("pins stay"))
+        };
+        // Most of it is waiting for the disk, so there are some folders at the same time.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let some = || {
+            let d = tempfile::tempdir().unwrap();
+            let mut bad = Vec::new();
+            while let Some((at, bit)) = flips.get(next.fetch_add(1, Ordering::Relaxed)) {
+                match goes_on(d.path(), *at, *bit) {
+                    Ok(None) => {}
+                    Ok(Some(e)) => bad.push(format!("byte {at} ^ {bit}: {e}")),
+                    Err(e) => bad.push(format!("byte {at} ^ {bit}: {e}")),
+                }
+            }
+            bad
+        };
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..6).map(|_| s.spawn(some)).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        println!("{} bits, {} bad", flips.len(), bad.len());
         assert!(bad.is_empty(), "{:#?}", &bad[..bad.len().min(40)]);
     }
 

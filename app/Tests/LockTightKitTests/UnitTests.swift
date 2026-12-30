@@ -908,6 +908,187 @@ final class StorageReplyTests: XCTestCase {
     }
 }
 
+/// Uploads that go by changes: a vault that numbers its changes, and a clock that the test turns.
+final class ChangeWatchTests: XCTestCase {
+    let ten: TimeInterval = 600
+
+    /// A vault in which nothing waits.
+    func idle(_ t: TimeInterval = 0) -> ChangeWatch {
+        var w = ChangeWatch()
+        w.saw(items: 0, bytes: 0, lastChange: 0, at: t)
+        return w
+    }
+
+    func testAChangeWaitsAndEveryFurtherOneStartsTheWaitAgain() {
+        var w = idle()
+        XCTAssertNil(w.due(wait: ten))
+        XCTAssertFalse(w.isWaiting)
+        w.saw(items: 1, bytes: 10, lastChange: 4, at: 100)
+        XCTAssertEqual(w.due(wait: ten), 700)
+        XCTAssertTrue(w.isWaiting)
+        // Polls that say the same change nothing.
+        for t in stride(from: 102.0, to: 690, by: 2) { w.saw(items: 1, bytes: 10, lastChange: 4, at: t) }
+        XCTAssertEqual(w.due(wait: ten), 700)
+        // The same file is saved again, with the same size, just before the end.
+        w.saw(items: 1, bytes: 10, lastChange: 5, at: 698)
+        XCTAssertEqual(w.due(wait: ten), 1298)
+        // Another wait counts from the same change.
+        XCTAssertEqual(w.due(wait: 120), 818)
+        // Uploaded: nothing waits any more, and the next change begins from its own time.
+        w.dealt(with: 5)
+        w.saw(items: 0, bytes: 0, lastChange: 0, at: 1400)
+        XCTAssertNil(w.due(wait: ten))
+        w.saw(items: 1, bytes: 10, lastChange: 6, at: 9000)
+        XCTAssertEqual(w.due(wait: ten), 9600)
+    }
+
+    func testChangesThatNeverStopGoUpAllTheSame() {
+        for wait in ChangeWatch.choices.map({ TimeInterval($0 * 60) }) {
+            var w = idle()
+            var t = 0.0, n: UInt64 = 0
+            // Something is saved every minute, and the upload begins when it is due.
+            while t <= 48 * 3600 {
+                n += 1
+                w.saw(items: 1, bytes: 1, lastChange: n, at: t)
+                if w.due(wait: wait)! <= t { break }
+                t += 60
+            }
+            XCTAssertEqual(t, max(3600, 4 * wait), "\(wait)")
+            // After it the time begins again.
+            w.dealt(with: n)
+            w.saw(items: 1, bytes: 1, lastChange: n + 1, at: t + 60)
+            XCTAssertEqual(w.due(wait: wait), t + 60 + wait)
+        }
+    }
+
+    func testChangesFromBeforeTheUnlockHadTheirWait() {
+        var w = ChangeWatch()
+        XCTAssertNil(w.due(wait: ten), "the vault has not said anything yet")
+        w.saw(items: 3, bytes: 10, lastChange: 40, at: 50)
+        XCTAssertEqual(w.due(wait: ten), 50, "at once")
+        // This Mac is offline, and somebody goes on working in the folder.
+        w.saw(items: 3, bytes: 11, lastChange: 41, at: 80)
+        XCTAssertEqual(w.due(wait: ten), 680)
+        // Tags that were removed before: the vault counts them without knowing when.
+        w = ChangeWatch()
+        w.saw(items: 1, bytes: 0, lastChange: 0, at: 5)
+        XCTAssertEqual(w.due(wait: ten), 5)
+        w.dealt(with: 0)
+        XCTAssertNil(w.due(wait: ten))
+    }
+
+    func testWhatChangesDuringAnUploadGetsAWaitOfItsOwn() {
+        var w = idle()
+        w.saw(items: 2, bytes: 10, lastChange: 8, at: 0)
+        // The upload begins at 600 and looks at 8. Something is saved at 610 and 640.
+        w.saw(items: 3, bytes: 20, lastChange: 9, at: 610)
+        w.saw(items: 3, bytes: 20, lastChange: 10, at: 640)
+        w.dealt(with: 8)
+        XCTAssertEqual(w.due(wait: ten), 1240)
+        // The rest is there still, when the vault says so again.
+        w.saw(items: 1, bytes: 10, lastChange: 10, at: 700)
+        XCTAssertEqual(w.due(wait: ten), 1240)
+        // An upload can look at a change before the vault has told of it.
+        w.dealt(with: 11)
+        w.saw(items: 1, bytes: 10, lastChange: 11, at: 702)
+        XCTAssertNil(w.due(wait: ten))
+        // That one does not count towards the longest wait of the next.
+        w.saw(items: 1, bytes: 10, lastChange: 12, at: 90_000)
+        XCTAssertEqual(w.due(wait: ten), 90_600)
+    }
+
+    func testHeldAndStoppedChangesWaitForAnotherOne() {
+        var w = idle()
+        w.saw(items: 60, bytes: 10, lastChange: 60, at: 0)
+        w.dealt(with: 60) // held for review
+        XCTAssertNil(w.due(wait: ten))
+        XCTAssertFalse(w.isWaiting)
+        w.saw(items: 60, bytes: 10, lastChange: 60, at: 5000)
+        XCTAssertNil(w.due(wait: ten))
+        w.saw(items: 61, bytes: 10, lastChange: 61, at: 6000)
+        XCTAssertEqual(w.due(wait: ten), 6600)
+        w.dealt(with: nil) // stopped by the person
+        XCTAssertNil(w.due(wait: ten))
+        // A change is taken back: the others are no newer for it.
+        w.saw(items: 60, bytes: 10, lastChange: 60, at: 7000)
+        XCTAssertNil(w.due(wait: ten))
+        w.saw(items: 61, bytes: 10, lastChange: 62, at: 8000)
+        XCTAssertEqual(w.due(wait: ten), 8600)
+    }
+
+    func testAFailureAndFilesThatAreBeingSaved() {
+        var w = idle()
+        w.saw(items: 1, bytes: 10, lastChange: 1, at: 0)
+        w.failed(at: 600)
+        XCTAssertEqual(w.due(wait: ten), 1500)
+        XCTAssertTrue(w.triesAgain)
+        // New changes do not try it sooner, and do not put it off.
+        w.saw(items: 1, bytes: 10, lastChange: 2, at: 610)
+        w.saw(items: 1, bytes: 10, lastChange: 3, at: 1400)
+        XCTAssertEqual(w.due(wait: ten), 1500)
+        w.mended()
+        XCTAssertFalse(w.triesAgain)
+        XCTAssertEqual(w.due(wait: ten), 2000)
+        // A file was left out because an app has it open.
+        w.dealt(with: 3)
+        w.lookAgain(at: 2000, wait: ten)
+        XCTAssertTrue(w.triesAgain)
+        XCTAssertEqual(w.due(wait: ten), 2600)
+        var long = w
+        long.lookAgain(at: 2000, wait: 7200)
+        XCTAssertEqual(long.due(wait: 7200), 2900, "after 15 minutes at the latest")
+        // Something else changes meanwhile: that has its own wait, and the file goes with it.
+        w.saw(items: 2, bytes: 10, lastChange: 4, at: 2500)
+        XCTAssertEqual(w.due(wait: ten), 3100)
+        XCTAssertFalse(w.triesAgain)
+        // All of it was uploaded by hand.
+        w.saw(items: 0, bytes: 0, lastChange: 0, at: 2600)
+        XCTAssertNil(w.due(wait: ten))
+        XCTAssertFalse(w.triesAgain)
+    }
+
+    func testAnotherSettingStartsTheWaitAgain() {
+        var w = idle()
+        w.restart(at: 5)
+        XCTAssertNil(w.due(wait: ten))
+        w.saw(items: 1, bytes: 10, lastChange: 1, at: 10)
+        w.dealt(with: 1)
+        w.restart(at: 5000)
+        XCTAssertEqual(w.due(wait: ten), 5600, "what was held or stopped counts again")
+        w = ChangeWatch()
+        w.saw(items: 1, bytes: 10, lastChange: 1, at: 10)
+        w.restart(at: 20)
+        XCTAssertEqual(w.due(wait: ten), 620, "and what was due at once waits")
+    }
+
+    /// A vault that an older version opened in Terminal does not say the number.
+    func testWithoutNumbersOtherCountsAreChanges() {
+        var w = ChangeWatch()
+        w.saw(items: 0, bytes: 0, lastChange: nil, at: 0)
+        XCTAssertNil(w.due(wait: ten))
+        w.saw(items: 1, bytes: 10, lastChange: nil, at: 100)
+        w.saw(items: 1, bytes: 10, lastChange: nil, at: 200)
+        XCTAssertEqual(w.due(wait: ten), 700)
+        w.saw(items: 1, bytes: 12, lastChange: nil, at: 300)
+        XCTAssertEqual(w.due(wait: ten), 900)
+        w.dealt(with: nil)
+        XCTAssertNil(w.due(wait: ten))
+        w.saw(items: 0, bytes: 0, lastChange: nil, at: 1000)
+        w.saw(items: 1, bytes: 12, lastChange: nil, at: 2000)
+        XCTAssertEqual(w.due(wait: ten), 2600)
+    }
+
+    /// The vault's replies as it sends them.
+    func testNumbersInReplies() throws {
+        let j = try LT.decoder.decode(JobResult.self, from: Data(
+            #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"last_change":17,"being_saved":1}}"#.utf8))
+        XCTAssertEqual(j.lastChange, 17)
+        let old = try LT.decoder.decode(JobResult.self, from: Data(
+            #"{"kind":"commit","ok":true,"message":"","finished":5,"data":{"being_saved":1}}"#.utf8))
+        XCTAssertNil(old.lastChange)
+    }
+}
+
 final class AutoUploadScheduleTests: XCTestCase {
     var cal: Calendar = {
         var c = Calendar(identifier: .gregorian)

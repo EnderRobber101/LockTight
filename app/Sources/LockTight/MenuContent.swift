@@ -207,6 +207,7 @@ struct MenuContent: View {
             }
         }
         actions
+        SharingMenuRow { openMain(.sharing) }
 
         if let j = model.job {
             JobProgressView(job: j, compact: true)

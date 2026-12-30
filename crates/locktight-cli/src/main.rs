@@ -1205,6 +1205,7 @@ async fn run_for_app(m: Arc<locktight_mount::mount::Mount>) -> Result<()> {
         }
     };
     // Unmount: politely first, then forced (the app is gone or asked to lock).
+    m.end_upload();
     let mut forced = false;
     loop {
         match m.stop(forced).await {
@@ -2965,6 +2966,14 @@ async fn run(cli: Cli) -> Result<()> {
                 nobrowse: *nobrowse,
             };
             let m = Mount::start(v, opts).await?;
+            #[cfg(feature = "test-tools")]
+            if let Some(d) = test_tools::quiet() {
+                m.fs.pretend_quiet_after(d);
+            }
+            #[cfg(feature = "test-tools")]
+            if let Some(d) = test_tools::unmount_takes() {
+                m.pretend_slow_unmount(d);
+            }
             let s = m.status();
             if *app {
                 return run_for_app(m).await;
@@ -3005,6 +3014,8 @@ async fn run(cli: Cli) -> Result<()> {
                         eprintln!("{e:#}");
                         eprintln!("Press Ctrl-C again to force the unmount.");
                         forced = true;
+                        // The vault stays open until then.
+                        m.sharing.unlocked().await;
                     }
                 }
             }

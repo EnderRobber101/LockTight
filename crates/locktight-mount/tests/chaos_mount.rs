@@ -6,6 +6,8 @@
 //! vault's process is ended at any moment, and another Mac changes the vault now and then, also when
 //! this one has a version of it that was not finished. After every step the folder must show exactly what a
 //! simple model says, byte for byte, and after every complete upload the vault must hold the same.
+//! The number of the last change, which automatic uploads go by, has to go up with every change that
+//! an upload would take, and must not with what macOS does for itself.
 //!
 //! Reproduce a failure with:
 //!   CHAOS_SEED=<seed> CHAOS_OPS=<n> cargo test -p locktight-mount --test chaos_mount mount_seed_1 -- --nocapture
@@ -21,10 +23,11 @@ use locktight_core::format::Geometry;
 use locktight_core::home::Home;
 use locktight_core::lease::Lease;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
-use locktight_mount::fs::MountFs;
+use locktight_mount::fs::{MountFs, Waiting};
 use locktight_mount::mount::{
     CommitReport, MountOptions, build_fs, commit_staged, preview, refresh,
 };
+use locktight_mount::stage::Row;
 use nfsserve::nfs::{filename3, ftype3, nfsstat3, sattr3, set_size3};
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
@@ -949,6 +952,61 @@ impl World {
         }
     }
 
+    fn waiting(&self) -> Waiting {
+        self.fs().st.lock().unwrap().waiting()
+    }
+
+    /// Items of the vault that have one of macOS's names on this Mac. They stay in the vault until
+    /// they are deleted or something else takes their place there, which is a change.
+    fn hidden(&self) -> usize {
+        let fs = self.fs();
+        let st = fs.st.lock().unwrap();
+        let hidden = |r: &&Row| r.is_base() && !r.deleted && st.local_only(r.key);
+        st.ov.rows().filter(hidden).count()
+    }
+
+    /// The folder was `was`, with `before` waiting, and then the person did one thing.
+    fn check_number(&mut self, was: &Model, before: Waiting, hidden: usize, said: usize) {
+        let now = self.waiting();
+        let (old, new) = (uploaded(was), uploaded(&self.hand.model));
+        let is_new = |p: &str| new.get(p).is_some_and(|x| old.get(p) != Some(x));
+        if now.last_change <= before.last_change && new.keys().any(|p| is_new(p)) {
+            // Then it was put back to where the vault has it, and there is nothing to upload. What
+            // is in a folder that was put back has not changed itself.
+            let c = preview(&self.fs()).unwrap().changes;
+            let mut all: Vec<String> = c.renamed.into_iter().map(|r| r.to).collect();
+            all.extend(c.added.into_iter().map(|f| f.path));
+            all.extend(c.overwritten.into_iter().map(|f| f.path));
+            all.extend(c.dirs_created);
+            all.retain(|p| is_new(p) && !is_new(split(p).0));
+            if !all.is_empty() {
+                self.fail(&format!(
+                    "{all:?} changed, and the number of the last change does not say so: \
+                     {before:?}, then {now:?}"
+                ));
+            }
+        }
+        // Whatever takes a name of macOS's stays on this Mac.
+        let to_vault = |l: &String| l.starts_with("move") && !l.ends_with(".DS_Store");
+        if old == new
+            && *was != self.hand.model
+            && !self.hand.log[said..].iter().any(to_vault)
+            && (hidden, self.hidden()) == (0, 0)
+            && now
+                != (Waiting {
+                    local: now.local,
+                    ..before
+                })
+        {
+            self.fail(&format!(
+                "a file of macOS's counts as a change: {before:?}, then {now:?}"
+            ));
+        }
+        if (now.items == 0) != (now.last_change == 0) {
+            self.fail(&format!("which change is waiting? {now:?}"));
+        }
+    }
+
     fn check_nothing_waits(&mut self) {
         let p = preview(&self.fs()).unwrap();
         if !p.is_empty() || !p.changes.incomplete.is_empty() {
@@ -960,6 +1018,10 @@ impl World {
         let l = self.fs().st.lock().unwrap().ov.notes().to_vec();
         if !l.is_empty() {
             self.fail(&format!("notes: {l:?}"));
+        }
+        let w = self.waiting();
+        if (w.items, w.last_change) != (0, 0) {
+            self.fail(&format!("changes seem to be left after an upload: {w:?}"));
         }
     }
 
@@ -1219,11 +1281,21 @@ impl World {
                     "   upload ends: {}",
                     r.as_ref().map_or_else(|e| e.to_string(), |_| "done".into())
                 ));
-                // What a person approved may have changed by the time it goes up.
-                if let Err(e) = r
-                    && !matches!(e, Error::Stale(_))
-                {
-                    self.fail(&format!("upload: {e}"));
+                match r {
+                    // Everything was to go up, so what is left came later, and has to look like it.
+                    Ok(done) if by_hand => {
+                        let w = self.waiting();
+                        if w.items > 0 && w.last_change <= done.last_change {
+                            self.fail(&format!(
+                                "{w:?} is left and seems dealt with by an upload that looked at \
+                                 {}",
+                                done.last_change
+                            ));
+                        }
+                    }
+                    // What a person approved may have changed by the time it goes up.
+                    Ok(_) | Err(Error::Stale(_)) => {}
+                    Err(e) => self.fail(&format!("upload: {e}")),
                 }
             }
             _ => {
@@ -1323,8 +1395,12 @@ impl World {
         }
         match self.hand.rng.random_range(0..100) {
             0..88 => {
+                let was = self.hand.model.clone();
+                let (before, hidden) = (self.waiting(), self.hidden());
+                let said = self.hand.log.len();
                 let fs = self.fs();
                 self.hand.act(&fs).await;
+                self.check_number(&was, before, hidden, said);
             }
             88..90 => {
                 self.hand.log.push("   the process ended".into());

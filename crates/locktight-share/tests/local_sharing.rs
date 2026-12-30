@@ -1,153 +1,25 @@
+mod common;
+
 use base64::Engine as _;
+use common::*;
 use locktight_share::acl::{CompiledAcl, NetworkClass, classify_ip, verify_credentials};
 use locktight_share::config::{
-    AclConfig, AclMode, LockBehavior, ShareConfig, ShareEntry, ShareMode, derive_sharing_key,
+    AclConfig, AclMode, LockBehavior, ShareConfig, ShareMode, derive_sharing_key,
     load_encrypted_config, save_encrypted_config,
 };
 use locktight_share::fs::{MemoryShareFs, TransferKind};
 use locktight_share::server::ShareServer;
 use locktight_share::tls::{generate_self_signed, missing_ips};
-use locktight_share::tracker::{
-    AttemptOutcome, ConnectionTracker, IpFilter, IpLogQuery, IpSort,
-};
+use locktight_share::tracker::{AttemptOutcome, ConnectionTracker, IpFilter, IpLogQuery, IpSort};
 use rustls::ClientConfig;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs;
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use rustls_pki_types::ServerName;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-
-/// Test-only verifier that pins the exact expected self-signed certificate DER bytes.
-#[derive(Debug)]
-struct PinnedCertVerifier(Vec<u8>);
-
-impl ServerCertVerifier for PinnedCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.0.as_slice() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General("certificate mismatch".into()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 must not be negotiated".into()))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &aws_lc_rs::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn tls_connector_for(cert_der_b64: &str) -> TlsConnector {
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(cert_der_b64)
-        .unwrap();
-    let cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier(der)))
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
-}
-
-fn basic_auth(user: &str, pass: &str) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    format!("Basic {encoded}")
-}
-
-/// Send one raw HTTP/1.1 request over TLS 1.3 and return `(status_code, headers_text, body)`.
-async fn https_req(
-    addr: SocketAddr,
-    connector: &TlsConnector,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-) -> (u16, String, Vec<u8>) {
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let sni = ServerName::try_from("127.0.0.1").unwrap();
-    let mut tls = connector.connect(sni, tcp).await.unwrap();
-
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
-    if !body.is_empty() || method == "PUT" {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    tls.write_all(req.as_bytes()).await.unwrap();
-    if !body.is_empty() {
-        tls.write_all(body).await.unwrap();
-    }
-    tls.flush().await.unwrap();
-
-    let mut raw = Vec::new();
-    let _ = tls.read_to_end(&mut raw).await;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("valid HTTP response");
-    let head = String::from_utf8_lossy(&raw[..split]).to_string();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let resp_body = raw[split + 4..].to_vec();
-    (status, head, resp_body)
-}
-
-fn share(id: &str, slug: &str, root: &str, mode: ShareMode, user: &str, pass: &str) -> ShareEntry {
-    ShareEntry {
-        id: id.into(),
-        slug: slug.into(),
-        root_path: root.into(),
-        mode,
-        username: user.into(),
-        password: pass.into(),
-        enabled: true,
-        disabled_reason: None,
-    }
-}
 
 #[test]
 fn encrypted_config_roundtrip_tamper_and_v1_compat() {
@@ -216,16 +88,31 @@ fn encrypted_config_roundtrip_tamper_and_v1_compat() {
 
 #[test]
 fn network_classification_acl_and_public_ip_guard() {
-    assert_eq!(classify_ip("127.0.0.1".parse().unwrap()), NetworkClass::Loopback);
-    assert_eq!(classify_ip("192.168.1.42".parse().unwrap()), NetworkClass::Lan);
+    assert_eq!(
+        classify_ip("127.0.0.1".parse().unwrap()),
+        NetworkClass::Loopback
+    );
+    assert_eq!(
+        classify_ip("192.168.1.42".parse().unwrap()),
+        NetworkClass::Lan
+    );
     assert_eq!(classify_ip("10.0.0.8".parse().unwrap()), NetworkClass::Lan);
-    assert_eq!(classify_ip("100.64.0.1".parse().unwrap()), NetworkClass::Vpn);
-    assert_eq!(classify_ip("100.127.255.254".parse().unwrap()), NetworkClass::Vpn);
+    assert_eq!(
+        classify_ip("100.64.0.1".parse().unwrap()),
+        NetworkClass::Vpn
+    );
+    assert_eq!(
+        classify_ip("100.127.255.254".parse().unwrap()),
+        NetworkClass::Vpn
+    );
     assert_eq!(
         classify_ip("fd7a:115c:a1e0::42".parse().unwrap()),
         NetworkClass::Vpn
     );
-    assert_eq!(classify_ip("8.8.8.8".parse().unwrap()), NetworkClass::Public);
+    assert_eq!(
+        classify_ip("8.8.8.8".parse().unwrap()),
+        NetworkClass::Public
+    );
     assert_eq!(
         classify_ip("::ffff:192.168.1.42".parse().unwrap()),
         NetworkClass::Lan
@@ -238,12 +125,18 @@ fn network_classification_acl_and_public_ip_guard() {
         blocklist: vec!["100.80.0.9".into()],
     })
     .unwrap();
-    assert_eq!(acl.check("192.168.1.42".parse().unwrap()), locktight_share::AclDecision::Allowed);
+    assert_eq!(
+        acl.check("192.168.1.42".parse().unwrap()),
+        locktight_share::AclDecision::Allowed
+    );
     assert_eq!(
         acl.check("::ffff:192.168.1.42".parse().unwrap()),
         locktight_share::AclDecision::Allowed
     );
-    assert_eq!(acl.check("100.80.0.5".parse().unwrap()), locktight_share::AclDecision::Allowed);
+    assert_eq!(
+        acl.check("100.80.0.5".parse().unwrap()),
+        locktight_share::AclDecision::Allowed
+    );
     // Explicit blocklist overrides even CIDR allowlist.
     assert_eq!(
         acl.check("100.80.0.9".parse().unwrap()),
@@ -261,8 +154,14 @@ fn network_classification_acl_and_public_ip_guard() {
         blocklist: vec!["192.168.1.50".into()],
     })
     .unwrap();
-    assert_eq!(bl.check("192.168.1.10".parse().unwrap()), locktight_share::AclDecision::Allowed);
-    assert_eq!(bl.check("100.100.5.5".parse().unwrap()), locktight_share::AclDecision::Allowed);
+    assert_eq!(
+        bl.check("192.168.1.10".parse().unwrap()),
+        locktight_share::AclDecision::Allowed
+    );
+    assert_eq!(
+        bl.check("100.100.5.5".parse().unwrap()),
+        locktight_share::AclDecision::Allowed
+    );
     assert_eq!(
         bl.check("192.168.1.50".parse().unwrap()),
         locktight_share::AclDecision::BlockedByBlocklist
@@ -272,9 +171,24 @@ fn network_classification_acl_and_public_ip_guard() {
         locktight_share::AclDecision::BlockedPublicIp
     );
 
-    assert!(verify_credentials("alice", "Pass-123!", "alice", "Pass-123!"));
-    assert!(!verify_credentials("alice", "Pass-123", "alice", "Pass-123!"));
-    assert!(!verify_credentials("bob", "Pass-123!", "alice", "Pass-123!"));
+    assert!(verify_credentials(
+        "alice",
+        "Pass-123!",
+        "alice",
+        "Pass-123!"
+    ));
+    assert!(!verify_credentials(
+        "alice",
+        "Pass-123",
+        "alice",
+        "Pass-123!"
+    ));
+    assert!(!verify_credentials(
+        "bob",
+        "Pass-123!",
+        "alice",
+        "Pass-123!"
+    ));
 }
 
 #[test]
@@ -338,7 +252,10 @@ fn tracker_pagination_numeric_ip_sorting_expand_and_lru_cap() {
     assert_eq!(by_ip.items[0].ip, vpn_ip);
     assert_eq!(by_ip.items[1].ip, IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)));
     assert_eq!(by_ip.items[9].ip, IpAddr::V4(Ipv4Addr::new(192, 168, 0, 9)));
-    assert_eq!(by_ip.items[10].ip, IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)));
+    assert_eq!(
+        by_ip.items[10].ip,
+        IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10))
+    );
 
     // Last page contains IPv6 at the end.
     let last_ip = tracker.query(&IpLogQuery {
@@ -410,9 +327,30 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
             blocklist: vec![],
         },
         shares: vec![
-            share("media", "media", "/Media", ShareMode::ReadOnly, "tv", "MediaPass-1!"),
-            share("inbox", "inbox", "/Inbox", ShareMode::DropBox, "phone", "InboxPass-2!"),
-            share("work", "work", "/Work", ShareMode::ReadWrite, "me", "WorkPass-3!"),
+            share(
+                "media",
+                "media",
+                "/Media",
+                ShareMode::ReadOnly,
+                "tv",
+                "MediaPass-1!",
+            ),
+            share(
+                "inbox",
+                "inbox",
+                "/Inbox",
+                ShareMode::DropBox,
+                "phone",
+                "InboxPass-2!",
+            ),
+            share(
+                "work",
+                "work",
+                "/Work",
+                ShareMode::ReadWrite,
+                "me",
+                "WorkPass-3!",
+            ),
         ],
         ..Default::default()
     };
@@ -429,7 +367,7 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
     .await
     .unwrap();
     cfg = started_cfg;
-    let addr = handle.listen_addr();
+    let addr = handle.listen_addr().unwrap();
     let conn = tls_connector_for(&cfg.tls.as_ref().unwrap().cert_der_b64);
 
     // 1. Pre-TLS Allowlist blocks 127.0.0.1 and records it for one-click onboarding.
@@ -445,7 +383,10 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
         ..Default::default()
     });
     assert_eq!(log.total_matching, 1);
-    assert_eq!(log.items[0].last_outcome, AttemptOutcome::BlockedNotAllowlisted);
+    assert_eq!(
+        log.items[0].last_outcome,
+        AttemptOutcome::BlockedNotAllowlisted
+    );
 
     // 2. Allow 127.0.0.1 live via hot-reload.
     cfg.acl.allowlist.push("127.0.0.1".into());
@@ -454,8 +395,16 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
     // 3. Zero share enumeration at `/` or unknown share slug.
     let (st, _, _) = https_req(addr, &conn, "GET", "/", &[], b"").await;
     assert_eq!(st, 404);
-    let (st, _, _) = https_req(addr, &conn, "PROPFIND", "/unknown/", &[], b"").await;
-    assert_eq!(st, 404);
+    // It looks the same as a share that exists and wants a login.
+    let (st, head, _) = https_req(addr, &conn, "PROPFIND", "/unknown/", &[], b"").await;
+    assert_eq!(st, 401);
+    let (st, real, _) = https_req(addr, &conn, "PROPFIND", "/media/", &[], b"").await;
+    assert_eq!(st, 401);
+    let same = |h: &str| -> Vec<String> {
+        let lines = h.lines().filter(|l| !l.starts_with("date:"));
+        lines.map(|l| l.replace("unknown", "media")).collect()
+    };
+    assert_eq!(same(&head), same(&real));
 
     // 4. Read-Only share: auth required, PROPFIND hides symlink & .DS_Store, Range works, writes denied.
     let (st, _, _) = https_req(addr, &conn, "PROPFIND", "/media/", &[], b"").await;
@@ -502,7 +451,10 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
     assert_eq!(st, 206);
     assert!(head.contains("bytes 4-9/16"), "{head}");
     assert_eq!(&body, b"456789");
-    assert!(fs.activity_events().contains(&(TransferKind::Read, "song.mp3".into())));
+    assert!(
+        fs.activity_events()
+            .contains(&(TransferKind::Read, "song.mp3".into()))
+    );
 
     // Hostile traversal & symlink escape attempts are all rejected with 403.
     for bad_path in [
@@ -547,7 +499,10 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
     )
     .await;
     assert_eq!(st, 201);
-    assert_eq!(fs.read_raw("/Inbox/photo.jpg").as_deref(), Some(&b"JPEGDATA"[..]));
+    assert_eq!(
+        fs.read_raw("/Inbox/photo.jpg").as_deref(),
+        Some(&b"JPEGDATA"[..])
+    );
 
     // Overwriting existing file in Drop-box must fail (409).
     let (st, _, _) = https_req(
@@ -643,7 +598,10 @@ async fn end_to_end_https_webdav_acl_scoping_dropbox_and_security() {
     )
     .await;
     assert_eq!(st, 201);
-    assert_eq!(fs.read_raw("/Work/renamed.txt").as_deref(), Some(&b"hello world"[..]));
+    assert_eq!(
+        fs.read_raw("/Work/renamed.txt").as_deref(),
+        Some(&b"hello world"[..])
+    );
 
     // 5 GiB free-disk floor blocks writes when disk is low.
     fs.set_free_bytes(Some(4 * 1024 * 1024 * 1024));
@@ -807,7 +765,7 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     .await
     .unwrap();
     cfg = started;
-    let addr = handle.listen_addr();
+    let addr = handle.listen_addr().unwrap();
     let der = base64::engine::general_purpose::STANDARD
         .decode(&cfg.tls.as_ref().unwrap().cert_der_b64)
         .unwrap();
@@ -830,7 +788,15 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     // 2. WebDAV MKCOL, COPY, Overwrite: F (412), LOCK/UNLOCK, and DELETE work end to end.
     let conn = tls_connector_for(&cfg.tls.as_ref().unwrap().cert_der_b64);
     let auth = basic_auth("u", "StrongPass-1!");
-    let (st, _, _) = https_req(addr, &conn, "MKCOL", "/docs/sub", &[("Authorization", &auth)], b"").await;
+    let (st, _, _) = https_req(
+        addr,
+        &conn,
+        "MKCOL",
+        "/docs/sub",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
     assert_eq!(st, 201);
     let (st, _, _) = https_req(
         addr,
@@ -842,7 +808,10 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     )
     .await;
     assert_eq!(st, 201);
-    assert_eq!(fs.read_raw("/Docs/sub/b.txt").as_deref(), Some(&b"alpha"[..]));
+    assert_eq!(
+        fs.read_raw("/Docs/sub/b.txt").as_deref(),
+        Some(&b"alpha"[..])
+    );
     // Overwrite: F refuses clobbering existing destination (412 Precondition Failed).
     let (st, _, _) = https_req(
         addr,
@@ -859,11 +828,22 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     .await;
     assert_eq!(st, 412);
     // Ephemeral LOCK / UNLOCK for Finder Read/Write.
-    let (st, head, _) = https_req(addr, &conn, "LOCK", "/docs/a.txt", &[("Authorization", &auth)], b"").await;
+    let (st, head, _) = https_req(
+        addr,
+        &conn,
+        "LOCK",
+        "/docs/a.txt",
+        &[("Authorization", &auth), ("Depth", "0")],
+        FINDER_LOCK,
+    )
+    .await;
     assert_eq!(st, 200);
     let lock_tok = head
         .lines()
-        .find_map(|l| l.strip_prefix("lock-token: ").or_else(|| l.strip_prefix("Lock-Token: ")))
+        .find_map(|l| {
+            l.strip_prefix("lock-token: ")
+                .or_else(|| l.strip_prefix("Lock-Token: "))
+        })
         .expect("Lock-Token header")
         .trim()
         .to_string();
@@ -877,7 +857,15 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     )
     .await;
     assert_eq!(st, 204);
-    let (st, _, _) = https_req(addr, &conn, "DELETE", "/docs/sub/b.txt", &[("Authorization", &auth)], b"").await;
+    let (st, _, _) = https_req(
+        addr,
+        &conn,
+        "DELETE",
+        "/docs/sub/b.txt",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
     assert_eq!(st, 204);
     assert_eq!(fs.read_raw("/Docs/sub/b.txt"), None);
 
@@ -885,7 +873,9 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     let tcp = TcpStream::connect(addr).await.unwrap();
     let sni = ServerName::try_from("127.0.0.1").unwrap();
     let mut live_tls = conn.connect(sni, tcp).await.unwrap();
-    let req = format!("OPTIONS /docs/ HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\nConnection: keep-alive\r\n\r\n");
+    let req = format!(
+        "OPTIONS /docs/ HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\nConnection: keep-alive\r\n\r\n"
+    );
     live_tls.write_all(req.as_bytes()).await.unwrap();
     live_tls.flush().await.unwrap();
     let mut resp_buf = [0u8; 512];

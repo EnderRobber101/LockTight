@@ -86,7 +86,8 @@ pub trait Backend: Send + Sync {
 
     /// Every object called `name`, each with its own id, oldest first. There are several while a
     /// damaged one is being replaced, or after that was interrupted. One that is far larger than
-    /// it can be, or that cannot be read, comes back empty.
+    /// it can be, or that cannot be read, comes back empty. One that another program removes
+    /// meanwhile is left out: it is not damaged.
     async fn get_copies(&self, kind: ObjectKind, name: &str) -> Result<Vec<(String, Bytes)>> {
         let mut out = Vec::new();
         for o in self.list().await?.into_iter().filter(|o| o.name == name) {
@@ -94,6 +95,7 @@ pub trait Backend: Send + Sync {
                 Bytes::new()
             } else {
                 match self.read_range(&o.id, 0, o.size).await {
+                    Err(Error::NotFound(_)) => continue,
                     // Another copy may be good.
                     Err(e) if e.is_about_the_object() => {
                         tracing::warn!("one copy of a file in storage cannot be read: {e}");

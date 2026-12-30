@@ -13,7 +13,10 @@
 # whose folder moved or is empty, the backup of an earlier key), held (Finder edits that wait for a
 # decision, an unfinished upload), gone (a vault whose disk is lost, that another Mac deleted, or
 # without its file list, and how it leaves this Mac), timer (the automatic lock: the notice before it,
-# putting it off, and copies that it waits for).
+# putting it off, and copies that it waits for), sharing (a folder for
+# another device, who may connect, and everything that ends a connection), changes (uploads that
+# begin some time after the last change), damage (a repair that finds more than was known).
+# The story update is for scripts/upgrade-test.py.
 set -uo pipefail
 exec </dev/null
 cd "$(dirname "$0")/.."
@@ -22,7 +25,7 @@ LT="${LT:-$PWD/target/release/locktight}"
     echo "build the test tools first: cargo build --release -p locktight-cli --features test-tools"
     exit 2
 }
-[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held gone timer
+[ $# -gt 0 ] || set -- vault macs unsent backup cut care upkeep words places held gone timer sharing changes damage
 
 T=$(mktemp -d "${TMPDIR%/}/lt-gui.XXXXXX")
 cleanup() {

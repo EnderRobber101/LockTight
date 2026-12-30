@@ -193,6 +193,10 @@ pub enum Request {
         clear: bool,
     },
     Sync,
+    /// Everything about Local Sharing, see [`crate::sharing::Ask`].
+    Sharing {
+        ask: crate::sharing::Ask,
+    },
     /// Lock. Refused while a job runs, unless `now`: then the job is stopped, and the process that
     /// holds the keys ends within [`LOCK_AT_ONCE`], whatever it waits for. It has ended when the
     /// vault is locked, not when this is answered.

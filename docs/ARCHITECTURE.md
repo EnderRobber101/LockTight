@@ -1,8 +1,8 @@
 # LockTight architecture (Phases 1–4)
 
 This describes what is built: the Rust core (`crates/locktight-core`), the Finder mount
-(`crates/locktight-mount`, Phase 3), the CLI (`crates/locktight-cli`) and the Mac app (`app/`,
-Phase 4). The source of truth for intent is the project plan
+(`crates/locktight-mount`, Phase 3), Local Sharing (`crates/locktight-share`), the CLI
+(`crates/locktight-cli`) and the Mac app (`app/`, Phase 4). The source of truth for intent is the project plan
 (`pqc_gdrive_mac_final_plan.md`). Places where the implementation deliberately differs from it
 are listed in [Deltas from the plan](#deltas-from-the-plan).
 
@@ -72,6 +72,27 @@ The Finder mount (`locktight-mount`):
 | `ino` | File id layout: catalog nodes, staged items, zip entries |
 | `control` | The control socket the CLI and the app use while mounted (status, changes, commit, upload, upload pause, resume and stop, check, repair, pin, mode, cache, sync, unmount), with background jobs and their live progress |
 | `actor` | Runs the vault (whose futures are not `Send`) on its own thread |
+| `sharing` | Local Sharing of the open vault: its settings, when the server runs, what the app is told, and the end at lock and sleep |
+| `fs/shared` | The open vault as Local Sharing sees it (`VaultShare`): by paths, and every change in one step |
+| `networks` | The addresses by which other devices can reach this Mac, sorted into local networks, VPNs, networks of virtual machines and this Mac |
+| `bonjour` | Announces the shares in the local network, if the person wants that |
+
+Local Sharing (`locktight-share`). It knows nothing of the vault, only the trait `ShareFs`:
+
+| Module | Responsibility |
+|---|---|
+| `server` | One listener per address, TLS, HTTP/1.1 (hyper), new settings while it runs, the idle timer |
+| `gate` | Who may connect, and the list of all connections, behind one lock. Cuts connections |
+| `acl` | Kinds of addresses, Allowlist and Blocklist, the guard against the internet, wrong logins |
+| `tls`, `cert` | TLS 1.3 only, this Mac's own certificate and its fingerprint |
+| `webdav` | Every request of RFC 4918 that clients need, and which answer it gets |
+| `fs` | `ScopedFs`: keeps a request inside its share, and to what the share allows. Uploads through a temporary file |
+| `clutter` | The small files that macOS makes for itself, held in memory for a while |
+| `locks` | WebDAV locks, in memory |
+| `body`, `page` | Files and long lists that are sent in pieces, and a folder as a plain web page |
+| `xml`, `dates` | A small XML reader without entities and DTD, and dates as HTTP, WebDAV and certificates want them |
+| `tracker` | The devices that were here or tried to be, with a limit on memory, sorted and in pages |
+| `config` | The settings and their encrypted file (`sharing.enc`) |
 
 ## Key hierarchy
 
@@ -88,6 +109,7 @@ MK ─HKDF-SHA-512─┬─ blob key       salt = blob_id            info "lockt
                  ├─ config MAC key                            info "locktight/config-mac/v1"
                  ├─ name key       (AES-256 PRP for names)    info "locktight/names/v1"
                  ├─ lease key      salt = per-write salt      info "locktight/lock/v1" ‖ vault_id
+                 ├─ sharing key    (`sharing.enc`, this Mac)  info "locktight/local-sharing/v1"
                  └─ signing keys   ML-DSA-87 + Ed25519 seeds  info "locktight/sig/…/v1"
 ```
 
@@ -206,7 +228,8 @@ ways).
 | `stage/stage.db`, `backups/*/index.db` | `checked_db`: a checksum of all rows and of the tables' descriptions, and a second copy (`stage.copy`, `index.copy`) | the second copy takes its place. Without one, waiting files come back in **Recovered Files**, and a backup stores everything again |
 | `backups/*/backup.json` | checksum and a second copy | the second copy |
 | `cache/index.db`, `cache/offline.json` | the list of offline files has a checksum of its own | the cache starts again. What is kept offline is downloaded again |
-| `check/`, `parity/`, `repair-journal.json` | checksums | that part of the work is done again. Without the open parity, the next blobs begin a new group |
+| `check/`, `parity/`, `repair-journal.json` | checksums | that part of the work is done again. Without the open parity, the next blobs begin a new group. `check/known.json` has the damage that is known and not repaired yet; if it is lost, the next check finds that again |
+| `sharing.enc` | AES-256-GCM under the vault's sharing key | Local Sharing stays off and says why. The vault opens as usual. **Start Over…** keeps the file as `sharing.enc.old` and begins with new settings |
 
 * **Checksums of small files** (`home.rs`). The last line of the JSON is `"sum"`, 16 bytes of the SHA-512 of the text before
   it. A file without that line is from an older version and is accepted if it can be read. Whoever edits such a file by
@@ -477,14 +500,16 @@ parity, and the affected files by path.
   with the next object.
 * **Changes while it runs or pauses.** The check compares the vault's version and commit after each object and goes on with
   the new list. Every file counts once. What was repaired in a pause is looked at again.
+* **Known damage** (`check/known.json`) is what checks and repairs have found and nobody has repaired. A new check keeps it, and at
+  its end drops what it has looked at itself: everything after a full one, and only those objects after a `--sample`.
 * **One check at a time** per vault (`check.lock`). A preview changes nothing: only the start of a new check drops a
   paused one, and the preview says so (`CheckPlan::notice`). Who asks for a Full Check while a quick check is paused is
   told which of the two goes on.
 
-**Repair (`repair`).** Damage comes from the listing (missing or wrong-size objects) and the
-last check. Per stripe, `plan_rebuild` picks which members and parity to read; when only frames
+**Repair (`repair`).** Damage comes from the listing (missing or wrong-size objects) and from
+`check/known.json`. Per stripe, `plan_rebuild` picks which members and parity to read; when only frames
 are damaged, only those byte ranges are read from the other members (a few MiB, not 10 GiB).
-Members used to rebuild parity are checked frame by frame on the way. Every rebuilt blob must
+Every member that is read is checked frame by frame on the way (`rebuild_stripe`). Every rebuilt blob must
 pass its header and every frame tag, and every file with bytes in it must match its SHA-512,
 before anything is uploaded. A rebuilt blob is byte-identical to the original (deterministic
 encryption from its id), so it is uploaded under its original name after the damaged copy is
@@ -492,6 +517,10 @@ moved to the trash; parity and extents stay valid. Rebuilt parity gets a fresh n
 object goes to the trash. A lost Active Tail is re-uploaded from this Mac's copy. More damage
 than a stripe's parity covers leaves that stripe untouched and lists the affected files.
 
+* **Damage that nobody knew.** If a member or a parity object turns out to be damaged while it is read, the rest of the stripe is
+  read too, all that is found is noted (`note_damage`), and nothing in that stripe is written. The result lists it with
+  `more damage was found in its group`, and the next preview counts with it. A repair that has rebuilt nothing publishes no
+  version.
 * **A lost tail without a copy.** If the newest blob is damaged and this Mac has no copy of it, it is closed as it is: it
   becomes an ordinary blob with damage, and new files go into a new one. The vault opens on a new Mac in any case.
 * **Next to other damage.** A group that can be rebuilt is rebuilt, also if one of its files has more bytes in a blob that
@@ -524,7 +553,9 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
   then shows "LockTight" in its sidebar and as the volume name, instead of "127.0.0.1" and the
   secret export path (OrbStack does the same). If the kernel refuses that call, `mount_nfs` is
   used instead: same behavior, shown as 127.0.0.1.
-* **Options:** `soft,intr` with tuned timeouts, so a stuck server cannot hang Finder forever.
+* **Options:** `soft,intr` with tuned timeouts, so a stuck server cannot hang Finder forever. macOS keeps what it knows
+  about files and folders for 1 to 2 seconds (`acregmin` and the like; macOS itself takes 5 to 60), because other devices
+  can change them through Local Sharing.
   `locallocks` keeps advisory locks on the Mac (earlier versions also passed `nolocks`, which
   `mount_nfs` let win, so file locking was off).
 * **Vendored library:** the patches live in `vendor/nfsserve` and are listed in its README.
@@ -602,6 +633,8 @@ with macOS's built-in NFS client. No kernel extension and no macFUSE are needed.
 * **Names** are found in each Unicode spelling, because Foundation asks for the decomposed form (`é` as two letters)
   whichever one the folder shows. An exact match goes first. Names can have 255 UTF-16 units, as on APFS.
 * **Dates** are whole seconds (`fsinfo.time_delta`), before and after an upload.
+* **New contents need a new date.** macOS notices them by nothing else. So contents that come from another device always
+  get another time than the old ones had (`time_after` in `fs.rs`), also twice within one second.
 * **New folders** get the permissions that were asked for.
 * **Folder depth** ends at 1,000 levels.
 * **Every request gets an answer,** also one that fails inside LockTight.
@@ -727,6 +760,79 @@ other app, such as Terminal, LLM tools or editors, needs the "Network Volumes" p
 Privacy & Security → Files & Folders, and macOS asks the first time. Without it, reads fail with
 "Operation not permitted" before they reach LockTight.
 
+## Local Sharing
+
+Other devices in the local network or a VPN can open chosen folders of the open vault, by WebDAV over HTTPS. The design is
+in [LOCAL_SHARING.md](LOCAL_SHARING.md), the reasons are in DESIGN.md §14. The server runs inside `locktight mount`,
+because that process has the open vault.
+
+```
+another device ──TLS 1.3──► gate (address) ──► login of the share ──► ScopedFs ──► VaultShare ──► the mount's own view
+                            before anything     by constant time       inside the    one step      (staging, caches)
+                            is read                                    share only    or nothing
+```
+
+**Settings.** `sharing.enc` = `"LTSH" ‖ version u16 ‖ nonce [12] ‖ AES-256-GCM(JSON)`, with
+`"locktight/local-sharing-config/v1" ‖ vault_id` as associated data. The key comes from the master key, so nothing can read
+the file while the vault is locked. It has the shares with their passwords, the port, the networks, the allowed and
+blocked addresses, and the certificate with its key. It is written to a file of its own first (mode 0600) and is never
+uploaded. A file from a newer version is left as it is.
+
+**When it runs** (`settle`). There is one place that makes what runs match the settings: after each change, every 3 seconds
+for networks and folders that come and go, and after an event of the server. Sharing starts after unlocking only if the
+person chose that. `locked()` stops it before anything else happens to the vault, and comes back only when no
+device is connected and no change is being made any more. If the volume cannot be unmounted, sharing begins again with
+the vault. Before sleep the app sends `sleep` and macOS waits for the answer; `awake` starts it again.
+
+**Which addresses** (`networks.rs`). The server listens on each address by itself and never on `0.0.0.0`. An address that the
+internet can reach is never used. Networks in which only this Mac and its virtual machines are have to be chosen by
+hand. `100.64.0.0/10` is private on a VPN connection only. Before it listens, it tries the port without
+`SO_REUSEADDR`, because macOS would otherwise share it with a program that has it on every address.
+
+**The way in.**
+1. `Gate::enter` checks the address before TLS begins. The rules and the list of connections have one lock, so a
+   change of the rules always finds everyone it concerns.
+2. TLS 1.3 with `aws-lc-rs`, by X25519MLKEM768 if the device knows it. The handshake has 10 seconds.
+3. HTTP Basic with the login of the share, compared in constant time. A name that is no share gets the same `401` after
+   the same work. Too many wrong logins give `429`.
+4. `ScopedFs` puts the path together from its parts. `..`, NUL, encoded slashes and links are refused, and the
+   `Destination` of `MOVE` and `COPY` has to be in the same share.
+
+**The way out** (`cut.rs`). When a connection is cut, its work is dropped, so nothing more is read from the vault. What
+macOS has already taken over, at most some megabytes, can go on for a quarter of a second. A device that takes it hears
+a normal end after it. A device that has no room for more gets a reset, and the rest is thrown away. A reset alone is not
+enough: it is sent only once, and a receiving Mac ignores it while the data before it fills its buffer. Then it
+waits for its own time limit. iPhones have the same network code.
+
+**Changes.** `VaultShare` does what an app on this Mac would do in the folder, but by paths and in one step each: an upload
+that replaces a file, a folder that is deleted with all that is in it, a move onto another file. Each runs on a thread of
+its own and goes on when the connection is cut. So a client that is gone leaves nothing half done. The changes wait in the
+staging overlay like every other one, and the Pre-Flight Diff shows them.
+* **Uploads** go to `stage/incoming/` first, and into the overlay when all of it is there and on the disk. 5 GiB stay free on
+  the disk, and the free space is looked at again after every 32 MiB. The SSD cache gives way before an upload is refused.
+* **What an app on this Mac is writing** is neither replaced nor deleted (`423`). macOS is asked which files are open, as for
+  scheduled uploads.
+* **Tags** stay with a file that is replaced. The mount's companion files (`._name`) are not shown.
+* **ETags** stand for the contents. They stay the same when a file is uploaded to storage, and change with every write
+  (`Told`), so a client can keep its copy.
+
+**What macOS's client is told early.** It does not tell its programs about an upload that failed, but it does about a lock.
+So `LOCK` already answers `403`, `423` or `507` when the upload would.
+
+**Answers.** Each has `Cache-Control: no-store`, `nosniff` and a content security policy. HTML and SVG are sent as plain
+data. A folder is a list without scripts. Films, sound and PDFs get a policy without `sandbox`, because Safari's engine
+plays nothing under one.
+
+**Devices** (`tracker.rs`). For each address: how often, when, and the last 50 events, for at most 10,000 addresses. Those that are connected are
+never dropped. It is in memory only, and no name of a file is in it.
+
+**The control socket** has one request for all of it, `{"cmd": "sharing", "ask": {"do": …}}`: `state`, `turn`, `set`, `share`,
+`share_on`, `remove_share`, `password`, `devices`, `clear_devices`, `allow`, `allow_network`, `block`, `remove_rule`,
+`new_certificate`, `start_over`, `sleep` and `awake`. `status` has a short part `sharing`. A password is only in the
+answer to `password`.
+
+**Bonjour** (`bonjour.rs`) uses macOS's own service (`dns_sd`). It is off by default, and it ends with the process.
+
 ## Mac app (Phase 4)
 
 A thin SwiftUI client (`app/`). Every vault, crypto and Drive operation stays in the Rust CLI,
@@ -741,8 +847,9 @@ the moment it passes a secret on.
 | `LockTightKit/ControlClient` | JSON lines over the mount's Unix control socket (same user only). Uploads, commits, checks and repairs run as background jobs in the daemon; the app polls `status` (every 2 s, 1 s while a job runs) for progress and the last job's result. |
 | `LockTightKit/QuickUnlock` | Touch ID (below). |
 | `LockTightKit/Policy` | Auto-lock rules, cache size choices, recovery-word confirmation, the QR code. |
+| `LockTightKit/Sharing` | The replies and requests of Local Sharing, names and addresses for people, and the rules for a new share. |
 | `LockTightKit/ProblemLog` | Reads the tool's `problems.log` and puts the text of the problem report together. |
-| `LockTight` (app) | Menu bar extra, main window (Overview, Finder Changes, Upload, Offline Files, Check & Repair), Settings, first-run setup and the recovery kit. |
+| `LockTight` (app) | Menu bar extra, main window (Overview, Finder Changes, Upload, Offline Files, Local Sharing, Check & Repair and more), Settings, first-run setup and the recovery kit. |
 
 **Plans and tokens.** Anything that changes the vault is previewed first (`changes`,
 `upload_plan`, `repair_plan`), and the preview's token, the first 8 bytes of the SHA-512 of the
@@ -964,8 +1071,10 @@ files list the blobs of their group and blobs the parity files that protect them
 
 ## Automatic upload
 
-The app (not the mount) schedules uploads of staged Finder changes: `AutoUploadSchedule` in
-`LockTightKit/AutoUpload.swift` turns "every N minutes/hours/days from HH:MM" into daily times
+The app (not the mount) decides when staged Finder changes are uploaded. `AutoUploadWhen` has two ways: `times` (the default)
+and `changes`.
+
+**At set times.** `AutoUploadSchedule` in `LockTightKit/AutoUpload.swift` turns "every N minutes/hours/days from HH:MM" into daily times
 (minute and hour steps repeat from the start time within each day; day steps count calendar days
 from the day the schedule was set). `tick()` checks every 10 s: when the last scheduled time is
 after the last one handled, the vault is unlocked, nothing else is running and the network isn't
@@ -977,6 +1086,20 @@ when the clock was wrong, does not count: not as the last upload, not as the end
 `scheduled` set, so files that are not surely complete are left out. The answer names them (`waiting`), and
 `being_saved` says how many of them are worth another try after 15 minutes.
 
+**After changes.** The overlay counts changes (`clock` in `meta`, and `version` for each item, in `stage.rs`). `status.last_change` is the
+highest number of what an upload would take, and 0 if nothing waits; macOS's own files have none. Changes that say the same as the
+vault are not counted, neither here nor in `staged_items`. The previews and the results of an upload have `last_change` too: the
+number up to which they looked. `ChangeWatch` compares these numbers after each status, every 2 seconds:
+
+* `due(wait:)` is the time of the last change plus the wait, or the time of the first change that no upload has looked at plus
+  `max(1 h, 4 × wait)`, whichever comes first. The times are from a clock that goes on while the Mac sleeps and that nobody
+  can set.
+* What waits at the first status after unlocking is due at once. `restart` (the way or the wait was changed) begins a new wait.
+* `dealt(with:)` notes what an upload has looked at, also if it uploaded nothing because a person has to review it. Only a
+  higher number starts the next one. `failed` tries again after 15 minutes, `lookAgain` after the wait, at most 15 minutes.
+* Nothing of it is stored. A lock forgets it, and before the automatic lock `uploadsFirst()` gives the changes one try.
+* A helper that does not send `last_change` (build 1) is watched by the number of items and bytes.
+
 `autoUploadsPausedUntil` holds a break: until that time neither these uploads nor scheduled
 backups start. `tick()` clears it when the time is up, and an upload time missed meanwhile then
 counts as due.
@@ -986,6 +1109,9 @@ counts as due.
 * The job's owner calls `JobControl::open` before the upload and `end` after it. The upload calls
   `checkpoint` before each 32 MiB piece (smaller blobs: before each blob). `close`, just before
   the catalog commit, is the point of no return.
+* **The end of the process.** `Mount::end_upload` asks the upload to stop before the volume is unmounted, if the process will end in
+  any case (a lock at once, or the app is gone). `Mount::stop` then waits up to 10 seconds, for what was sent to be removed, or
+  for the last step after `close` (`is_finishing`).
 * **Mount:** `upload_pause`, `upload_resume` and `upload_stop` on the control socket. `status.job`
   carries `can_pause`, `pausing`, `paused` and `stopping`; `last_job.stopped` tells a stop from a
   failure.
@@ -1011,7 +1137,7 @@ counts as due.
 | `edge_cases` (10) | Extended attributes kept through upload, move and restore; a file rewritten while it is read is stored as it was at one moment, and one that never holds still is left out and named; unreadable files and folders left out and named; names that differ only in case or accents restored side by side; a newer format number refused with a clear message; an upload and a backup paused, continued and stopped, with nothing left behind after a stop; a stop while the connection is down. |
 | `vault_name` | A vault is named, renamed and unnamed; the name reaches a recovered Mac and is not readable on Drive; a read-only Mac cannot change it. |
 | `awake` | macOS's own list of power assertions (`pmset`) names LockTight only while data moves. |
-| `tags` (mount, 5) | Companion files become attributes on commit; they follow the vault when another Mac changes it, unless they were changed here; removing the last tag is a change; a stopped upload keeps every change staged. |
+| `tags` (mount, 6) | Companion files become attributes on commit; they follow the vault when another Mac changes it, unless they were changed here; removing the last tag is a change; a stopped upload keeps every change staged. |
 | `large` (ignored) | Production 256 MiB blobs with a 650 MB file: exactly 3 blobs of exactly 256 MiB, bit-exact restore. |
 | `reaudit` (core 13, mount 10) | The findings of the second developer review, one or more tests each (DESIGN.md §19 has the list): lost contents never empty a file, a lost file list put back by a new process, no files before the recovery kit is confirmed, uploads bound to the reviewed version, checks that read from storage, control files replaced safely, a mixed batch as one version, and requests in the moment an upload ends. |
 | `third_review` (core 8, mount 9) | The findings of the third developer review (DESIGN.md §19 has the list), with a vault that version `dc6ac3c` made, kept in `tests/fixtures` |
@@ -1038,7 +1164,13 @@ counts as due.
 | `scripts/at-once-test.py` | Many commands at once on one vault and on one backup |
 | `scripts/scale-test.py` | A vault with 100,000 files: how long each command takes and how much memory it needs |
 | `gone` (10), `gone_for_good` (CLI, 17), `leave` (mount, 8) | A vault whose files are gone: what is said, what is asked, what is saved, and that nothing in storage changes. A deletion is cut off after every request and finished later, on a disk and on the fake Drive. A removal is killed at 40 moments and leaves the whole vault or nothing. In random vaults, the files that are found are exactly those that Finder can read without the storage |
-| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 12 stories |
+| `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 15 stories |
+| `scripts/upgrade-test.py` | The released build 1 makes a vault with everything that can be left behind, and the new version takes its place: 55 checks. It needs the installer of build 1 in `build/`, and the Network Volumes permission for the terminal app that runs it |
+| `last_change` (mount, 6) | The number of the newest change (see "Automatic upload"): which changes count, during an upload, after a restart, and what is as the vault has it again |
+| `certificate` (4), `engine` (32), `local_sharing` (6) in `locktight-share` | The sharing server over real TLS on 127.0.0.1. The certificate is judged by macOS, OpenSSL and `rustls`. Ranges, uploads that are cut off or stop moving, a full disk, Drop-box, locks, moves and copies, guessing passwords, limits for all that a client sends, the post-quantum key exchange, long lists in pieces, and every way in which a connection has to end at once |
+| `sharing` (mount, 19) | The settings of sharing are encrypted and only on this Mac. What happens at lock, sleep, damaged settings, a port that is taken, networks that come and go, a folder that is moved, a disk without room, and a Mac that does not write |
+| `sharing_vault` (mount, 13) | What other devices change waits like Finder changes, whole or not at all: with a client that vanishes, a full disk, programs that write the same files, an upload to storage in between, tags, offline files and names in other spellings |
+| `scripts/sharing-mount-test.py` | macOS's own WebDAV client, the one that Finder uses, on a share of a throwaway vault: 49 checks. Needs the Network Volumes permission for the terminal app that runs it |
 | `activity` (mount, 3), `offline_files` (12) | When the folder counts as used, and that what was asked for offline is remembered before it is downloaded, also when the vault locks or the connection is lost in between |
 | `problems` (CLI, 4) | The log of problems has only fixed words and numbers, stays small, and does not repeat itself |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
@@ -1051,7 +1183,7 @@ counts as due.
 | `scripts/feature-tests.sh` | The real CLI on a throwaway local vault (1 MiB blobs, 4+2 parity), 191 checks in about 3 minutes. Every everyday command, `check` pause and continue, passphrase change, and a second Mac recovering. **What Google could see:** names, sizes, no markers, entropy. **About 20 kinds of damage on Drive:** flipped bits, deleted, truncated, swapped and replaced blobs, damaged parity, more loss than parity covers, the Active Tail, catalog rollback, tampering and swaps, the settings file, the lease, stray files, an emptied folder. **On this Mac:** the tail copy, the catalog database, the key file. Each case checks that the damage is noticed, that no wrong bytes are ever returned, and that repair restores everything bit for bit. Steps in [TESTING.md](TESTING.md). |
 | app unit tests | `cd app && swift test` (79 with the integration tests). The helper's environment is fixed (no `DYLD_*`, a fixed PATH, `LOCKTIGHT_*` only in development builds), and a helper that is a link or sits in an unsigned bundle is not trusted. The write-safety replies (pending upload, writer, resume, takeover and catalog recovery plans) decode. JSON shapes of every reply decode, 64-bit tokens survive both ways, requests encode snake_case with unset fields left out, CLI error messages, secrets can't inject extra lines, the auto-lock rules (timer from unlock, postponed by a running job), recovery-word confirmation and cleanup, the QR code, and the Touch ID store (round trip, file mode 0600, no key in the file, bound to the vault id, a tampered box refused, malformed keys refused). |
 | app `IntegrationTests` | The real CLI and a real hidden mount, driven exactly as the app drives them: `init --json`, a wrong passphrase failing before mounting with the CLI's message, quick unlock enabled and the key sealed and unsealed, unlock with it, live status, an upload previewed and run (a stale token refused), pin and unpin, mode and cache changes, a Full Check, an empty repair plan, lock by closing stdin (unmounted event, clean exit, mount gone), `verify`, and after `quick-unlock disable` the old key refused. About 8 s. |
-| `scripts/app-plumbing-test.sh` | 120 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
+| `scripts/app-plumbing-test.sh` | 128 checks of the CLI side of the bridge in shell, including limits on an open vault's memory (25 MB idle, 100 MB after a 300 MB upload): an upload paused, continued and stopped, `--stdin-secrets`, `--json` replies, quick-unlock enable/disable, `mount --app` events, socket upload, check pause and continue, repair plan, lock refused during a job and EOF locking. |
 | `scripts/app-selftest.sh` | The built app binary (`LockTight --selftest`) runs its own model against a throwaway vault: starts locked, a wrong passphrase refused with a clear message, unlock, live status, the auto-lock timer, Slow mode applied live, lock, mount gone. |
 | `scripts/app-signin-test.sh` | The app's model with stand-ins for Google and the browser: it notices the sign-out at launch, a due upload waits, another account is refused, signing in starts the upload, and a failed one stays due. Needs development builds. |
 | `LockTight --snapshot DIR` | Renders every screen with sample data to PNG, for checking layouts without clicking through the app. |
@@ -1135,6 +1267,10 @@ Measured on the development Mac (M5 Pro, release build, local backend):
 * A backup of the home folder leaves out LockTight's own files, open vaults and storage folders. Finder changes that were
   not uploaded are among them.
 * Two Macs: after a crash another Mac waits up to 15 minutes before it can take over.
+* Local Sharing was tested on one Mac: with macOS's WebDAV client, the engine of Safari and the app's windows. An iPhone, Finder's
+  Connect to Server, Tailscale, NetBird, Bonjour and the question of macOS's firewall have not been tried.
+* Local Sharing: Finder cannot use a Drop-box share, the Explorer of Windows does not accept the certificate, and macOS's
+  WebDAV client can lose a change of a part of a file (LOCAL_SHARING.md §10).
 * Mount: dates are whole seconds between 1970 and 2106, which is what NFS version 3 has. A folder's date is never earlier
   than the moment of mounting. A file marked as read-only can still be changed.
 * Mount: names in old zip files that are not Unicode show in DOS letters.

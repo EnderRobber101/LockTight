@@ -78,7 +78,8 @@ another way and a list of common problems.
 
 - **In Finder:** open the **LockTight** folder in your home folder and copy files into it. They wait on
   your Mac until they are uploaded: once a day at 12:00 PM, or when you click **Upload** in the menu
-  bar.
+  bar. **Settings → Uploads** has other times, and **After changes**: LockTight then uploads by itself some
+  time after your last change.
 - **In the app:** open **Upload** and drop files on the page. They go to Google Drive right away.
 
 Click the lock icon in the menu bar to open LockTight, upload, or lock the vault.
@@ -108,11 +109,20 @@ move or delete them. **What Google Sees** in the app shows what each one is.
 One Mac at a time can change the vault. The others can read it until you make one of them the main
 Mac.
 
+## 6. Open files on other devices (optional)
+
+Your phone, your tablet or another computer can open folders of the vault while it is unlocked. The
+device has to be in the same network as this Mac, or in the same VPN. Open **Local Sharing** in the app,
+click **Share a Folder…** and then **Connect a Device…**. [USAGE.md](USAGE.md#local-sharing) explains each
+step.
+
 ## Updating
 
 Quit LockTight, open the new installer and drag the app onto Applications. macOS asks again whether to
 open it, and whether `locktight` may use its Keychain item. Click **Always Allow**. If you clicked **Deny**
-by mistake, unlock the vault again: macOS then asks once more. Your vault and settings stay.
+by mistake, unlock the vault again: macOS then asks once more. Your vault and settings stay, and so do
+changes that were not uploaded yet. There is nothing to convert, also if you update from the first
+release (1.0.0, build 1). If you have another Mac with LockTight, you can update it later.
 
 **Updating from a version before 2026-12-24:** LockTight asks once for the 24 recovery words of each
 vault. Your files open as usual, but the vault takes no new ones before that. Click **Enter My Words…** on
@@ -144,6 +154,8 @@ simpler to upload all changes before you update.
   Changes** and keep what is left, or discard the edit to go back to the version in the vault.
 - **An app other than Finder cannot open files in the LockTight folder.** Allow it in **System Settings
   → Privacy & Security → Files & Folders → Network Volumes**.
+- **macOS asks whether LockTight or `locktight` may accept incoming connections.** This is for Local Sharing, if the
+  firewall of this Mac is on. Click **Allow** if you want to use it. Everything else works without it.
 - **"Move LockTight to Applications".** The app still runs from the installer window. Quit LockTight, drag it onto
   Applications and open it from there.
 - **Something went wrong, and I want to report it.** Open **Settings → General** and click **Save Problem Report…**. The

@@ -121,6 +121,8 @@ struct Mem {
     dirty: BTreeSet<u64>,
     /// Catalog items whose tags were all removed on the mount.
     cleared: BTreeSet<u64>,
+    /// The number of the last such removal.
+    cleared_no: u64,
     /// For each companion file, what the vault said about its item when the two were last
     /// compared. A companion that still says this was not changed on this Mac.
     tag_base: HashMap<u64, Attrs>,
@@ -977,6 +979,11 @@ impl Overlay {
             ov.m.index(&r);
             ov.m.rows.insert(r.key, r);
         }
+        if !ov.m.cleared.is_empty() {
+            // Nothing says when that was: not later than now.
+            ov.m.clock += 1;
+            ov.m.cleared_no = ov.m.clock;
+        }
         for (key, why) in lost {
             if ov.m.rows[&key].local_only {
                 // Finder's own files (and tags, which are made again from the vault).
@@ -1477,6 +1484,11 @@ impl Overlay {
         &self.m.cleared
     }
 
+    /// When the last of them was, in the numbers that rows have as their version.
+    pub fn cleared_no(&self) -> u64 {
+        self.m.cleared_no
+    }
+
     pub fn set_cleared(&mut self, key: u64, on: bool) -> Result<()> {
         if on == self.m.cleared.contains(&key) {
             return Ok(());
@@ -1770,6 +1782,10 @@ impl Overlay {
         self.generation += 1;
         if let Some(g) = gone {
             self.m.drop_row(g.key);
+            if g.untagged.is_some() {
+                self.m.clock += 1;
+                self.m.cleared_no = self.m.clock;
+            }
             self.m.cleared.extend(g.untagged);
             if had_data {
                 self.m.given_up = true;

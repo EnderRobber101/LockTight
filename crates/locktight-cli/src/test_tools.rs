@@ -18,6 +18,15 @@
 //! `LOCKTIGHT_TEST_SETTLE_MS` is how long a change waits, after it took the vault's lease, to see
 //! whether another Mac took it at the same moment. Every change waits for that, so a test with
 //! very many of them sets it.
+//!
+//! `LOCKTIGHT_TEST_QUIET_MS` is how long a file must not have changed before an upload that nobody
+//! looks at takes it (30 seconds in the app).
+//!
+//! `LOCKTIGHT_TEST_UNMOUNT_MS` is how long macOS seems to need before it lets go of the volume, as
+//! when another network volume on the same Mac hangs.
+//!
+//! `LOCKTIGHT_TEST_LIST_MS` is how long storage needs for each file list, the last step of an
+//! upload.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use locktight_core::backend::drive::DriveBackend;
@@ -63,8 +72,21 @@ pub fn check_sign_in_source() -> Result<()> {
 }
 
 pub fn lease_settle() -> Duration {
-    let ms = var("LOCKTIGHT_TEST_SETTLE_MS").and_then(|v| v.parse().ok());
-    ms.map_or(Settings::default().lease_settle, Duration::from_millis)
+    millis("LOCKTIGHT_TEST_SETTLE_MS").unwrap_or(Settings::default().lease_settle)
+}
+
+pub fn quiet() -> Option<Duration> {
+    millis("LOCKTIGHT_TEST_QUIET_MS")
+}
+
+fn millis(name: &str) -> Option<Duration> {
+    var(name)
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+}
+
+pub fn unmount_takes() -> Option<Duration> {
+    millis("LOCKTIGHT_TEST_UNMOUNT_MS")
 }
 
 fn manifest() -> Option<PathBuf> {
@@ -75,13 +97,15 @@ fn manifest() -> Option<PathBuf> {
 pub fn recorded(b: DynBackend) -> DynBackend {
     let fail = var("LOCKTIGHT_TEST_FAIL_INSIDE").map(PathBuf::from);
     let manifest = manifest();
-    if fail.is_none() && manifest.is_none() {
+    let list_takes = millis("LOCKTIGHT_TEST_LIST_MS");
+    if fail.is_none() && manifest.is_none() && list_takes.is_none() {
         return b;
     }
     Arc::new(Recorded {
         inner: b,
         manifest,
         fail,
+        list_takes,
     })
 }
 
@@ -89,6 +113,15 @@ struct Recorded {
     inner: DynBackend,
     manifest: Option<PathBuf>,
     fail: Option<PathBuf>,
+    list_takes: Option<Duration>,
+}
+
+impl Recorded {
+    async fn as_slow_as_asked(&self, k: ObjectKind) {
+        if let (ObjectKind::Catalog, Some(d)) = (k, self.list_takes) {
+            tokio::time::sleep(d).await;
+        }
+    }
 }
 
 fn note(manifest: &Option<PathBuf>, id: &str) -> CoreResult<()> {
@@ -124,6 +157,7 @@ impl Backend for Recorded {
     }
     async fn put_named(&self, k: ObjectKind, name: &str, data: bytes::Bytes) -> CoreResult<String> {
         // Writing over a file that was there before does not make it this run's.
+        self.as_slow_as_asked(k).await;
         let before = self.inner.list().await?;
         let id = self.inner.put_named(k, name, data).await?;
         if !before.iter().any(|o| o.id == id) {
@@ -140,6 +174,7 @@ impl Backend for Recorded {
         name: &str,
         data: bytes::Bytes,
     ) -> CoreResult<String> {
+        self.as_slow_as_asked(k).await;
         let id = self.inner.create_named(k, name, data).await?;
         note(&self.manifest, &id)?;
         Ok(id)

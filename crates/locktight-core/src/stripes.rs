@@ -423,7 +423,7 @@ impl Vault {
     pub(crate) fn parity_removal_cost(&self, blobs: &[[u8; 16]]) -> Result<ParityRemovalCost> {
         let mut cost = ParityRemovalCost::default();
         let size = self.geometry.blob_size;
-        let known = self.damage_known()?;
+        let known = self.damage_known();
         for (stripe_id, leaving) in self.group_by_stripe(blobs)? {
             let st = self.catalog.stripe(stripe_id)?.unwrap();
             let members = self.catalog.stripe_members(stripe_id)?;
@@ -449,16 +449,14 @@ impl Vault {
         Ok(cost)
     }
 
-    /// What the last check found damaged or gone, and no repair has fixed.
-    pub(crate) fn damage_known(&self) -> Result<Known> {
-        let Some(r) = self.last_check_report() else {
-            return Ok(Known::default());
-        };
+    /// The blobs and groups that are known to be damaged.
+    pub(crate) fn damage_known(&self) -> Known {
+        let d = self.known_damage();
         let id = |d: &crate::check::BlobDamage| hex::decode(&d.blob).ok()?.try_into().ok();
-        Ok(Known {
-            blobs: r.damaged_blobs.iter().filter_map(id).collect(),
-            stripes: r.damaged_parity.iter().map(|d| d.stripe_id).collect(),
-        })
+        Known {
+            blobs: d.blobs().filter_map(id).collect(),
+            stripes: d.parity.iter().map(|d| d.stripe_id).collect(),
+        }
     }
 
     pub(crate) fn group_by_stripe(
@@ -487,7 +485,7 @@ impl Vault {
         txn: &mut ParityTxn,
         blobs: &[[u8; 16]],
     ) -> Result<()> {
-        let known = self.damage_known()?;
+        let known = self.damage_known();
         for (stripe_id, mut leaving) in self.group_by_stripe(blobs)? {
             let members = self.catalog.stripe_members(stripe_id)?;
             leaving.extend(known.leaving_with(self, stripe_id, &leaving)?);

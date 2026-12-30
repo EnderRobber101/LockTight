@@ -455,8 +455,14 @@ fn a_killed_check_raises_no_alarm() {
     let kills = AtomicUsize::new(0);
     all(&rounds(), |_, rng| {
         let p = base.again();
-        while killed(&p, "check", 90, rng) {
+        let (mut ms, mut n) = (90, 0);
+        while killed(&p, "check", ms, rng) {
             kills.fetch_add(1, SeqCst);
+            // On a slow or busy Mac no check would ever be done in that time.
+            n += 1;
+            if n % 8 == 0 {
+                ms *= 2;
+            }
         }
         block_on(async {
             let mut v = p.open().await;

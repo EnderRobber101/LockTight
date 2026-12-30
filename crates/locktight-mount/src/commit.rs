@@ -14,7 +14,7 @@
 //! saved, one that an app still has open for writing or that nobody saw closed, and one that would
 //! become empty.
 
-use crate::fs::{State, View};
+use crate::fs::{State, View, differs};
 use crate::ino::OVERLAY_BASE;
 use crate::stage::{Attached, HELD_CONFLICT, Kind, Row};
 use locktight_core::attrs::Attrs;
@@ -95,6 +95,8 @@ pub struct Prepared {
     pub local_only: usize,
     /// What a scheduled upload leaves for later, or for the person to look at.
     pub waiting: Vec<LeftOut>,
+    /// The newest change that this knows of ([`crate::fs::Waiting::last_change`]).
+    pub last_change: u64,
     /// The files to upload, as they were on the disk when this was made.
     stamps: HashMap<u64, Stamp>,
 }
@@ -553,8 +555,8 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
             covered.push(Covered::new(r, None));
             continue;
         };
-        let moved = Some(r.parent as i64) != node.parent_id || r.name != node.name;
-        if moved {
+        let new = differs(r, &node);
+        if new.moved {
             let occupant = places.replaced(r);
             bind.destination(&fin, occupant);
             if let Some(n) = occupant.filter(|n| st.ov.get(n.node_id as u64).is_none()) {
@@ -587,8 +589,7 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
             bind.contents(st, r, &mut stamps)?;
             puts.push((r.key, fin.clone()));
         } else {
-            let mode = (r.mode & 0o7777 != node.mode & 0o7777).then_some(r.mode & 0o7777);
-            let mtime = (r.mtime.0 != node.mtime).then_some(r.mtime.0);
+            let (mode, mtime) = (new.mode, new.mtime);
             if mode.is_some() || mtime.is_some() {
                 metas.push(CatalogOp::SetMeta {
                     node: node.node_id,
@@ -676,6 +677,7 @@ pub fn prepare_for(st: &State, quiet: Option<Duration>) -> Result<Prepared> {
         tags,
         local_only,
         waiting,
+        last_change: st.waiting().last_change,
         stamps,
     })
 }
@@ -801,6 +803,9 @@ pub fn finish(
     for (_, c, node) in resolved {
         let Covered { key, version, .. } = *c;
         let contents_sent = published && c.write_no == Some(st.ov.write_no(key));
+        if let (true, Some(no), Some(n)) = (contents_sent, c.write_no, node) {
+            st.is_uploaded(key, no, n)?;
+        }
         // Tags removed while the commit ran stay removed on the item's new node.
         if let Some(n) = node
             && n as u64 != key

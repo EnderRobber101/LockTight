@@ -86,6 +86,10 @@ extension SelfTest {
             case "cut": try await cutStory(model, t, passphrase)
             case "gone": try await goneStory(model, t, passphrase)
             case "timer": try await timerStory(model, t, passphrase)
+            case "sharing": try await sharingStory(model, t, passphrase)
+            case "changes": try await changesStory(model, t, passphrase)
+            case "damage": try await damageStory(model, t, passphrase)
+            case "update": try await updateStory(model, t, passphrase)
             default: check(false, "there is a story \(name)")
             }
         } catch {
@@ -120,6 +124,332 @@ extension SelfTest {
     static func lock(_ h: Hands) async throws {
         try await press(h, "Lock")
         try await see(h, "LockTight is locked", within: 30)
+    }
+
+    /// The first start after an update: an earlier release made everything that is on this Mac
+    /// (scripts/upgrade-test.py), and its app saved these settings.
+    static func updateStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        struct Sees: Decodable {
+            var vaults: [String], edits: [String], deleted: String, offline: String, id: String, count: Int
+        }
+        let main = mainWindow(model)
+        let said = ProcessInfo.processInfo.environment["LOCKTIGHT_GUITEST_SEES"] ?? ""
+        guard let sees = try? JSONDecoder().decode(Sees.self, from: Data(said.utf8)) else {
+            return try step(main, "the script says what is here", false)
+        }
+        let wrong = settingsOfBuild1()
+        try step(main, "the settings of the earlier app stay as they were\(wrong.isEmpty ? "" : ": not \(wrong)")", wrong.isEmpty)
+        // A helper that was not stopped for the update still answers.
+        func reads<T: Decodable>(_ type: T.Type, _ cmd: String) -> String? {
+            let d = try? Data(contentsOf: t.appendingPathComponent("\(cmd).json"))
+            return d.flatMap { try? LT.decoder.decode(type, from: $0) } == nil ? cmd : nil
+        }
+        let unread = [reads(MountStatus.self, "status"), reads(PlanReply.self, "changes"), reads(PinsReply.self, "pins"),
+                      reads(StorageReply.self, "storage"), reads(DeletedReply.self, "deleted"), reads(InspectReply.self, "inspect"),
+                      reads(ParityReply.self, "parity"), reads(CheckPlanReply.self, "check_plan"),
+                      reads(RepairPlanReply.self, "repair_plan"), reads(ResumePlanReply.self, "resume_plan")].compactMap { $0 }
+        try step(main, "it reads what the earlier helper says\(unread.isEmpty ? "" : ": not \(unread)")", unread.isEmpty)
+
+        model.settings.selectedVault = sees.id
+        await model.start()
+        try await see(main, "LockTight is locked")
+        try step(main, "both vaults are listed by their names", Set(model.vaults.compactMap(\.name)) == Set(sees.vaults)
+                 && model.vault?.name == sees.vaults.first)
+        try await unlock(main, passphrase)
+        try await open(main, "Finder Changes")
+        for e in sees.edits { try await see(main, e) }
+        try step(main, "\(sees.count) edits wait", model.status?.stagedItems == sees.count && model.status?.incompleteItems == 0)
+        try await open(main, "Offline Files")
+        try await see(main, sees.offline)
+        try await open(main, "Recently Deleted")
+        try await see(main, sees.deleted)
+        try await open(main, "Local Sharing")
+        try await see(main, "No folder is shared yet")
+        try await open(main, "Backups")
+        try await see(main, "Back Up Now")
+        try step(main, "the backup has its versions and its key", model.backups.status?.versions.count == 2 && model.backups.status?.needsKeyCheck == false)
+        // The edits stay for the script, so nothing may go up here.
+        let uploads = Hands("Uploads", Form { AutoUploadSettings() }.formStyle(.grouped).environment(model),
+                            size: NSSize(width: 520, height: 760))
+        model.pauseAutoUploads(.untilResumed)
+        model.settings.autoUploadWhen = .changes
+        try await press(uploads, "Upload Finder changes automatically")
+        try await see(uploads, "Wait after the last change")
+        let next = model.nextAutoUpload?.timeIntervalSinceNow ?? 0
+        try step(uploads, "uploads after changes count from now", next > 500 && next <= 601 && !model.jobRunning)
+        try await lock(main)
+    }
+
+    /// What the app reads from the settings that build 1 saves, all of them set to something else than
+    /// the default. Returns those that come out different.
+    static func settingsOfBuild1() -> [String] {
+        let name = "locktight-selftest-build1-\(getpid())"
+        let d = UserDefaults(suiteName: name)!
+        defer { d.removePersistentDomain(forName: name) }
+        let saved: [String: Any] = [
+            "autoLockMinutes": 15, "onSleep": "never", "internetMode": "fast", "ssdCache": 20e9, "ramCache": 3e9,
+            "zipFolders": false, "selectedVault": "0b9e92e583e069b9a4834a34f97b80ca", "checkOnMetered": true,
+            "autoUploadEnabled": false, "autoUploadEvery": 6, "autoUploadUnit": "hours", "autoUploadStart": 510,
+            "autoUploadOnMetered": true, "autoUploadAskAbove": 10, "autoUploadConfiguredAt": 1_790_000_000.0,
+            "autoUploadHandledThrough": 1_790_000_100.0, "autoUploadsPausedUntil": 1_990_000_000.0,
+            "lastAutoUpload": 1_790_000_200.0, "lastAutoTry": 1_790_000_300.0, "lastAutoProblem": "no Internet",
+        ]
+        d.setValuesForKeys(saved)
+        let s = AppSettings(defaults: d)
+        func time(_ d: Date?) -> Double? { d?.timeIntervalSince1970 }
+        let read: [String: Bool] = [
+            "autoLockMinutes": s.autoLockMinutes == 15, "onSleep": s.onSleep == .never, "internetMode": s.internetMode == .fast,
+            "ssdCache": s.ssdCache == 20_000_000_000, "ramCache": s.ramCache == 3_000_000_000, "zipFolders": !s.zipFolders,
+            "selectedVault": s.selectedVault == saved["selectedVault"] as? String, "checkOnMetered": s.checkOnMetered,
+            "autoUploadEnabled": !s.autoUploadEnabled, "autoUploadEvery": s.autoUploadChoice == .init(every: 6, unit: .hours),
+            "autoUploadStart": s.autoUploadStart == 510, "autoUploadOnMetered": s.autoUploadOnMetered,
+            "autoUploadAskAbove": s.autoUploadAskAbove == 10, "autoUploadConfiguredAt": time(s.autoUploadConfiguredAt) == 1_790_000_000,
+            "autoUploadHandledThrough": time(s.autoUploadHandledThrough) == 1_790_000_100,
+            "autoUploadsPausedUntil": time(s.autoUploadsPausedUntil) == 1_990_000_000,
+            "lastAutoUpload": time(s.lastAutoUpload) == 1_790_000_200, "lastAutoTry": time(s.lastAutoTry) == 1_790_000_300,
+            "lastAutoProblem": s.lastAutoProblem == "no Internet",
+            // It has none for these, and an update does not change what the app does.
+            "autoUploadWhen": s.autoUploadWhen == .times, "autoUploadWait": s.autoUploadWait == 10,
+        ]
+        // The earlier app would still find them, too.
+        let kept = saved.filter { !($0.value as! NSObject).isEqual(d.object(forKey: $0.key)) }
+        return (read.filter { !$0.value }.map(\.key) + kept.map { "\($0.key) (changed)" }).sorted()
+    }
+
+    /// Uploads that begin some time after the last change. The time is moved here. The changes come
+    /// from another device, because an app needs a permission of macOS to use the folder itself.
+    static func changesStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        // A file has to be unchanged for 30 seconds before the app takes it. Here 1.5 have to do.
+        setenv("LOCKTIGHT_TEST_QUIET_MS", "1500", 1)
+        defer { unsetenv("LOCKTIGHT_TEST_QUIET_MS") }
+        let drive = folder(t, "drive"), work = folder(t, "src/Work")
+        for i in 0..<60 { write(work.appendingPathComponent("old \(i).txt"), 300) }
+        var made = await makeVault(t, drive, passphrase)
+        made = await tool(passphrase, ["put", work.path, "-y"]) && made
+        made = await tool(passphrase, ["test-stage", "before.bin", "--size", "100KiB"]) && made
+        await model.start()
+        let main = mainWindow(model)
+        let menu = Hands("Menu", MenuContent().environment(model), size: NSSize(width: 340, height: 600))
+        let uploads = Hands("Uploads", Form { AutoUploadSettings() }.formStyle(.grouped).environment(model),
+                            size: NSSize(width: 520, height: 760))
+        try step(main, "a vault, and one change that waits", made)
+        let longest = "If the changes never stop, the upload starts after "
+
+        print("== Settings")
+        try await press(uploads, "Upload Finder changes automatically")
+        try await see(uploads, "Pick a time when this Mac is usually on")
+        try await pick(uploads, "After changes")
+        try await see(uploads, "Every change starts the wait again")
+        try await see(uploads, longest + "1 hour.")
+        try await pick(uploads, "1 hour")
+        try await see(uploads, longest + "4 hours.")
+        try await pick(uploads, "10 minutes")
+        try await see(uploads, "10 minutes after the next change")
+        try step(uploads, "nothing else was changed by it", model.settings.autoUploadWhen == .changes
+                 && model.settings.autoUploadChoice == .init(every: 1, unit: .days) && model.settings.autoUploadStart == 720)
+
+        print("== What waited before the unlock")
+        try await unlock(main, passphrase)
+        /// The upload of `what` has ended, and nothing is left to upload.
+        func goesUp(_ what: String, _ version: inout UInt64) async throws {
+            _ = await wait(what, timeout: 60) { !model.jobRunning && model.status?.stagedItems == 0 }
+            let now = model.status?.vaultVersion ?? 0
+            try step(main, what, model.status?.stagedItems == 0 && now == version + 1)
+            version = now
+        }
+        var version = (model.status?.vaultVersion ?? 0)
+        if model.status?.stagedItems == 0 { version -= 1 }
+        try await goesUp("it goes up at once", &version)
+
+        let port = freePort(), base = "https://127.0.0.1:\(port)/work/", secret = "device-password-1"
+        try await model.changeSharing(.set(SharingChange(port: port, bindInterfaces: ["lo0"])))
+        try await model.changeSharing(.share(ShareDraft(slug: "work", rootPath: "/Work", mode: .readWrite,
+                                                        username: "work", password: secret)))
+        try await model.changeSharing(.allow("127.0.0.1"))
+        try await model.changeSharing(.turn(true))
+        let device = TestDevice(user: "work", password: secret)
+        func put(_ name: String, _ body: Data, done: Bool = true) async -> Bool {
+            let r = await device.ask("PUT", base + name, body: body)
+            await model.poll()
+            if done { try? await Task.sleep(nanoseconds: 1_600_000_000) }
+            return [201, 204].contains(r.status)
+        }
+        func put(_ name: String, _ text: String, done: Bool = true) async -> Bool {
+            await put(name, Data(text.utf8), done: done)
+        }
+        /// So many minutes later nothing has begun.
+        func quiet(_ minutes: Double, _ what: String) async throws {
+            model.pretendLater += minutes * 60
+            for _ in 0..<3 {
+                await model.poll()
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            try step(main, what, !model.jobRunning && model.status?.vaultVersion == version)
+        }
+        func later(_ minutes: Double) async {
+            model.pretendLater += minutes * 60
+            await model.poll()
+        }
+        /// The upload of a large file is under way, and paused.
+        func pausedMidway() async throws {
+            _ = await wait("the upload to begin", timeout: 20) { model.jobRunning }
+            while model.jobRunning, (model.job?.bytesUploaded ?? 0) == 0 {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+                await model.poll()
+            }
+            await model.pauseUpload()
+            _ = await wait("the pause", timeout: 20) { model.job?.transferState == .paused }
+            let sent = model.job?.bytesUploaded ?? 0
+            try step(main, "it is paused after \(sent) bytes", sent > 0 && model.jobRunning)
+        }
+        func large(_ size: Int) -> Data {
+            let u = t.appendingPathComponent("large")
+            write(u, size)
+            return (try? Data(contentsOf: u)) ?? Data()
+        }
+
+        print("== Every change starts the wait again")
+        try step(main, "a new file", await put("plan.txt", "first"))
+        try await see(main, "if nothing changes until then")
+        try await see(menu, "if nothing changes until then")
+        try await quiet(9, "nothing after 9 minutes")
+        try step(main, "it is saved again", await put("plan.txt", "second"))
+        try await quiet(9, "nothing 9 minutes after that")
+        try step(main, "another file", await put("list.txt", "one"))
+        try await quiet(9.5, "nothing 9 minutes after that one")
+        await later(1)
+        try await goesUp("then both go up, in one upload", &version)
+        try step(main, "without a notification", !Notifier.last.contains("Finder changes uploaded"))
+        try await quiet(600, "nothing more without a change")
+
+        print("== A file that is being saved just then")
+        try step(main, "a change", await put("list.txt", "one and a half", done: false))
+        await later(10.1)
+        try await see(main, "list.txt (it is still being saved)")
+        try step(main, "it is left out", !model.jobRunning && model.status?.stagedItems == 1 && model.status?.vaultVersion == version)
+        try? await Task.sleep(nanoseconds: 1_600_000_000)
+        try await quiet(9, "and not tried again at once")
+        await later(1.1)
+        try await goesUp("the next try takes it", &version)
+        try step(main, "and nothing waits any more", !model.autoUploadHeld && model.autoUploadWaiting == nil)
+
+        print("== Changes while it uploads")
+        try step(main, "a large file", await put("large.bin", large(250_000_000)))
+        await later(10.1)
+        try await pausedMidway()
+        try step(main, "a file comes meanwhile", await put("list.txt", "two"))
+        await model.resumeUpload()
+        _ = await wait("the upload to end", timeout: 60) { !model.jobRunning }
+        await model.poll()
+        version += 1
+        try step(main, "the other one is left", model.status?.stagedItems == 1 && model.status?.vaultVersion == version)
+        try await quiet(9, "it has a wait of its own")
+        await later(1.5)
+        try await goesUp("and goes up after it", &version)
+
+        print("== Stopped by the person")
+        try step(main, "the large file again", await put("large.bin", large(260_000_000)))
+        await later(10.1)
+        try await pausedMidway()
+        await model.stopUpload()
+        _ = await wait("the stop", timeout: 30) { !model.jobRunning }
+        try await quiet(600, "it does not begin again by itself")
+        try await see(main, "10 minutes after the next change")
+        try step(main, "the next change", await put("list.txt", "three"))
+        await later(10.1)
+        try await goesUp("takes it along", &version)
+
+        print("== More deletions than it may do alone")
+        Notifier.withdraw(.lockSoon)
+        for i in 0..<55 { _ = await device.ask("DELETE", base + "old%20\(i).txt") }
+        await model.poll()
+        try step(main, "55 files are deleted", model.status?.stagedItems == 55)
+        await later(10.1)
+        _ = await wait("the upload to be held", timeout: 20) { model.autoUploadHeld }
+        try step(main, "it waits for the person: \(Notifier.last)", Notifier.last.contains("would delete or replace 55 files"))
+        try await see(main, "these changes delete or replace 55 files")
+        Notifier.post("another", "one")
+        try await quiet(600, "it is not tried again")
+        _ = await device.ask("DELETE", base + "old%2055.txt")
+        await model.poll()
+        try await quiet(10.1, "with one more it waits still")
+        _ = await wait("the new number", timeout: 10) { model.autoUploadWaiting?.contains("56 files") == true }
+        try step(main, "and it does not say so twice", model.autoUploadHeld && Notifier.last == "another: one")
+        try await open(main, "Finder Changes")
+        try await see(main, "old 7.txt")
+        try await press(main, "Upload These Changes")
+        try await press(main, "Upload")
+        try await goesUp("the person uploads them", &version)
+        try step(main, "and nothing waits any more", !model.autoUploadHeld && model.autoUploadWaiting == nil)
+
+        print("== It fails")
+        let store = drive.appendingPathComponent("LockTight").path
+        func storageWritable(_ yes: Bool) throws {
+            try FileManager.default.setAttributes([.posixPermissions: yes ? 0o700 : 0o500], ofItemAtPath: store)
+        }
+        try storageWritable(false)
+        defer { try? storageWritable(true) }
+        try step(main, "a change", await put("list.txt", "three and a half"))
+        await later(10.1)
+        _ = await wait("the upload to fail", timeout: 30) { !model.jobRunning && model.autoUploadWaiting?.contains("the last try failed") == true }
+        try step(main, "it says why: \(model.autoUploadWaiting ?? "nothing")", model.status?.stagedItems == 1 && !model.autoUploadHeld)
+        try await quiet(14, "it is not tried all the time")
+        try storageWritable(true)
+        await later(1.1)
+        try await goesUp("a quarter of an hour later it works", &version)
+        try step(main, "and nothing waits any more", model.autoUploadWaiting == nil)
+
+        print("== Paused")
+        model.pauseAutoUploads(.untilResumed)
+        try step(main, "a change", await put("list.txt", "four"))
+        try await quiet(600, "nothing begins during the pause")
+        model.resumeAutoUploads()
+        try await goesUp("it goes up when the pause ends", &version)
+
+        print("== The automatic lock")
+        func opened(_ minutes: Double) { model.unlockedAt = Date().addingTimeInterval(-minutes * 60) }
+        try step(main, "a change", await put("list.txt", "five"))
+        // The lock waits until no app has used the folder for a minute.
+        model.pretendUse = FolderUse(writtenAgo: 61)
+        opened(61)
+        try await see(main, "LockTight is locked", within: 60)
+        try await unlock(main, passphrase)
+        version += 1
+        try step(main, "it went up before the vault locked", model.status?.stagedItems == 0 && model.status?.vaultVersion == version)
+        try await model.changeSharing(.turn(true))
+        model.pauseAutoUploads(.untilResumed)
+        try step(main, "a change during a pause", await put("list.txt", "six"))
+        opened(61)
+        try await see(main, "LockTight is locked", within: 60)
+        try await unlock(main, passphrase)
+        try step(main, "that one stays here", model.status?.stagedItems == 1 && model.status?.vaultVersion == version)
+        model.pretendUse = nil
+        model.resumeAutoUploads()
+        try await goesUp("until the pause ends", &version)
+
+        print("== Back to set times")
+        try await model.changeSharing(.turn(true))
+        try step(main, "a change", await put("list.txt", "seven"))
+        try await pick(uploads, "At set times")
+        try await quiet(600, "it waits for the time")
+        try await see(main, "12:00")
+        try await pick(uploads, "After changes")
+        try await quiet(9, "a new setting starts the wait again")
+        await later(1.1)
+        try await goesUp("and then it goes up", &version)
+        device.end()
+        try await lock(main)
+
+        let out = folder(t, "out")
+        let got = await tool(passphrase, ["get", "/Work", out.path])
+        func text(_ n: String) -> String? { try? String(contentsOf: out.appendingPathComponent("Work/\(n)"), encoding: .utf8) }
+        let size = try? files(out.appendingPathComponent("Work/large.bin"))
+        try step(main, "the vault has the last state of everything", got && text("plan.txt") == "second" && text("list.txt") == "seven"
+                 && size == 260_000_000 && text("old 7.txt") == nil && (try? files(out.appendingPathComponent("Work/old 57.txt"))) == 300)
+    }
+
+    private static func files(_ u: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int
     }
 
     /// The automatic lock says when it comes, can be put off, and does not cut off a copy. The time
@@ -241,10 +571,287 @@ extension SelfTest {
         try await lock(main)
     }
 
+    /// Local sharing, from the first folder to the last connection. Sharing listens on this Mac only,
+    /// so that macOS has nothing to ask.
+    static func sharingStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let drive = folder(t, "drive"), photos = folder(t, "src/Photos")
+        try Data("a day at the sea".utf8).write(to: photos.appendingPathComponent("sea.txt"))
+        write(photos.appendingPathComponent("film.bin"), 30_000_000)
+        var made = await makeVault(t, drive, passphrase)
+        made = await tool(passphrase, ["put", photos.path, "-y"]) && made
+        await model.start()
+        let main = mainWindow(model)
+        let menu = Hands("Menu", MenuContent().environment(model), size: NSSize(width: 340, height: 500))
+        try step(main, "a vault with a folder", made)
+        try await unlock(main, passphrase)
+        let port = freePort(), other = freePort(besides: port), base = "https://127.0.0.1:\(port)/photos/"
+        var secret = ""
+        func ask(_ path: String, put: String? = nil, password: String? = nil) async -> TestDevice.Reply {
+            let phone = TestDevice(user: "photos", password: password ?? secret, expect: model.sharing.state?.certificate?.fingerprint)
+            defer { phone.end() }
+            return await phone.ask(put == nil ? "GET" : "PUT", base + path, body: put.map { Data($0.utf8) })
+        }
+
+        print("== Share a folder")
+        try await open(main, "Local Sharing")
+        try await see(main, "No folder is shared yet")
+        try step(main, "it cannot be turned on without a folder", !(await main.press("Local sharing", within: 1)))
+        try await press(main, "Share a Folder…")
+        try await see(main, "No folder chosen")
+        Hands.picks = [t]
+        try await press(main, "Choose…")
+        try await see(main, "Only folders inside the LockTight folder can be shared")
+        Hands.picks = [URL(fileURLWithPath: model.mountpoint ?? "/").appendingPathComponent("Photos")]
+        try await press(main, "Choose…")
+        try await see(main, "/Photos")
+        try await press(main, "Share Folder")
+        try await see(main, "Read Only")
+        try await model.changeSharing(.set(SharingChange(bindInterfaces: ["lo0"])))
+        try await see(main, "This Mac only")
+        try await type(main, String(port), 1, as: "another port")
+        try await press(main, "Change Port")
+        _ = await wait("the new port") { model.sharing.state?.port == port }
+        try await press(main, "Local sharing")
+        try await see(main, "Sharing is on")
+        try await see(main, "1 folder, no device connected")
+
+        print("== A device that nobody has allowed")
+        let id = model.sharing.state?.shares.first?.id ?? ""
+        secret = try await model.sharePassword(id)
+        var r = await ask("sea.txt")
+        try step(main, "it is turned away", r.status == 0)
+        try await see(main, "Not allowed yet")
+        try await see(menu, "A new device wants to connect")
+        try await press(main, "Connect a Device…")
+        try await see(main, base)
+        try await see(main, "These devices were turned away")
+        Clipboard.pretend = nil
+        try await press(main, "Copy Password")
+        try step(main, "the password is copied", Clipboard.pretend == secret)
+        try await press(main, "Copy Address")
+        try step(main, "the address is copied", Clipboard.pretend == base)
+        try step(main, "the password is not shown", !main.dump().contains(secret))
+        try await press(main, "Show")
+        try await see(main, secret)
+        try await press(main, "Allow")
+        try await see(main, "A new device is turned away the first time")
+        try await press(main, "Done")
+        r = await ask("sea.txt", password: "not-the-password")
+        try step(main, "a wrong password is refused", r.status == 401)
+        try await see(main, "Wrong password")
+        r = await ask("sea.txt")
+        try step(main, "the right one opens the file", r.status == 200 && r.body == Data("a day at the sea".utf8))
+        r = await ask("new.txt", put: "x")
+        try step(main, "it can only read", r.status == 403)
+
+        print("== Blocked in the middle of a copy")
+        let phone = TestDevice(user: "photos", password: secret, isSlow: true)
+        let slow = Task { await phone.ask("GET", base + "film.bin") }
+        try await see(main, "Block & Disconnect")
+        try await see(menu, "1 device connected")
+        try await see(main, "1 folder, 1 device connected")
+        try await press(main, "Block & Disconnect")
+        _ = await wait("its connection to end", timeout: 3) { model.sharing.devices.activeClients == 0 }
+        phone.isSlow = false // It still has a few megabytes to read.
+        r = await slow.value
+        phone.end()
+        try step(main, "the copy ends at once, after \(r.body.count) of 30000000 bytes", r.failed && r.body.count < 30_000_000)
+        r = await ask("sea.txt")
+        try step(main, "and it does not come back", r.status == 0)
+        try await see(main, "Remove 127.0.0.1")
+        try await press(main, "Remove 127.0.0.1")
+        try await see(main, "Not allowed yet")
+        try await type(main, "127.0.0.0/8", 0, as: "a network")
+        try await press(main, "Allow Address")
+        _ = await wait("the network to be allowed") { model.sharing.state?.allowlist == ["127.0.0.0/8"] }
+        r = await ask("sea.txt")
+        try step(main, "allowed by its network", r.status == 200)
+        try await type(main, "0.0.0.0/0", 0, as: "the whole internet")
+        try await press(main, "Allow Address")
+        _ = await wait("a reason why not") { model.banner != nil }
+        try step(main, "the whole internet is not allowed", model.sharing.state?.allowlist == ["127.0.0.0/8"])
+
+        print("== Change it")
+        try await press(main, "Edit…")
+        try await press(main, "Read and Write")
+        try await press(main, "Save Changes")
+        try await see(main, "Read and Write")
+        r = await ask("new.txt", put: "from the phone")
+        try step(main, "a file comes from the other device", r.status == 201)
+        _ = await wait("one change to upload") { model.status?.stagedItems == 1 }
+        let old = secret
+        try await press(main, "Edit…")
+        _ = await wait("the password") { main.dump().contains("It is kept with the vault's key") }
+        try await press(main, "New Password")
+        try await see(main, "Devices that use the earlier password are cut off")
+        try await press(main, "Save Changes")
+        _ = await wait("the sheet to close") { !main.dump().contains("Save Changes") }
+        secret = try await model.sharePassword(id)
+        r = await ask("sea.txt", password: old)
+        try step(main, "the earlier password is refused", old != secret && r.status == 401)
+        r = await ask("sea.txt")
+        try step(main, "the new one works", r.status == 200)
+        try await press(main, "Share photos")
+        _ = await wait("the folder to be off") { model.sharing.state?.shares.first?.enabled == false }
+        r = await ask("sea.txt")
+        try step(main, "one folder can be off", r.status == 403)
+        try await press(main, "Share photos")
+        _ = await wait("the folder to be on") { model.sharing.state?.shares.first?.enabled == true }
+
+        print("== A port that another program uses")
+        let busy = Port(other)
+        try await type(main, String(other), 1, as: "its port")
+        try await press(main, "Change Port")
+        _ = await wait("a reason why not") { model.banner?.text.contains("\(other)") == true }
+        try step(main, "the port stays: \(model.banner?.text ?? "")", busy.isOpen && model.sharing.state?.port == port)
+        r = await ask("sea.txt")
+        try step(main, "and sharing goes on", r.status == 200)
+        busy.close()
+
+        print("== Off, by the menu bar, by locking and by sleep")
+        try await press(menu, "Turn Off")
+        try await see(main, "Sharing is off")
+        r = await ask("sea.txt")
+        try step(main, "nobody is there any more", r.status == 0)
+        try await press(main, "Local sharing")
+        try await see(main, "Sharing is on")
+        try await lock(main)
+        r = await ask("sea.txt")
+        try step(main, "locking ends it", r.status == 0)
+        try await unlock(main, passphrase)
+        try await open(main, "Local Sharing")
+        try await see(main, "Sharing is off")
+        try await press(main, "Local sharing")
+        try await see(main, "Sharing is on")
+        try await pick(main, "Share Again After Unlocking")
+        try await see(main, "Share Again After Unlocking")
+        model.endSharingBeforeSleep()
+        r = await ask("sea.txt")
+        try step(main, "asleep, nobody can connect", r.status == 0)
+        await model.continueSharingAfterSleep()
+        r = await ask("sea.txt")
+        try step(main, "and it goes on afterwards", r.status == 200)
+        try await lock(main)
+        try await unlock(main, passphrase)
+        r = await ask("sea.txt")
+        try step(main, "it comes back with the vault", r.status == 200)
+        try await open(main, "Local Sharing")
+        let early = await main.press("Keep this Mac awake", within: 1)
+        try step(main, "a vault that locks by itself lets the Mac sleep", !early && !model.isKeptAwake)
+        model.settings.autoLockMinutes = nil
+        try await press(main, "Keep this Mac awake")
+        _ = await wait("the Mac to be kept awake") { model.isKeptAwake }
+        try await press(main, "Local sharing")
+        _ = await wait("the Mac to be free to sleep") { !model.isKeptAwake }
+
+        print("== Settings that are damaged, and the end")
+        try await lock(main)
+        let file = t.appendingPathComponent("home/vaults/\(model.vault?.id ?? "")/sharing.enc")
+        var bytes = try Data(contentsOf: file)
+        bytes[bytes.count / 2] ^= 1
+        try bytes.write(to: file)
+        try await unlock(main, passphrase)
+        try await open(main, "Local Sharing")
+        try await see(main, "Sharing cannot be used now")
+        try await press(main, "Start Over…")
+        try await press(main, "Start Over")
+        try await see(main, "No folder is shared yet")
+        let kept = try? Data(contentsOf: file.appendingPathExtension("old"))
+        try step(main, "the damaged settings are kept", kept == bytes)
+        Hands.picks = [URL(fileURLWithPath: model.mountpoint ?? "/").appendingPathComponent("Photos")]
+        try await press(main, "Share a Folder…")
+        try await press(main, "Choose…")
+        try await press(main, "Drop-Box")
+        try await press(main, "Share Folder")
+        try await see(main, "Drop-Box")
+        try await press(main, "Remove…")
+        try await see(main, "Devices cannot open it any more")
+        try await press(main, "Stop Sharing")
+        try await see(main, "No folder is shared yet")
+        try await lock(main)
+    }
+
+    /// A port of this Mac that is in use until it is closed.
+    final class Port {
+        private var fd: Int32
+        private(set) var number = 0
+        var isOpen: Bool { fd >= 0 && number > 0 }
+
+        init(_ port: Int = 0) {
+            fd = socket(AF_INET, SOCK_STREAM, 0)
+            var a = sockaddr_in()
+            a.sin_family = sa_family_t(AF_INET)
+            a.sin_port = in_port_t(port).bigEndian
+            a.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let s = fd
+            let ok = withUnsafeMutablePointer(to: &a) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(s, $0, size) == 0 && listen(s, 1) == 0 && getsockname(s, $0, &size) == 0
+                }
+            }
+            number = ok ? Int(UInt16(bigEndian: a.sin_port)) : 0
+        }
+
+        func close() {
+            if fd >= 0 { Darwin.close(fd) }
+            fd = -1
+        }
+
+        deinit { close() }
+    }
+
+    static func freePort(besides: Int = 0) -> Int {
+        while true {
+            let p = Port()
+            if p.number != besides, p.number >= 1024 { return p.number }
+        }
+    }
+
     /// A small vault that "another Mac" made, or this one if `home` is nil.
-    static func makeVault(_ t: URL, _ drive: URL, _ passphrase: String, home: URL? = nil) async -> Bool {
+    static func makeVault(_ t: URL, _ drive: URL, _ passphrase: String, home: URL? = nil, parity: String = "4+1") async -> Bool {
         await tool(passphrase, ["init", "--backend", "local:\(drive.path)", "--blob-size", "4MiB", "--kdf-memory-mib", "8",
-                                "--parity", "4+1", "--save-kit", t.appendingPathComponent("kit.txt").path], home: home)
+                                "--parity", parity, "--save-kit", t.appendingPathComponent("kit.txt").path], home: home)
+    }
+
+    /// A blob is gone, and another one of its group is damaged, which no check has seen.
+    static func damageStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
+        let files = FileManager.default
+        let drive = folder(t, "drive"), src = folder(t, "src/Films")
+        for i in 0..<2 {
+            write(src.appendingPathComponent("\(i).bin"), 7_000_000)
+        }
+        let made = await makeVault(t, drive, passphrase, parity: "4+2")
+        let put = await tool(passphrase, ["put", src.path, "-y"])
+        await model.start()
+        let main = mainWindow(model)
+        try step(main, "a vault with two files", made && put)
+        try await unlock(main, passphrase)
+        let stored = try await model.control?.send(.inspect, as: InspectReply.self, timeout: 60).items ?? []
+        let blobs = stored.filter { $0.kind == "blob" }.map { drive.appendingPathComponent("LockTight/\($0.name)") }
+        try step(main, "with \(blobs.count) blobs in one group", blobs.count >= 2)
+        try files.removeItem(at: blobs[0])
+        let h = try FileHandle(forUpdating: blobs[1])
+        try h.seek(toOffset: 700_000)
+        try h.write(contentsOf: Data(repeating: 7, count: 64))
+        try h.close()
+
+        try await open(main, "Check & Repair")
+        try await press(main, "Repair…")
+        try await press(main, "Repair", within: 30)
+        try await jobEnds(main, model, "the repair ends")
+        try await see(main, "The last repair could not rebuild everything")
+        try await see(main, "the next preview includes it")
+        try step(main, "it does not say that all is well", model.banner?.isError == true && model.banner?.text.contains("not everything") == true)
+        try await press(main, "Repair…")
+        try await see(main, "2 blobs rewritten")
+        try await press(main, "Repair", within: 30)
+        try await jobEnds(main, model, "the second repair ends")
+        try step(main, "it says that it finished", model.banner?.isError == false && model.banner?.text == "Repair finished.")
+        try step(main, "the other message is gone", !main.dump().contains("could not rebuild"))
+        try await press(main, "Full Check…")
+        try await press(main, "Start Check")
+        try await see(main, "Everything checked is intact: 2 files", within: 60)
     }
 
     /// Two Macs: recover the vault on this one, take over writing, and get a lost file list back.

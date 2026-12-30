@@ -387,6 +387,35 @@ async fn removing_the_last_tag_is_a_change_too() {
     assert!(commit::prepare(&st).unwrap().is_empty());
 }
 
+/// The file loses its tags, and then it is deleted. When it comes back, it has them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_file_comes_back_with_its_tags() {
+    let mut fx = Fx::new().await;
+    let set = |p: &str| CatalogOp::SetAttrs {
+        path: p.to_string(),
+        attrs: tag("red"),
+    };
+    let ops = [set("/docs/b.txt"), set("/docs/c.txt")];
+    fx.v.apply_catalog_ops(&ops).await.unwrap();
+    let fs = fx.mount().await;
+    for f in ["b.txt", "c.txt"] {
+        assert!(seen(&fs, "/docs", f).await.is_some());
+        remove(&fs, &format!("/docs/._{f}")).await;
+        remove(&fs, &format!("/docs/{f}")).await;
+    }
+    assert_eq!(fs.discard(Some("/docs/c.txt")).unwrap(), 1);
+    assert_eq!(seen(&fs, "/docs", "c.txt").await, Some(tag("red")));
+    let p = prep(&fs);
+    assert!(p.changes.attrs_changed.is_empty(), "{:?}", p.changes);
+    // The other one is still deleted, until its folder is brought back.
+    assert!(ino(&fs, "/docs/b.txt").await.is_err());
+    fs.discard(Some("/docs")).unwrap();
+    assert_eq!(seen(&fs, "/docs", "b.txt").await, Some(tag("red")));
+    let st = fs.st.lock().unwrap();
+    assert!(st.ov.cleared().is_empty());
+    assert!(commit::prepare(&st).unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_upload_keeps_the_changes_staged() {
     let mut fx = Fx::new().await;

@@ -360,6 +360,12 @@ public struct JobResult: Codable, Equatable, Sendable {
     /// The person stopped it: `ok` is false, but nothing went wrong.
     public var stopped: Bool?
 
+    /// The newest change that an upload of Finder changes looked at (`MountStatus.lastChange`).
+    public var lastChange: UInt64? {
+        guard case .number(let n)? = data["last_change"] ?? data["lastChange"], n >= 0 else { return nil }
+        return UInt64(n)
+    }
+
     /// What a scheduled upload left for later.
     public var leftForLater: LeftForLater {
         // `data` keeps the names that LockTight sent.
@@ -382,6 +388,9 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var vaultVersion: UInt64
     public var stagedItems: Int
     public var stagedBytes: UInt64
+    /// The number of the newest of these changes; every later one has a higher number (older mounts
+    /// do not report it).
+    public var lastChange: UInt64?
     /// Finder edits that are held back: they are not uploaded until someone looks at them.
     public var incompleteItems: Int?
     public var localOnlyItems: Int
@@ -407,6 +416,8 @@ public struct MountStatus: Codable, Equatable, Sendable {
     public var offlineProblem: String?
     /// What apps do in the folder (older mounts do not report it).
     public var inUse: FolderUse?
+    /// Local sharing (older mounts do not have it).
+    public var sharing: SharingSummary?
 
     /// What the mode allows at once (older mounts do not report it).
     public var downloadsAtOnce: Int?
@@ -767,6 +778,8 @@ public struct LeftForLater: Codable, Equatable, Sendable {
 public struct PlanReply: Codable, Equatable, Sendable {
     public var beingSaved: Int?
     public var waiting: [LeftOut]?
+    /// The newest change that the plan knows of (`MountStatus.lastChange`).
+    public var lastChange: UInt64?
     public var token: UInt64
     public var empty: Bool
     public var summary: String
@@ -1037,6 +1050,14 @@ public struct CleanupPlanReply: Codable, Equatable, Sendable {
     public var strayBytes: UInt64?
     /// Files in the folder that aren't this vault's: never touched.
     public var foreign: Int?
+}
+
+/// What a finished repair did.
+public struct RepairJobData: Codable, Equatable, Sendable {
+    public var blobsRebuilt: Int
+    public var parityRebuilt: Int
+    /// What it could not rebuild, and why.
+    public var failed: [Unrepairable]
 }
 
 /// What a finished Clean Up did.

@@ -73,6 +73,8 @@ enum Wish {
 struct Switch {
     /// A job that can be paused and stopped is running.
     open: bool,
+    /// It is past the point of no return, and has not ended yet.
+    closed: bool,
     wish: Wish,
 }
 
@@ -110,7 +112,7 @@ impl JobControl {
     pub fn open(&self) {
         self.state.send_replace(Switch {
             open: true,
-            wish: Wish::Run,
+            ..Switch::default()
         });
         crate::power::set_paused(false);
     }
@@ -164,6 +166,11 @@ impl JobControl {
 
     pub fn is_stopping(&self) -> bool {
         self.state.borrow().wish == Wish::Stop
+    }
+
+    /// Past [`JobControl::close`], until the job has ended.
+    pub fn is_finishing(&self) -> bool {
+        self.state.borrow().closed
     }
 
     /// Wait here while the job is paused. `Error::Cancelled` once it is stopped.
@@ -225,6 +232,7 @@ impl JobControl {
                 closed = s.wish == Wish::Run;
                 if closed {
                     s.open = false;
+                    s.closed = true;
                 }
                 closed
             });
@@ -294,8 +302,9 @@ mod tests {
         assert!(!w.is_finished());
         c.resume();
         w.await.unwrap().unwrap();
-        assert!(!c.pause() && !c.stop() && !c.is_open());
+        assert!(!c.pause() && !c.stop() && !c.is_open() && c.is_finishing());
         c.end();
+        assert!(!c.is_finishing());
 
         // A stop ends a pause, cannot be taken back, and wins over close.
         c.open();
@@ -304,6 +313,7 @@ mod tests {
         assert!(!c.resume());
         assert!(matches!(c.checkpoint().await, Err(Error::Cancelled)));
         assert!(matches!(c.close().await, Err(Error::Cancelled)));
+        assert!(c.is_stopping() && !c.is_finishing());
         let r = c
             .unless_stopped(async {
                 std::future::pending::<()>().await;

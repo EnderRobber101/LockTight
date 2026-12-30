@@ -922,6 +922,11 @@ impl Vault {
         self.keys.vault_id()
     }
 
+    /// For the settings of Local Sharing, which are only on this Mac.
+    pub fn sharing_key(&self) -> SecretKey32 {
+        self.keys.sharing_key()
+    }
+
     /// A private in-memory copy of the catalog as it is now.
     pub fn catalog_copy(&mut self) -> Result<Catalog> {
         let bytes = self.catalog.serialize()?;

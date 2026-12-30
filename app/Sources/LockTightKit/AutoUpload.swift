@@ -1,8 +1,23 @@
 import Foundation
 
-/// When Finder changes upload by themselves, so nothing waits on this Mac (unencrypted) because
-/// someone forgot to press Upload.
-///
+/// What Finder changes go by when they upload by themselves, so nothing waits on this Mac
+/// (unencrypted) because someone forgot to press Upload.
+public enum AutoUploadWhen: String, CaseIterable, Identifiable, Sendable {
+    /// At fixed times (`AutoUploadSchedule`).
+    case times
+    /// Some time after the last change (`ChangeWatch`).
+    case changes
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .times: return "At set times"
+        case .changes: return "After changes"
+        }
+    }
+}
+
 /// Uploads happen at fixed times of day: a start time, then every N minutes, hours or days from
 /// it ("12:00 PM, then every 6 hours" → 6:00 PM, 12:00 AM, 6:00 AM, 12:00 PM). Minute and hour
 /// steps divide a day evenly, so the times are the same every day and stay on the clock across
@@ -192,6 +207,105 @@ public struct AutoUploadSchedule: Equatable, Sendable {
         }
         f.setLocalizedDateFormatFromTemplate("EEE MMM d")
         return "\(f.string(from: d)) at \(time)"
+    }
+}
+
+/// When an upload that goes by changes is due: some time after the last change in the LockTight
+/// folder. Every change starts the wait again, so a file that is saved several times goes up once,
+/// and together with everything else that changed meanwhile.
+///
+/// The vault numbers its changes (`MountStatus.lastChange`), and only what an upload would take has
+/// a number. Times are seconds of a clock that nobody can set and that goes on while the Mac
+/// sleeps (`Stopwatch`).
+public struct ChangeWatch: Equatable, Sendable {
+    public typealias Seconds = TimeInterval
+
+    /// Changes were there when the vault said for the first time what waits: they had their wait
+    /// before the vault was locked.
+    private var atOnce = false
+    private var begun = false
+    /// Something waits, and the number of the newest change among it now. That number can be lower
+    /// than `newest`, when a change was taken back.
+    private var waits = false
+    private var now: UInt64 = 0
+    private var newest: UInt64 = 0
+    /// Uploads have looked at everything up to this number.
+    private var dealtWith: UInt64?
+    /// When the last change came, and the first one that no upload has looked at.
+    private var last: Seconds = 0
+    private var first: Seconds?
+    /// An upload left files out because they were being saved. It is time to look again then.
+    private var again: Seconds?
+    /// An upload failed, and this is when it is tried again.
+    private var blocked: Seconds?
+    private var counted: [UInt64] = []
+
+    public init() {}
+
+    /// The waits offered, in minutes.
+    public static let choices = [2, 5, 10, 15, 30, 60, 120, 240]
+    public static let retry: Seconds = 15 * 60
+
+    /// Changes that never stop go up after this time all the same.
+    public static func longest(_ wait: Seconds) -> Seconds { max(3600, 4 * wait) }
+
+    /// What the vault said at `t`. A mount that does not number the changes (an older one) has a new
+    /// one whenever it counts other items or bytes.
+    public mutating func saw(items: Int, bytes: UInt64, lastChange: UInt64?, at t: Seconds) {
+        let count = [UInt64(items), bytes]
+        now = lastChange ?? (count == counted ? newest : newest + 1)
+        counted = count
+        let begins = !begun
+        begun = true
+        waits = items > 0
+        guard waits else {
+            (first, again, atOnce) = (nil, nil, false)
+            return
+        }
+        guard begins || now > newest else { return }
+        newest = now
+        guard isWaiting else { return }
+        last = t
+        atOnce = begins
+        if first == nil { first = t }
+    }
+
+    /// An upload has looked at every change up to `n` (nil: up to the newest one). What is left is
+    /// not tried again before something changes.
+    public mutating func dealt(with n: UInt64?) {
+        dealtWith = max(dealtWith ?? 0, n ?? newest)
+        (again, blocked, atOnce) = (nil, nil, false)
+        // Of the changes that came while it ran, only the time of the last one is known.
+        first = isWaiting ? last : nil
+    }
+
+    /// It left files out that were being saved at `t`.
+    public mutating func lookAgain(at t: Seconds, wait: Seconds) { again = t + min(Self.retry, wait) }
+
+    public mutating func failed(at t: Seconds) { blocked = t + Self.retry }
+
+    /// What it failed for is mended.
+    public mutating func mended() { blocked = nil }
+
+    /// The person chose something else: everything that waits counts again, and the wait begins now.
+    public mutating func restart(at t: Seconds) {
+        (dealtWith, again, blocked, atOnce) = (nil, nil, nil, false)
+        last = t
+        first = waits ? t : nil
+    }
+
+    /// Changes wait that no upload has looked at.
+    public var isWaiting: Bool { waits && (dealtWith.map { now > $0 } ?? true) }
+
+    /// Between two tries of the same upload.
+    public var triesAgain: Bool { waits && (blocked != nil || (!isWaiting && again != nil)) }
+
+    /// When the next upload is due if nothing changes until then. Nil: nothing waits for one.
+    public func due(wait: Seconds) -> Seconds? {
+        guard waits else { return nil }
+        if let blocked { return blocked }
+        guard isWaiting else { return again }
+        return atOnce ? last : min(last + wait, (first ?? last) + Self.longest(wait))
     }
 }
 

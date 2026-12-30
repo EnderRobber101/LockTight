@@ -754,3 +754,8 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
 - **2026-12-27:** improvements after version 1, asked for by the owner (DESIGN.md §14 and §19). The automatic lock waits for copies and
   downloads, and gives notice before. What is kept offline is remembered at once. LockTight offers to open at login, shows Korean
   names in old zip files, and can save a problem report without names.
+- **2026-12-28 and 29:** the project is on GitHub, and **Local Sharing** is built (LOCAL_SHARING.md, DESIGN.md §14 and §19): folders of
+  the open vault for a phone or another computer in the same network. It is off by default, and has not met other devices yet.
+- **2026-12-30:** automatic uploads can start some time after the last change, asked for by the owner (DESIGN.md §14). The update from
+  build 1 is tested with the installer that people have, and needs no migration (DESIGN.md §19). The new version passed three live
+  tests on the real Google Drive.

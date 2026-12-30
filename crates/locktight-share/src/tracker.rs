@@ -8,7 +8,6 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,9 +19,18 @@ pub enum AttemptOutcome {
     BlockedPublicIp,
     AuthFailed,
     RateLimited,
+    /// It was let in, but there was no encrypted connection: the device did not accept the
+    /// certificate, or it does not speak TLS 1.3.
+    TlsFailed,
+    /// It had too many connections open at once.
+    TooManyConnections,
 }
 
 impl AttemptOutcome {
+    pub fn is_wrong_login(self) -> bool {
+        matches!(self, Self::AuthFailed | Self::RateLimited)
+    }
+
     pub fn is_blocked(self) -> bool {
         matches!(
             self,
@@ -130,8 +138,6 @@ struct IpRecord {
     seq: u64,
     last_outcome: AttemptOutcome,
     events: VecDeque<AttemptEvent>,
-    /// Notified to immediately abort all active connections from this IP.
-    disconnect: Arc<Notify>,
 }
 
 struct Inner {
@@ -199,8 +205,7 @@ impl ConnectionTracker {
             last_seen: timestamp,
             seq,
             last_outcome: outcome,
-            events: VecDeque::with_capacity(max_events.min(64)),
-            disconnect: Arc::new(Notify::new()),
+            events: VecDeque::new(),
         });
         rec.attempt_count = rec.attempt_count.saturating_add(1);
         rec.last_seen = rec.last_seen.max(timestamp);
@@ -218,15 +223,14 @@ impl ConnectionTracker {
     }
 
     /// Register an active TCP/TLS connection for `raw_ip`. Dropping the returned guard decrements
-    /// the active counter automatically. The returned `Notify` fires when `disconnect_ip` is called.
-    pub fn enter_connection(&self, raw_ip: IpAddr) -> (ConnectionGuard, Arc<Notify>) {
+    /// the active counter automatically.
+    pub fn enter_connection(&self, raw_ip: IpAddr) -> ConnectionGuard {
         let ip = normalize_ip(raw_ip);
         let now = unix_now();
         let mut g = self.inner.lock().unwrap();
         evict_if_full(&mut g, ip);
         g.seq += 1;
         let seq = g.seq;
-        let max_events = g.max_events;
         let rec = g.records.entry(ip).or_insert_with(|| IpRecord {
             ip,
             network: classify_ip(ip),
@@ -235,42 +239,14 @@ impl ConnectionTracker {
             last_seen: now,
             seq,
             last_outcome: AttemptOutcome::Connected,
-            events: VecDeque::with_capacity(max_events.min(64)),
-            disconnect: Arc::new(Notify::new()),
+            events: VecDeque::new(),
         });
         rec.active_connections = rec.active_connections.saturating_add(1);
         rec.last_seen = rec.last_seen.max(now);
         rec.seq = seq;
-        let notify = rec.disconnect.clone();
-        (
-            ConnectionGuard {
-                tracker: self.clone(),
-                ip,
-            },
-            notify,
-        )
-    }
-
-    /// Immediately signal all active connections from `raw_ip` to abort.
-    pub fn disconnect_ip(&self, raw_ip: IpAddr) {
-        let ip = normalize_ip(raw_ip);
-        let notify = {
-            let g = self.inner.lock().unwrap();
-            g.records.get(&ip).map(|r| r.disconnect.clone())
-        };
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
-    }
-
-    /// Immediately signal all active connections across every IP to abort.
-    pub fn disconnect_all(&self) {
-        let notifies: Vec<Arc<Notify>> = {
-            let g = self.inner.lock().unwrap();
-            g.records.values().map(|r| r.disconnect.clone()).collect()
-        };
-        for n in notifies {
-            n.notify_waiters();
+        ConnectionGuard {
+            tracker: self.clone(),
+            ip,
         }
     }
 
@@ -289,9 +265,41 @@ impl ConnectionTracker {
         g.records.values().map(|r| r.active_connections).sum()
     }
 
+    /// How many devices are connected. (One can have several connections.)
+    pub fn active_clients(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.records
+            .values()
+            .filter(|r| r.active_connections > 0)
+            .count()
+    }
+
+    /// How many devices were turned away since `since`, only because nobody has allowed them yet.
+    pub fn waiting(&self, since: i64, allowed: impl Fn(IpAddr) -> bool) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.records
+            .values()
+            .filter(|r| {
+                r.last_seen >= since
+                    && r.last_outcome == AttemptOutcome::BlockedNotAllowlisted
+                    && !allowed(r.ip)
+            })
+            .count()
+    }
+
     /// Return one paginated slice of tracked IPs, sorted and filtered in Rust so UI stays snappy
     /// even with thousands of tracked IPs.
     pub fn query(&self, q: &IpLogQuery) -> IpLogPage {
+        self.query_with(q, None)
+    }
+
+    /// `allowed`: what the rules say about an address now. Without them, a device counts as blocked
+    /// if it was blocked the last time.
+    pub fn query_with(
+        &self,
+        q: &IpLogQuery,
+        allowed: Option<&dyn Fn(IpAddr) -> bool>,
+    ) -> IpLogPage {
         let page_size = q.page_size.clamp(1, 200);
         let expand = q.expand_ip.map(normalize_ip);
         let g = self.inner.lock().unwrap();
@@ -308,7 +316,10 @@ impl ConnectionTracker {
             .filter(|r| match q.filter {
                 IpFilter::All => true,
                 IpFilter::Active => r.active_connections > 0,
-                IpFilter::Blocked => r.last_outcome.is_blocked(),
+                IpFilter::Blocked => match (allowed, r.last_outcome) {
+                    (Some(allowed), o) if !o.is_wrong_login() => !allowed(r.ip),
+                    (_, o) => o.is_blocked(),
+                },
             })
             .collect();
 
@@ -323,10 +334,8 @@ impl ConnectionTracker {
                     .cmp(&b.last_seen)
                     .then_with(|| a.seq.cmp(&b.seq))
             }),
-            IpSort::IpAsc => matching.sort_by(|a, b| numeric_ip_key(a.ip).cmp(&numeric_ip_key(b.ip))),
-            IpSort::IpDesc => {
-                matching.sort_by(|a, b| numeric_ip_key(b.ip).cmp(&numeric_ip_key(a.ip)))
-            }
+            IpSort::IpAsc => matching.sort_by_key(|a| numeric_ip_key(a.ip)),
+            IpSort::IpDesc => matching.sort_by_key(|a| std::cmp::Reverse(numeric_ip_key(a.ip))),
         }
 
         let total_matching = matching.len();
