@@ -10,8 +10,9 @@ from pathlib import Path
 import markdown
 
 REPO_URL = "https://github.com/EnderRobber101/LockTight"
-DMG_FILENAME = "LockTight-1.0.0-build-1.dmg"
-DMG_SHA256 = "44688f9978d00b2eb2256996e346cd092e36674757c8a96b36619fd0a374f250"
+RELEASE_TAG = "v1.1.0"
+DMG_FILENAME = "LockTight-1.0.0-build-2.dmg"
+DMG_SHA256 = "2cf3dfc30447ea9d04e4e21b8bfd24980e12743ce62f5fa2a7675d8e7d8d13ef"
 
 # Ordered list of docs: (filename, slug, sidebar title, short description)
 DOCS = [
@@ -167,8 +168,8 @@ def build_home(base: str) -> str:
          "Scheduled encrypted backups of chosen Mac folders using a separate offline key file—your Mac can write backups, while restoring requires the key file."),
         ("Metadata hiding",
          "Files are packed into uniform 256 MiB blobs with random keyed names so Google Drive never sees filenames, folder trees, or individual file sizes."),
-        ("Native Finder folder & menu bar app",
-         "Hardened loopback-only NFSv3 mount at ~/LockTight, Touch ID Secure Enclave quick unlock, Pre-Flight Diff uploads, offline files, and your own least-privilege Google OAuth client."),
+        ("Native Finder folder, Local Sharing & menu bar app",
+         "Hardened loopback-only NFSv3 mount at ~/LockTight, Touch ID Secure Enclave quick unlock, scheduled or after-changes auto-uploads, optional TLS 1.3 WebDAV Local Sharing (off by default), offline files, and your own least-privilege Google OAuth client."),
     ]
     cards = "".join(
         f'<div class="card"><h3><span class="badge-check">✓</span>{html.escape(t)}</h3><p>{html.escape(d)}</p></div>'
@@ -249,7 +250,7 @@ def build_install(base: str, setup_md: str) -> str:
         Requires Apple silicon (M1 or later) and macOS 14+. Signed ad hoc—see step 1 below for allowing the first launch.
       </p>
       <div class="actions" style="justify-content: flex-start; margin: 1rem 0;">
-        <a class="btn btn-primary" href="{REPO_URL}/releases/download/v1/{DMG_FILENAME}">Download {DMG_FILENAME}</a>
+        <a class="btn btn-primary" href="{REPO_URL}/releases/download/{RELEASE_TAG}/{DMG_FILENAME}">Download {DMG_FILENAME}</a>
         <a class="btn" href="{REPO_URL}/releases/latest" target="_blank" rel="noopener">All Release Files ↗</a>
         <a class="btn" href="{base}/docs/usage/#building-from-source">Build from Source</a>
       </div>
