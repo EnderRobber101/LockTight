@@ -83,7 +83,7 @@ Requires **macOS 14 or later on Apple silicon** (M1+).
    the prebuilt installer from [Releases](https://github.com/EnderRobber101/LockTight/releases)), or
    build the last known good commit yourself on a Mac:
    ```bash
-   git checkout 8b55706          # last known good build (or `git checkout v1` for the v1 release)
+   git checkout 825ed48          # last known good build (build 2; or `git checkout v1` for v1)
    scripts/build-app.sh          # builds build/LockTight.app
    open build/LockTight.app
    ```
