@@ -23,7 +23,7 @@ DOCS = [
     ("DESIGN.md", "design", "Design & Threat Model", "Threat model, cryptographic design, file formats, review findings, and known limitations."),
     ("CRYPTO_REVIEW.md", "crypto-review", "Cryptography Review", "Focused entry point and reading guide for independent cryptographic reviewers."),
     ("RELEASE.md", "release", "Release Checklist", "Release status, upgrade compatibility policy, pre-release checklist, and verification status."),
-    ("LOCAL_SHARING.md", "local-sharing", "Local Sharing (Planned)", "Design draft for optional WebDAV-over-HTTPS sharing on LAN and Tailscale/NetBird subnets."),
+    ("LOCAL_SHARING.md", "local-sharing", "Local Sharing", "Design, limits, and tests of the optional WebDAV-over-HTTPS sharing on LAN and Tailscale/NetBird subnets."),
     ("PLAN.md", "plan", "Project Plan", "Original phased engineering plan and implementation history."),
 ]
 

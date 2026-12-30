@@ -66,6 +66,28 @@ try:
     print(json.dumps(d) if isinstance(d,(dict,list)) else d)
 except Exception as e:
     print("ERR")' "$1"; }
+# Wait until the vault's process has ended, for the next one that uses its folder. That can take long while
+# another suite has a dead network volume and this shell may not use `umount`: macOS's disk service hangs then.
+ended() { for _ in $(seq 1 240); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done; MPID=""; }
+# opened EVENTS ERRORS: wait until the vault is open. If it does not open, say why.
+opened() {
+    for _ in $(seq 1 240); do
+        grep -q '"mounted"' "$1" 2>/dev/null && return
+        kill -0 "$MPID" 2>/dev/null || break
+        sleep 0.25
+    done
+    printf '      the vault did not open: %s\n' "$(cat "$1" "$2" 2>/dev/null | tr '\n' ' ' | cut -c1-400)" >&2
+}
+# gone SECONDS WHAT: the volume is gone, after a lock that took this long. LockTight waits at most 12 s for macOS, then its
+# process ends all the same, and the next unlock removes the volume. That is checked if it comes to that (see `ended`).
+gone() {
+    if [ "$1" -ge 12 ] && mount | grep -q " on $MNT "; then
+        second "$MNT"
+        check "$2 (macOS did not let go of it, and the next unlock removed it)" bash -c "! mount | grep -q ' on $MNT '"
+    else
+        check "$2" bash -c "! mount | grep -q ' on $MNT '"
+    fi
+}
 # Wait until the running job (if any) is done; prints the final status.
 wait_job() {
     local st
@@ -143,7 +165,7 @@ mkfifo "$W/in"
 MPID=$!
 exec 3>"$W/in"
 printf 'QUICK_KEY=%s\n\n' "$QK" >&3
-for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events" 2>/dev/null && break; sleep 0.5; done
+opened "$W/events" "$W/mount.err"
 check "it reports a mounted event as JSON" grep -q '"event":"mounted"' "$W/events"
 SOCK=$(head -1 "$W/events" | jget socket)
 check "the macOS mount table shows it" bash -c "mount | grep -q ' on $MNT '"
@@ -342,11 +364,11 @@ section "A vault whose recovery words nobody has shown on this Mac"
 rm "$OTHER"/vaults/*/state.json
 check "vaults --json says that this is not known" [ "$(LOCKTIGHT_HOME="$OTHER" "$LT" --json vaults | jget vaults.0.kit)" = unknown ]
 mkfifo "$W/in4"
-LOCKTIGHT_HOME="$OTHER" "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in4" >"$W/events4" 2>/dev/null &
+LOCKTIGHT_HOME="$OTHER" "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in4" >"$W/events4" 2>"$W/err4" &
 MPID=$!
 exec 3>"$W/in4"
 printf 'PASSPHRASE=%s\n\n' "$PW" >&3
-for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events4" 2>/dev/null && break; sleep 0.25; done
+opened "$W/events4" "$W/err4"
 SOCK=$(head -1 "$W/events4" | jget socket)
 check "it opens, so that its files can be read" [ "$(ctl '{"cmd":"status"}' | jget data.kit)" = unknown ]
 upload_a() {
@@ -367,8 +389,7 @@ check "the right words do, also the earlier ones" [ "$(ctl "$J" | jget data.conf
 check "the status says so" [ "$(ctl '{"cmd":"status"}' | jget data.kit)" = confirmed ]
 check "then it takes files" [ "$(upload_a)" = True ]
 exec 3>&-
-for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
-MPID=""
+ended
 LOCKTIGHT_HOME="$W/home5" lt_s "NEW_PASSPHRASE=$PW\nRECOVERY_WORDS=$K4" recover --backend "local:$W/drive4" --kdf-memory-mib 8 >/dev/null 2>&1
 LOCKTIGHT_HOME="$W/home5" lt_s "PASSPHRASE=$PW" get /same.txt "$W/same5.txt" >/dev/null 2>&1
 check "and another Mac gets them back with these words" cmp -s "$W/same5.txt" "$W/src/two/A/same.txt"
@@ -377,11 +398,11 @@ section "Locking at once, as when the Mac goes to sleep, while a job runs"
 # lock_now JOB: opens the vault, starts JOB, locks at once, and prints how long its process lived.
 lock_now() {
     rm -f "$W/in6"; mkfifo "$W/in6"
-    "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in6" >"$W/events6" 2>/dev/null &
+    "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in6" >"$W/events6" 2>"$W/err6" &
     MPID=$!
     exec 3>"$W/in6"
     printf 'QUICK_KEY=%s\n\n' "$QK" >&3
-    for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events6" 2>/dev/null && break; sleep 0.25; done
+    opened "$W/events6" "$W/err6"
     SOCK=$(head -1 "$W/events6" | jget socket)
     if [ "$1" = check ]; then
         ctl '{"cmd":"check_start","max_rate":200000,"restart":true}' >/dev/null
@@ -414,18 +435,62 @@ for JOB in check upload; do
     T=$(cat "$W/took")
     check "a running $JOB: an ordinary lock is refused" [ "$BUSY" = $JOB -a "$REFUSED" = False ]
     check "a lock at once ends the vault's process ($T s, limit 14)" [ "$T" -le 14 ]
-    check "and the volume is gone" bash -c "! mount | grep -q ' on $MNT '"
+    gone "$T" "and the volume is gone"
 done
-check "the upload that was cut off left nothing on Drive" [ "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+if [ "$T" -ge 10 ]; then
+    # On a very busy Mac the 10 seconds were over first. Then the process ends anyway, and Clean Up has the rest.
+    printf "QUICK_KEY=$QK\n\n" | "$LT" --stdin-secrets gc -y >/dev/null 2>&1
+    check "Clean Up removes what the cut-off upload left on Drive" [ "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" -le "$N0" ]
+else
+    check "the upload that was cut off left nothing on Drive" [ "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+fi
 check "and the vault verifies" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
+if "$LT" help test-damage >/dev/null 2>&1; then
+    # macOS can need many seconds to let go of the volume, for example while another network volume hangs.
+    N0=$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')
+    LOCKTIGHT_TEST_UNMOUNT_MS=4000 lock_now upload >"$W/took"
+    T=$(cat "$W/took")
+    check "with a volume that macOS holds for 4 s, a lock at once is in time too ($T s, limit 14)" [ "$T" -ge 4 -a "$T" -le 14 ]
+    check "and the upload did not go on in that time: nothing of it is on Drive" [ "$(ls "$W/drive/LockTight" | wc -l | tr -d ' ')" = "$N0" ]
+    # The last step of an upload publishes the new list of files. It cannot be stopped any more.
+    lock_in_last_step() {
+        rm -f "$W/in6"; mkfifo "$W/in6"
+        LOCKTIGHT_TEST_LIST_MS=1500 "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in6" >"$W/events6" 2>"$W/err6" &
+        MPID=$!
+        exec 3>"$W/in6"
+        printf 'QUICK_KEY=%s\n\n' "$QK" >&3
+        opened "$W/events6" "$W/err6"
+        SOCK=$(head -1 "$W/events6" | jget socket)
+        mkdir -p "$W/src/last"
+        echo "$1" >"$W/src/last/$1.txt"
+        TOK=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/last/$1.txt\"],\"dest\":\"/\"}" | jget data.token)
+        ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
+        for _ in $(seq 1 200); do
+            case "$(ctl '{"cmd":"status"}' | jget data.job.phase)" in committing | "uploading catalog") break ;; esac
+            sleep 0.05
+        done
+        STEP=$(ctl '{"cmd":"status"}' | jget data.job.can_pause)
+        if [ "$2" = lock ]; then ctl '{"cmd":"unmount","now":true}' >/dev/null; fi
+        exec 3>&-
+        wait "$MPID" 2>/dev/null
+        MPID=""
+    }
+    for HOW in lock quit; do
+        lock_in_last_step "$HOW" "$HOW"
+        check "$HOW while an upload is in its last step, which nothing can stop" [ "$STEP" = False ]
+        printf "QUICK_KEY=$QK\n\n" | "$LT" --stdin-secrets status >"$W/st6" 2>&1
+        check "the upload is finished first: the file is in the vault" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets ls / | grep -q '$HOW.txt'"
+        check "and the next unlock does not ask about an unfinished upload" grep -qE "Catalog +v([0-9]+) \(uploaded v\1\)" "$W/st6"
+    done
+fi
 
 section "A folder left behind by a crash"
 mkfifo "$W/in2"
-"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in2" >"$W/events2" 2>/dev/null &
+"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in2" >"$W/events2" 2>"$W/err2" &
 MPID=$!
 exec 3>"$W/in2"
 printf 'QUICK_KEY=%s\n\n' "$QK" >&3
-for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events2" 2>/dev/null && break; sleep 0.25; done
+opened "$W/events2" "$W/err2"
 kill -9 "$MPID"
 wait "$MPID" 2>/dev/null
 check "the crashed process leaves its volume behind" bash -c "mount | grep -q ' on $MNT '"
@@ -436,7 +501,7 @@ exec 3>&-
 MPID=""
 
 section "The app is gone without a word"
-mkfifo "$W/in6"
+rm -f "$W/in6"; mkfifo "$W/in6"
 (
     "$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in6" 2>"$W/err6"
     echo $? >"$W/exit6"
@@ -445,11 +510,13 @@ exec 3>"$W/in6"
 printf 'QUICK_KEY=%s\n\n' "$QK" >&3
 for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events6" 2>/dev/null && break; sleep 0.25; done
 check "the vault is open" bash -c "mount | grep -q ' on $MNT '"
+T0=$SECONDS
 exec 3>&-
-for _ in $(seq 1 60); do [ -s "$W/exit6" ] && break; sleep 0.25; done
+for _ in $(seq 1 240); do [ -s "$W/exit6" ] && break; sleep 0.25; done
+T=$((SECONDS - T0))
 check "its process closes the vault in the usual way" [ "$(cat "$W/exit6")" = 0 ]
 check "without an error" [ ! -s "$W/err6" ]
-check "and the volume is gone" bash -c "! mount | grep -q ' on $MNT '"
+gone "$T" "and the volume is gone"
 
 section "An error inside LockTight ends the vault's process"
 if "$LT" help test-damage >/dev/null 2>&1; then
@@ -463,28 +530,29 @@ if "$LT" help test-damage >/dev/null 2>&1; then
         MPID=$!
         exec 3>"$W/in7"
         printf 'QUICK_KEY=%s\n\n' "$QK" >&3
-        for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events7" 2>/dev/null && break; sleep 0.25; done
+        opened "$W/events7" "$W/err7"
         SOCK=$(head -1 "$W/events7" | jget socket)
         TOK=$(ctl "{\"cmd\":\"upload_plan\",\"paths\":[\"$W/src/inside\"],\"dest\":\"/\"}" | jget data.token)
     }
     touch "$W/fail"
     open_failing
+    T0=$SECONDS
     ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
     for _ in $(seq 1 60); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
+    T=$((SECONDS - T0))
     check "it ends by itself, so nothing waits for it" bash -c "! kill -0 $MPID 2>/dev/null"
     kill "$MPID" 2>/dev/null
     wait "$MPID" 2>/dev/null
     check "with an error, so the app says that it was not asked to" [ $? -eq 1 ]
     check "it says what happened" grep -q "internal error" "$W/err7"
-    check "the volume is gone, so no program hangs" bash -c "! mount | grep -q ' on $MNT '"
+    gone "$T" "the volume is gone, so no program hangs"
     exec 3>&-
     rm "$W/fail"
     open_failing
     ctl "{\"cmd\":\"upload\",\"token\":$TOK}" >/dev/null
     check "opened again, the same upload works" [ "$(wait_job | jget data.last_job.ok)" = True ]
     exec 3>&-
-    for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
-    MPID=""
+    ended
     check "and the vault verifies" bash -c "printf 'QUICK_KEY=$QK\n\n' | '$LT' --stdin-secrets verify --full | grep -q '^OK'"
 else
     printf '  (skipped: this needs a build with test tools)\n'
@@ -501,11 +569,11 @@ mkdir -p "$W/src3" "$MNT"
 head -c 300000000 /dev/urandom >"$W/src3/big.bin"
 lt_s "PASSPHRASE=$PW" --json init --backend "local:$W/drive3" --save-kit "$W/kit3.txt" >/dev/null 2>&1
 mkfifo "$W/in3"
-"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in3" >"$W/events3" 2>/dev/null &
+"$LT" --stdin-secrets mount --app --at "$MNT" --nobrowse <"$W/in3" >"$W/events3" 2>"$W/err3" &
 MPID=$!
 exec 3>"$W/in3"
 printf 'PASSPHRASE=%s\n\n' "$PW" >&3
-for _ in $(seq 1 60); do grep -q '"mounted"' "$W/events3" 2>/dev/null && break; sleep 0.25; done
+opened "$W/events3" "$W/err3"
 SOCK=$(head -1 "$W/events3" | jget socket)
 sleep 1
 M=$(mem)
@@ -517,8 +585,7 @@ sleep 1
 M=$(mem)
 check "and leaves it at $M MB (limit 100)" [ "$M" -le 100 ]
 exec 3>&-
-for _ in $(seq 1 40); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.25; done
-MPID=""
+ended
 
 printf '\n\033[1m━━ Result: %d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

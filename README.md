@@ -54,12 +54,15 @@ please treat this as an experimental project. You can read the full details in
 - [x] **Native Finder folder:** Mounts your unlocked vault at `~/LockTight` through a locked-down,
   loopback-only (`127.0.0.1`) NFSv3 server with RAM/SSD caching and optional virtual `.zip` folder
   browsing.
-- [x] **Pre-Flight Diff & scheduled uploads:** Edits in Finder stay staged locally until you upload
-  them (or on a schedule you pick), with bulk-delete protection, open-file detection, pauses on
+- [x] **Pre-Flight Diff & automatic uploads:** Edits in Finder stay staged locally until you upload
+  them (or on a schedule you pick, or some time after your last change), with bulk-delete protection, open-file detection, pauses on
   hotspots/Low Data Mode, and resumable/pausable uploads.
 - [x] **macOS menu bar app:** Touch ID quick unlock (via Apple's Secure Enclave), auto-lock on idle
   or sleep, offline pinned files, Recently Deleted restore, Clean Up (`gc`/`defrag`), a "What
   Google Sees" view, and local-only Problem Reports stripped of file and account names.
+- [x] **Local Sharing (optional, off by default):** Opens chosen folders of the unlocked vault on your
+  phone, tablet, or another computer in the same network or VPN, through WebDAV over HTTPS (TLS 1.3)
+  with a separate login per folder and a list of allowed devices. Not tried with other devices yet.
 
 Requires **macOS 14 or later on Apple silicon** (M1+).
 
@@ -101,13 +104,14 @@ Requires **macOS 14 or later on Apple silicon** (M1+).
 | [docs/DESIGN.md](docs/DESIGN.md) | Threat model, cryptography spec, file formats, review findings, and known limitations |
 | [docs/CRYPTO_REVIEW.md](docs/CRYPTO_REVIEW.md) | Starting point for anyone reviewing the cryptography |
 | [docs/RELEASE.md](docs/RELEASE.md) | Release checklist, upgrade compatibility policy, and verification status |
-| [docs/LOCAL_SHARING.md](docs/LOCAL_SHARING.md) | Planned design draft for optional WebDAV-over-HTTPS local/VPN sharing |
+| [docs/LOCAL_SHARING.md](docs/LOCAL_SHARING.md) | Design, limits, and tests of the optional WebDAV-over-HTTPS sharing in the local network or a VPN |
 
 ## Repository Layout
 
 ```text
 crates/locktight-core   Core engine: crypto, blob format, packer, reader, catalog, Drive client, GC/defrag, backups
 crates/locktight-mount  Hardened local NFSv3 mount server, staging overlay, RAM/SSD caches
+crates/locktight-share  Local Sharing: WebDAV-over-HTTPS server, access rules, certificate, encrypted settings
 crates/locktight-cli    `locktight` CLI executable
 app/                    SwiftUI menu bar app (`LockTightKit` library + `LockTight` app)
 vendor/nfsserve         Vendored NFSv3 server library (BSD-3-Clause) with LockTight hardening patches
@@ -118,7 +122,7 @@ docs/                   Setup, usage, testing, architecture, design, and crypto 
 ## Planned / TODOs
 
 - [ ] Get an independent third-party cryptography and security review of the container format,
-  hybrid key combiner, parity code, and local NFS mount.
+  hybrid key combiner, parity code, local NFS mount, and Local Sharing server.
 - [ ] Look into moving the post-quantum primitives (`ml-kem` / `ml-dsa`) to an
   audited/FIPS-validated library (like `aws-lc-rs`) without breaking existing recovery kits.
 - [ ] Sign and notarize macOS builds with an Apple Developer ID so macOS stops showing ad-hoc
@@ -128,6 +132,8 @@ docs/                   Setup, usage, testing, architecture, design, and crypto 
 - [ ] Finish live Google Drive testing for the remaining edge cases (multiple Macs on one vault,
   full 40+2 parity groups, live damage/repair on a dedicated test account, real Touch ID testing,
   and long sleep/outage runs).
+- [ ] Try Local Sharing with real devices: an iPhone, Finder on another Mac, Tailscale/NetBird, and
+  Bonjour.
 - [ ] Publish signed Build 2+ DMG installers built cleanly from tagged commits (and optional Intel
   `x86_64` universal builds if there's interest).
 

@@ -22,11 +22,14 @@ user data across upgrades:
    (`crates/locktight-core/tests/fixtures/v1`), `third_review.rs` (`fixtures/dc6ac3c`), and
    `FormatTests.swift` before every release. Never regenerate or overwrite an existing fixture
    directory—add a new fixture directory alongside older ones when introducing a new format version.
-4. **Document any user-visible upgrade steps.** If an upgrade triggers any one-time user action
+4. **The update itself is tested.** Run `scripts/upgrade-test.py` with the app that will be released. It installs the
+   released build 1 from its installer, lets it make a vault with everything that can be left behind, replaces it with the
+   new app, and lets a Mac with build 1 read the result. Every released installer stays available for this.
+5. **Document any user-visible upgrade steps.** If an upgrade triggers any one-time user action
    (such as re-confirming recovery words or reviewing held-back edits), document it under
    **Updating** in [SETUP.md](SETUP.md) and in the GitHub Release notes before publishing.
 
-## Status (2026-12-26)
+## Status (2026-12-30)
 
 - **Code:** formatted with `rustfmt`, no warnings from the Rust code checker (`cargo clippy`,
   also with the test tools) or the Swift compiler. No secrets, tokens or personal paths in the
@@ -39,6 +42,14 @@ user data across upgrades:
 - **Tests in unusual situations (2026-12-24 to 26):** about 130 more problems were found and changed (DESIGN.md §19). They
   touch nearly every part of the program, and no reviewer has seen these changes yet. No format on Google Drive, of a
   backup or of a key file has changed.
+- **Local Sharing (2026-12-29):** built, and tested on one Mac with macOS's own WebDAV client (DESIGN.md §19). It is a new
+  way into an open vault, and nobody else has reviewed it yet. It is off by default. The installer of build 1 does
+  not have it. Its settings are in a new file on this Mac (`sharing.enc`), which older builds ignore. Build 1 and the new version were
+  tried in turns on one vault, with Finder changes, tags and offline files. Nothing was lost. No format on Google
+  Drive has changed.
+- **Uploads after changes, and the update from build 1 (2026-12-30):** built and tested. `scripts/upgrade-test.py` passes, and
+  uploads after changes also ran on the real Google Drive (`scripts/live-changes-test.py`). No migration is needed, and the
+  way back to build 1 works. Six problems that build 1 has too are changed (DESIGN.md §19).
 - **Builds:** `scripts/build-app.sh` makes `build/LockTight.app` for Apple silicon, signed ad hoc. It
   uses exactly the library versions in `Cargo.lock`, and stops if a test command is in the app.
   `scripts/build-dmg.sh` makes the installer from it. Other people can use it as a beta, after they
@@ -91,10 +102,13 @@ user data across upgrades:
    once with a real Google account, because they have only been checked against Google's help pages.
 5. **Third-party notices: done (2026-12-23).** `scripts/make-notices.py` collects them, and the app shows
    them under **Settings → General**.
-6. **The installer on another Mac** (owner). Download it there with a browser and follow
+6. **Local Sharing with real devices** (owner). The steps are in [TESTING.md](TESTING.md): an iPhone, another Mac with
+   Finder, Tailscale or NetBird, Bonjour, and what macOS's firewall asks. The outside review should also cover
+   `crates/locktight-share`.
+7. **The installer on another Mac** (owner). Download it there with a browser and follow
    [SETUP.md](SETUP.md). The first start of a downloaded copy cannot be tested on the Mac that built it
    without going through macOS's own prompts.
-7. **Version numbers: done for v1 (2026-12-26).** The version (`1.0.0`) and the build number (`1`) are in
+8. **Version numbers: done for v1 (2026-12-26).** The version (`1.0.0`) and the build number (`1`) are in
    `Cargo.toml`. They go into the app's `Info.plist`, Settings and the name of the installer, and the git tag
    `v1` marks the source. Raise the build number for every new installer, and the version for each release. For the
    next installer it is already raised to `2` (2026-12-27).
@@ -104,8 +118,7 @@ user data across upgrades:
 These work against the local stand-in for Drive and the fake Drive API, but have not run on the
 real Google Drive yet (DESIGN.md §20 keeps the full list):
 
-- signing in again after Google's own 7-day sign-out, an outage longer than 15 minutes, and an upload
-  refused for lack of room;
+- an outage longer than 15 minutes, and an upload refused for lack of room;
 - Clean Up of duplicate files;
 - the damage and repair test with its new safety rules (`scripts/live-repair-test.sh`). It needs a separate
   Google test account;
@@ -120,6 +133,10 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
 The mount smoke test passed on 2026-12-26 with the current build, after it had shown a mistake that is fixed now
 (DESIGN.md §19). The dropped-connection, pause and big-file tests on the real Google Drive passed on the same day
 with the same build. So did the sleep test, in which the Mac slept for 6 minutes during an upload and a download.
+
+On 2026-12-30 the dropped-connection and pause tests and the new one of uploads after changes passed there with the next
+version (1.0.0, build 2). Google's own 7-day sign-out came on the same day. LockTight said so and created nothing, and
+after a new sign-in everything went on.
 
 ## Edge cases
 

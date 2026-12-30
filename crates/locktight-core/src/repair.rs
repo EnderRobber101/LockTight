@@ -13,14 +13,17 @@
 //! The damaged objects are moved to the storage provider's trash, never deleted, in case they are
 //! needed for manual recovery. More damage than parity covers is reported with the files it
 //! affects, and nothing about those stripes changes.
+//!
+//! What is read for a rebuild is checked on the way. Damage that was not known yet is noted, the
+//! stripe stays as it is, and the next preview includes it.
 
 use crate::backend::{NewObject, SealedNow, read_around, read_if_good, retry, send_object};
 use crate::catalog::*;
-use crate::check::BlobDamage;
+use crate::check::{BlobDamage, Damage, ParityDamage};
 use crate::consts::{BLOB_HEADER_LEN, FRAME_CIPHERTEXT};
 use crate::control_files::ControlProblem;
 use crate::error::{Error, Result};
-use crate::format::{BlobBytes, BlobHeader, blob_name, decrypt_frames};
+use crate::format::{BlobBytes, BlobHeader, blob_name, decrypt_around};
 use crate::local_blob::LocalBlob;
 use crate::parity::{Need, ParityIdx, Rebuild, mask_xor, parity_key, plan_rebuild};
 use crate::preflight::{BlobChange, ChangeSet, fmt_bytes};
@@ -127,6 +130,29 @@ struct JournalParity {
     new_id: Option<String>,
 }
 
+/// Why a stripe was left as it is, when the parity may still cover all of the damage.
+const MORE_DAMAGE: &str =
+    "more damage was found in its group. Repair again: the next preview includes it";
+
+/// What was made of one stripe.
+enum Rebuilt {
+    /// The data blobs and the parity, in stage files.
+    Stages(Vec<([u8; 16], PathBuf)>, Vec<(i64, ParityIdx, PathBuf)>),
+    /// Nothing: something that was read for it is damaged, too.
+    MoreDamage(Damage),
+}
+
+/// Parity that cannot be used for a rebuild.
+fn as_damaged(r: &ParityRow) -> ParityDamage {
+    ParityDamage {
+        stripe_id: r.stripe_id,
+        idx: r.idx as u8,
+        object: hex::encode(r.object_id),
+        mismatch: true,
+        ..Default::default()
+    }
+}
+
 const JOURNAL: &str = "repair-journal.json";
 
 pub(crate) fn journal_exists(vault_dir: &std::path::Path) -> bool {
@@ -223,47 +249,46 @@ impl Vault {
                 parity_damage.insert((r.stripe_id, r.idx), "missing".into());
             }
         }
-        if let Some(rep) = self.last_check_report() {
-            // An interrupted repair may have replaced some of them.
-            let mended = match crate::home::load(&self.dir.join(JOURNAL)) {
-                Ok(j) => self.mended_blobs(&j)?,
-                Err(_) => Vec::new(),
-            };
-            for d in rep.damaged_blobs {
-                if mended.contains(&d.blob) {
-                    continue;
-                }
-                let Some(id) = hex::decode(&d.blob)
-                    .ok()
-                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
-                else {
-                    continue;
-                };
-                match c.blob(&id)? {
-                    Some(b) if b.state != BlobState::PendingGc => {}
-                    _ => continue,
-                }
-                blob_damage.entry(id).or_insert(d);
+        let known = self.known_damage();
+        // An interrupted repair may have replaced some of them.
+        let mended = match crate::home::load(&self.dir.join(JOURNAL)) {
+            Ok(j) => self.mended_blobs(&j)?,
+            Err(_) => Vec::new(),
+        };
+        for d in known.blobs() {
+            if mended.contains(&d.blob) {
+                continue;
             }
-            for d in rep.damaged_parity {
-                let Some(oid) = hex::decode(&d.object)
-                    .ok()
-                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
-                else {
-                    continue;
+            let Some(id) = hex::decode(&d.blob)
+                .ok()
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            else {
+                continue;
+            };
+            match c.blob(&id)? {
+                Some(b) if b.state != BlobState::PendingGc => {}
+                _ => continue,
+            }
+            blob_damage.entry(id).or_insert_with(|| d.clone());
+        }
+        for d in &known.parity {
+            let Some(oid) = hex::decode(&d.object)
+                .ok()
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            else {
+                continue;
+            };
+            if let Some(r) = c.parity_by_object(&oid)? {
+                let why = if d.missing {
+                    "missing"
+                } else if d.bad_hash {
+                    "damaged (SHA-512 mismatch)"
+                } else {
+                    "does not match its group"
                 };
-                if let Some(r) = c.parity_by_object(&oid)? {
-                    let why = if d.missing {
-                        "missing"
-                    } else if d.bad_hash {
-                        "damaged (SHA-512 mismatch)"
-                    } else {
-                        "does not match its group"
-                    };
-                    parity_damage
-                        .entry((r.stripe_id, r.idx))
-                        .or_insert(why.into());
-                }
+                parity_damage
+                    .entry((r.stripe_id, r.idx))
+                    .or_insert(why.into());
             }
         }
 
@@ -560,7 +585,12 @@ impl Vault {
                 Ok(out)
             };
             let (blobs, parity) = match self.rebuild_stripe(sr, &dir).await {
-                Ok(x) => x,
+                Ok(Rebuilt::Stages(b, p)) => (b, p),
+                Ok(Rebuilt::MoreDamage(found)) => {
+                    self.note_damage(&found)?;
+                    failed.extend(fail(MORE_DAMAGE.into(), self)?);
+                    continue;
+                }
                 Err(e) if e.is_about_the_object() => {
                     failed.extend(fail(format!("rebuild failed: {e}"), self)?);
                     continue;
@@ -581,13 +611,25 @@ impl Vault {
                 }
             }
             if let Some(e) = err {
-                failed.extend(fail(
-                    format!(
+                // The other blobs were checked on the way, so it is the parity.
+                let mut used = self.catalog.parity_of(sr.stripe_id)?;
+                used.retain(|r| match r.idx {
+                    ParityIdx::P => sr.need.p,
+                    ParityIdx::Q => sr.need.q,
+                });
+                let why = match used.as_slice() {
+                    [one] => {
+                        let mut found = Damage::default();
+                        found.add_parity(as_damaged(one));
+                        self.note_damage(&found)?;
+                        MORE_DAMAGE.into()
+                    }
+                    _ => format!(
                         "the rebuilt blob does not verify ({e}): group {} has more damage than its parity covers",
                         sr.stripe_id
                     ),
-                    self,
-                )?);
+                };
+                failed.extend(fail(why, self)?);
                 continue;
             }
             for (id, path, b) in ok {
@@ -601,6 +643,13 @@ impl Vault {
             .and_then(|t| self.tail_plaintext_for(&t).map(|pt| (t, Bytes::from(pt))));
         if let Some((t, pt)) = &tail_pt {
             locals.insert(*t, Arc::new(LocalBlob::Memory(pt.clone())));
+        }
+        if locals.is_empty() && rebuilt_parity.is_empty() {
+            return Ok(RepairReport {
+                version: self.version(),
+                failed,
+                ..Default::default()
+            });
         }
         // Every file with bytes in a rebuilt blob must match its SHA-512 through the new bytes.
         let mut nodes = BTreeSet::new();
@@ -754,19 +803,16 @@ impl Vault {
             self.clear_parity_cache()?;
         }
         let blobs: Vec<String> = new_blob_ids.iter().map(|(id, _)| hex::encode(id)).collect();
-        let mut parity_objs: Vec<String> = Vec::new();
-        for sr in &plan.stripes {
-            for d in self
-                .last_check_report()
-                .map(|r| r.damaged_parity)
-                .unwrap_or_default()
-            {
-                if d.stripe_id == sr.stripe_id {
-                    parity_objs.push(d.object);
-                }
-            }
-        }
-        self.clear_check_damage(&blobs, &parity_objs)?;
+        let replaced = |d: &ParityDamage| {
+            (new_parity.iter()).any(|r| r.stripe_id == d.stripe_id && r.idx as u8 == d.idx)
+        };
+        let known = self.known_damage().parity;
+        let parity: Vec<String> = known
+            .into_iter()
+            .filter(replaced)
+            .map(|d| d.object)
+            .collect();
+        self.clear_check_damage(&blobs, &parity)?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(RepairReport {
             blobs_rebuilt: new_blob_ids.len(),
@@ -778,13 +824,9 @@ impl Vault {
         })
     }
 
-    /// Rebuild one stripe's damage into stage files. Returns the rebuilt data blobs and parity.
-    #[allow(clippy::type_complexity)]
-    async fn rebuild_stripe(
-        &self,
-        sr: &StripeRepair,
-        dir: &std::path::Path,
-    ) -> Result<(Vec<([u8; 16], PathBuf)>, Vec<(i64, ParityIdx, PathBuf)>)> {
+    /// Rebuild one stripe's damage into stage files. The blobs that are read for it are checked
+    /// frame by frame on the way, and what is rebuilt is checked afterwards as a whole blob.
+    async fn rebuild_stripe(&self, sr: &StripeRepair, dir: &std::path::Path) -> Result<Rebuilt> {
         let g = self.geometry;
         let size = g.blob_size;
         let c = &self.catalog;
@@ -799,7 +841,6 @@ impl Vault {
                 .drive_file_id)
         };
         let rows = c.parity_of(sr.stripe_id)?;
-        let prow = |i: ParityIdx| rows.iter().find(|r| r.idx == i).cloned();
         let whole = sr.ranges == vec![(0, size)];
         // Stage files: damaged blobs start as their stored bytes (or zeros when rebuilt whole).
         let mut stages = Vec::new();
@@ -835,93 +876,88 @@ impl Vault {
             pstages.push((sr.stripe_id, *i, path));
         }
         let erased: Vec<usize> = sr.data.iter().map(|d| d.pos).collect();
-        // Rebuilt parity is computed from the members, so they are checked frame by frame on the
-        // way (frame-aligned slices); rebuilt data is checked afterwards as a whole blob.
-        let verify_members = !sr.parity.is_empty();
+        // The header, and whole frames from the one with this number.
         let per = (self.settings.slice_size / FRAME_CIPHERTEXT).max(1) as u64;
+        let head = BLOB_HEADER_LEN as u64;
         let mut work: Vec<(u64, u64, Option<u64>)> = Vec::new();
         for &(r0, rlen) in &sr.ranges {
-            if whole {
-                work.push((0, BLOB_HEADER_LEN as u64, None));
-                let n = g.frame_count();
-                let mut f0 = 0;
-                while f0 < n {
-                    let f1 = (f0 + per).min(n);
-                    let (o, l) = g.ct_span(f0, f1);
-                    work.push((o, l, Some(f0)));
-                    f0 = f1;
-                }
-            } else {
-                let mut off = r0;
-                let step = (per * FRAME_CIPHERTEXT as u64).max(1);
-                while off < r0 + rlen {
-                    let len = step.min(r0 + rlen - off);
-                    work.push((off, len, None));
-                    off += len;
-                }
+            if r0 == 0 {
+                work.push((0, head, None));
+            }
+            let mut f0 = r0.saturating_sub(head) / FRAME_CIPHERTEXT as u64;
+            let end = (r0 + rlen).saturating_sub(head);
+            let end = end.div_ceil(FRAME_CIPHERTEXT as u64);
+            while f0 < end {
+                let f1 = (f0 + per).min(end);
+                let (o, l) = g.ct_span(f0, f1);
+                work.push((o, l, Some(f0)));
+                f0 = f1;
             }
         }
+        let mut found = Damage::default();
         for (off, len, frame0) in work {
             {
                 let mut range = Rebuild::new(len as usize);
                 for &pos in &sr.need.data {
                     let fid = loc(pos)?;
                     let bid = members.iter().find(|(p, _)| *p == pos).unwrap().1;
-                    let too = || {
-                        Error::Integrity(format!(
-                            "group member {} is damaged too; run `locktight check`",
-                            blob_name(&bid)
-                        ))
-                    };
                     let policy = &self.settings.retry;
                     let what = "read group member";
-                    let b = read_if_good(&self.backend, policy, what, &fid, (off, len))
-                        .await?
-                        .map_err(|_| too())?;
-                    if verify_members {
-                        let ok = match frame0 {
-                            None if off == 0 => BlobHeader::decode(&self.keys, &b)
-                                .map(|h| h.blob_id == bid)
-                                .unwrap_or(false),
-                            Some(f0) => decrypt_frames(&self.keys, g, &bid, f0, &b).is_ok(),
-                            None => true,
-                        };
-                        if !ok {
-                            return Err(too());
+                    let b = read_if_good(&self.backend, policy, what, &fid, (off, len)).await?;
+                    crate::progress::Progress::add(&self.progress.bytes_downloaded, len);
+                    let mut bad = BlobDamage {
+                        blob: hex::encode(bid),
+                        ..Default::default()
+                    };
+                    match (&b, frame0) {
+                        (Ok(b), None) => {
+                            let h = BlobHeader::decode(&self.keys, b);
+                            bad.bad_header = !h.is_ok_and(|h| h.blob_id == bid);
+                        }
+                        (Ok(b), Some(f0)) => {
+                            let cipher = BlobHeader::v1(bid).cipher(&self.keys);
+                            bad.bad_frames = decrypt_around(&cipher, g, f0, b).1;
+                        }
+                        (Err(_), None) => bad.bad_header = true,
+                        (Err(_), Some(f0)) => {
+                            let n = len.div_ceil(FRAME_CIPHERTEXT as u64);
+                            bad.bad_frames = (f0..f0 + n).collect();
                         }
                     }
-                    range.add(pos, &b)?;
-                }
-                let read_parity = |i: ParityIdx| {
-                    let row = prow(i);
-                    async move {
-                        let row =
-                            row.ok_or_else(|| Error::Integrity("parity row missing".into()))?;
-                        let policy = &self.settings.retry;
-                        let id = &row.drive_file_id;
-                        let b = read_if_good(&self.backend, policy, "read parity", id, (off, len))
-                            .await?
-                            .map_err(|_| {
-                                Error::Integrity(format!(
-                                    "parity {} of its group is damaged too; run `locktight check`",
-                                    i.letter()
-                                ))
-                            })?;
-                        let mut v = b.to_vec();
-                        mask_xor(&parity_key(&self.keys, &row.object_id), off, &mut v);
-                        Ok::<Vec<u8>, Error>(v)
+                    match b {
+                        Ok(b) if !bad.bad_header && bad.bad_frames.is_empty() => {
+                            range.add(pos, &b)?
+                        }
+                        _ => found.add_blob(&fid, &bad),
                     }
-                };
-                let p = if sr.need.p {
-                    Some(read_parity(ParityIdx::P).await?)
-                } else {
-                    None
-                };
-                let q = if sr.need.q {
-                    Some(read_parity(ParityIdx::Q).await?)
-                } else {
-                    None
-                };
+                }
+                if !found.is_empty() {
+                    // The rest of the group is still looked at, so that all of it is known.
+                    continue;
+                }
+                let mut parity = [None, None];
+                for (i, wanted) in [(ParityIdx::P, sr.need.p), (ParityIdx::Q, sr.need.q)] {
+                    if !wanted {
+                        continue;
+                    }
+                    let row = rows.iter().find(|r| r.idx == i);
+                    let row = row.ok_or_else(|| Error::Integrity("parity row missing".into()))?;
+                    let (policy, id) = (&self.settings.retry, &row.drive_file_id);
+                    let b =
+                        read_if_good(&self.backend, policy, "read parity", id, (off, len)).await?;
+                    crate::progress::Progress::add(&self.progress.bytes_downloaded, len);
+                    let Ok(b) = b else {
+                        found.add_parity(as_damaged(row));
+                        continue;
+                    };
+                    let mut v = b.to_vec();
+                    mask_xor(&parity_key(&self.keys, &row.object_id), off, &mut v);
+                    parity[i as usize] = Some(v);
+                }
+                if !found.is_empty() {
+                    continue;
+                }
+                let [p, q] = &parity;
                 let (data, np, nq) = range.finish(&erased, p.as_deref(), q.as_deref())?;
                 for ((_, path), bytes) in stages.iter().zip(data.iter()) {
                     std::fs::OpenOptions::new()
@@ -935,13 +971,12 @@ impl Vault {
                         .open(path)?
                         .write_all_at(if *i == ParityIdx::P { &np } else { &nq }, off)?;
                 }
-                crate::progress::Progress::add(
-                    &self.progress.bytes_downloaded,
-                    len * (sr.need.data.len() + sr.need.p as usize + sr.need.q as usize) as u64,
-                );
             }
         }
-        Ok((stages, pstages))
+        Ok(match found.is_empty() {
+            true => Rebuilt::Stages(stages, pstages),
+            false => Rebuilt::MoreDamage(found),
+        })
     }
 
     /// Upload a rebuilt blob next to the copies that are there (`beside`). Returns its storage id

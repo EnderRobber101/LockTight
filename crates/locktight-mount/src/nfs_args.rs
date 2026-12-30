@@ -14,6 +14,10 @@ const NFS_VERSION: u32 = 1;
 const READ_SIZE: u32 = 3;
 const WRITE_SIZE: u32 = 4;
 const READDIR_SIZE: u32 = 5;
+const FILE_CACHE_MIN: u32 = 7;
+const FILE_CACHE_MAX: u32 = 8;
+const FOLDER_CACHE_MIN: u32 = 9;
+const FOLDER_CACHE_MAX: u32 = 10;
 const LOCK_MODE: u32 = 11;
 const SOCKET_TYPE: u32 = 14;
 const NFS_PORT: u32 = 15;
@@ -52,6 +56,9 @@ pub struct Params<'a> {
     pub read_size: u32,
     pub write_size: u32,
     pub readdir_size: u32,
+    /// How many seconds macOS relies on what it knows about a file or a folder before it asks
+    /// again: at least, and at most (`acregmin`, `acregmax`, `acdirmin`, `acdirmax`).
+    pub attr_cache: (u32, u32),
     /// Initial RPC timeout, in tenths of a second (mount_nfs's `timeo`).
     pub timeo_tenths: u32,
     /// Retransmissions before a soft mount gives up (`retrans`).
@@ -97,6 +104,17 @@ pub fn build(p: &Params) -> Vec<u8> {
     a.u32(p.write_size);
     set(READDIR_SIZE);
     a.u32(p.readdir_size);
+    let (min, max) = p.attr_cache;
+    for (which, seconds) in [
+        (FILE_CACHE_MIN, min),
+        (FILE_CACHE_MAX, max),
+        (FOLDER_CACHE_MIN, min),
+        (FOLDER_CACHE_MAX, max),
+    ] {
+        set(which);
+        a.u32(seconds);
+        a.u32(0); // nanoseconds
+    }
     set(LOCK_MODE);
     a.u32(LOCK_MODE_LOCAL);
     set(SOCKET_TYPE);
@@ -157,6 +175,7 @@ mod tests {
             read_size: 1 << 20,
             write_size: 1 << 20,
             readdir_size: 65536,
+            attr_cache: (1, 2),
             timeo_tenths: 100,
             retrans: 12,
         });
@@ -166,10 +185,12 @@ mod tests {
         assert_eq!(word(&b, 2), 0);
         assert_eq!(word(&b, 3), 2); // bitmap words
         let bits = (word(&b, 4) as u64) | ((word(&b, 5) as u64) << 32);
-        for a in [0, 1, 3, 4, 5, 11, 14, 15, 16, 17, 18, 21, 22, 23] {
+        for a in [
+            0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 21, 22, 23,
+        ] {
             assert!(bits & (1 << a) != 0, "attribute {a}");
         }
-        assert_eq!(bits.count_ones(), 14);
+        assert_eq!(bits.count_ones(), 18);
         assert_eq!(word(&b, 6) as usize, b.len() - 28); // attributes fill the rest
         // FLAGS: two one-word bitmaps of SOFT|INTR, then the NFS version.
         assert_eq!(
@@ -177,6 +198,11 @@ mod tests {
             (1, 3, 1, 3)
         );
         assert_eq!(word(&b, 11), 3);
+        // The sizes, then the four times in seconds and nanoseconds, then the kind of locks.
+        assert_eq!((word(&b, 12), word(&b, 14)), (1 << 20, 65536));
+        let times: Vec<u32> = (15..23).map(|i| word(&b, i)).collect();
+        assert_eq!(times, [1, 0, 2, 0, 1, 0, 2, 0]);
+        assert_eq!(word(&b, 23), LOCK_MODE_LOCAL);
         let tail = String::from_utf8_lossy(&b);
         assert!(tail.contains("LockTight:/LockTight"));
         assert!(tail.contains("127.0.0.1"));

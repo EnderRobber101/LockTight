@@ -50,7 +50,7 @@ extension AppModel {
         r.add("Internet mode", settings.internetMode.rawValue)
         r.add("Automatic lock", "\(AutoLockPolicy.label(settings.autoLockMinutes)); asleep: \(settings.onSleep.rawValue)")
         r.add("Automatic uploads", settings.autoUploadEnabled
-            ? "every \(settings.autoUploadChoice.label); paused \(autoUploadsPaused); waiting \(autoUploadWaiting != nil); last finished \(when(settings.lastAutoUpload)); last try \(when(settings.lastAutoTry)), problem \(settings.lastAutoProblem != nil)"
+            ? "\(settings.autoUploadText); paused \(autoUploadsPaused); waiting \(autoUploadWaiting != nil); last finished \(when(settings.lastAutoUpload)); last try \(when(settings.lastAutoTry)), problem \(settings.lastAutoProblem != nil)"
             : "off")
         r.add("Backup", backups.status.map {
             "\($0.isDriveTarget ? "Google Drive" : "folder"), \($0.schedule), \($0.versions.count) versions, last made \(when(unix($0.lastSuccessAt))), "

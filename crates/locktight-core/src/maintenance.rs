@@ -582,7 +582,7 @@ impl Vault {
             for (blob, _) in &leaving {
                 self.catalog.remove_member(blob)?;
             }
-            for (blob, _) in self.damage_known()?.leaving_with(self, stripe, &leaving)? {
+            for (blob, _) in self.damage_known().leaving_with(self, stripe, &leaving)? {
                 self.catalog.remove_member(&blob)?;
             }
             if self.catalog.stripe_members(stripe)?.is_empty() {

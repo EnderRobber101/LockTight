@@ -1,10 +1,13 @@
 # Local Network Sharing (WebDAV over HTTPS)
 
-> **Status: Stage 1 In Progress (Incomplete)** — Core platform-independent Rust engine
-> (`crates/locktight-share`) and its automated security/WebDAV/ACL/pagination test suite are
-> implemented and passing. macOS `locktight-mount` daemon wiring (`VaultFs` → `ShareFs`,
-> `control.rs` requests, interface enumeration) and Phase 2 SwiftUI UI + Bonjour remain to be built
-> on macOS.
+> **Status: Built, not tried with other devices yet.** The engine (`crates/locktight-share`), its
+> connection to the unlocked vault (`crates/locktight-mount`) and the **Local Sharing** page of the
+> Mac app are there. They were tested on one Mac: with macOS's own WebDAV client, the engine of
+> Safari, and the app's real windows. An iPhone, Finder's **Connect to Server** (`⌘K`), Tailscale,
+> NetBird and Bonjour still have to be tried (section 11).
+>
+> Sections 1 to 9 are the design as it was decided. Section 10 has what was built in another way, and
+> why. How to use it is in [USAGE.md](USAGE.md#local-sharing).
 
 ## 1. Goal
 
@@ -197,6 +200,8 @@ written into `problems.log`) and is queried paginated over `m.sock`:
 1. **Verify dependencies before adding crates:** Audit minimal Rust crates needed (`tokio-rustls`,
    `rcgen`, `ipnet`, `hyper`/`dav-server` or minimal WebDAV handler) and confirm MSRV >= 1.89 and
    license compatibility (`scripts/make-notices.py`).
+   *Result:* nothing new was added. `hyper`, `tokio-rustls`, `ipnet`, `socket2`, `url` and `aws-lc-rs` were in the app
+   already. There is no crate for certificates and none for WebDAV (section 10).
 2. **macOS build & test environment:** Phase 1's pure-Rust logic (`ScopedFs`, ACL, paginated IP
    tracker, `sharing.enc` crypto, WebDAV server tests) can be built and unit-tested cleanly on
    Linux or macOS; Phase 2 (SwiftUI page, Bonjour `NetService`, `NSLocalNetworkUsageDescription`
@@ -212,8 +217,8 @@ written into `problems.log`) and is queried paginated over `m.sock`:
   Drop-box, read-only vault, atomic temp `PUT`, 5 GB disk floor, and Finder clutter handling.
 - Implement IP ACL (`Allowlist` default / `Blocklist`, CIDR matching, public-IP guard) and bounded
   per-IP LRU connection/attempt tracker with numeric `IpAddr` sorting and 50/page pagination.
-- Implement TLS 1.3 WebDAV HTTPS listener (self-signed cert via `rcgen` with SANs + SHA-256
-  fingerprint, interface binding, constant-time auth + brute-force lockout, instant shutdown).
+- Implement TLS 1.3 WebDAV HTTPS listener (self-signed cert with SANs + SHA-256
+  fingerprint, written with `aws-lc-rs`, interface binding, constant-time auth + brute-force lockout, instant shutdown).
 - Extend `control.rs` and `Mount` with sharing control requests + status fields, and write
   exhaustive automated tests (hostile traversal/symlink/`MOVE` escapes, Drop-box enforcement, ACL
   blocking, brute-force throttling, interrupted `PUT` cleanup, 1,000+ IP pagination/sorting, and
@@ -228,3 +233,85 @@ written into `problems.log`) and is queried paginated over `m.sock`:
 - Add opt-in Bonjour `_webdavs._tcp` advertisement (default Off) and idle/keep-awake integration.
 - Add `LockTightKitTests`, `GuiStories` / `Snapshot` coverage, and real-device verification with
   macOS Finder (`⌘K`), iOS WebDAV app, and Tailscale/NetBird.
+
+## 10. What was built in another way, and why
+
+### Decisions
+
+| Design | Built | Why |
+|---|---|---|
+| Certificate made with the crate `rcgen` | LockTight writes it itself with `aws-lc-rs` (`cert.rs`): ECDSA P-256, valid for 820 days, for a server only | `aws-lc-rs` is in the app anyway, and one kind of certificate is all that is needed. Apple's systems accept [at most 825 days](https://support.apple.com/en-us/103769). macOS, OpenSSL and `rustls` check it in the tests |
+| `/` and unknown names return `401`/`404` | `/` returns `404`. A name that is no share returns `401`, exactly like a real share before the login | Nobody can find out which names exist |
+| Drop-box denies `PROPFIND` | It answers for the folder itself, and never with what is in it | Apps for WebDAV ask for the folder first when they connect |
+| Finder can use every share | Finder can use Read-Only and Read/Write shares. A Drop-box needs another app | macOS opens a share for writing only if it offers locks. It then also reads, renames and deletes what it writes, which a Drop-box does not allow |
+| Clutter of macOS is handled safely | On Read/Write shares, `._name`, `.DS_Store` and the like are held in memory only, until nobody has used them for 10 minutes. They are not listed and never reach the vault | macOS sometimes reads such a file again right after it made it. If it is gone by then, the whole copy ends with an error |
+| Each `PUT` is checked when it arrives | What LockTight would refuse, it refuses already when the client asks for a lock | macOS does not tell a program about an upload that failed. It does tell it about a lock that was refused |
+| Not in the design | A file that a program on this Mac is writing cannot be replaced or deleted from another device (`423`), also not together with its folder | One of the two would lose its changes |
+| Not in the design | A file that is replaced from another device keeps its Finder tags. Tags that another Mac sends are not kept | The tags come as `._name` files, and the design counts those as clutter |
+| Not in the design | Contents from another device always get another file time than the old ones had. macOS keeps what it knows about the vault's folder for 1 to 2 seconds only (before: 5 to 60) | macOS notices new contents by the time of a file. Without this, Finder on this Mac could go on showing the old ones |
+| All local and VPN networks by default | Networks that only this Mac and its virtual machines are in have to be chosen by hand | No other device is in them |
+| `100.64.0.0/10` is a VPN network | Only on a VPN connection of this Mac. Elsewhere it counts as the internet | Internet providers give such addresses to their customers |
+| Any CIDR range can be allowed | Ranges wider than `/16` (IPv4) or `/48` (IPv6) are refused, except the private ranges themselves | One wrong digit could let in half of the internet |
+| **Allow IP** | There is also one button that allows every device of a network, by IPv4 and IPv6 together | A device can come in by both, and nobody can tell which one it takes |
+| MagicDNS and NetBird names are shown | Addresses and the `.local` name of this Mac are shown | LockTight would have to ask a server for the other names |
+| Fixed port per vault | A port that another program has on any address of this Mac is refused, also if other addresses are free | Devices could reach the other program under one address and LockTight under the next |
+| Keep-awake with `power.rs` | The app keeps the Mac awake | It knows whether the vault locks by itself |
+| **Instant kill switch** | From that moment nothing more is read from the vault. What macOS has already taken over, at most some megabytes of the same file, can still arrive for a quarter of a second | The device has to hear that this is the end. If a connection is broken off without this, almost half of the devices that load a file at full speed do not notice it, and then they wait for minutes |
+| QR code per share | The code has the address only and never the password. A browser gets a plain list of the folder | The camera of a phone opens a code in the browser. The list has no scripts, and no file can run any |
+| Not in the design | Other devices are not told how much is in the whole vault | A share is only one folder of it |
+
+### Limits
+
+Every client is a stranger until it has signed in, so nothing that one sends can grow without an end.
+
+| What | At most |
+|---|---|
+| Connections | 24 from one address, 96 in all. A silent one ends after 60 seconds, a handshake after 10 |
+| Wrong logins in 5 minutes | From one address 5 for one share and 10 for all shares. 100 from all addresses together. Then `429` for 5 minutes |
+| Path inside a share | 4,096 bytes |
+| Headers of a request | about 64 KB |
+| XML of a request | 64 KB, 300 elements, 16 levels, no DTD |
+| Conditions in an `If` header | 100 |
+| Locks | 1,000, for 10 minutes each |
+| Files of macOS in memory | 1 MiB each, 8 MiB together |
+| An upload that stops moving | given up after 2 minutes |
+| Free space on this Mac | 5 GiB always stay free |
+| Shares | 100 |
+
+A long list of files is sent in pieces, so it is never in memory as a whole.
+
+### What clients do
+
+These things were found with the real programs. LockTight cannot change them.
+
+- **macOS can lose a change of a part of a file.** This happens if a program has read a file on the share by memory mapping
+  (as `cmp` does) and then changes only a part of it. Apple's own Apache server on this Mac has the same problem, so
+  it is a mistake in macOS. Saving a whole file, copying and replacing always arrive. For databases
+  and disk images, work on a copy on that Mac.
+- **macOS does not say that an upload failed,** unless the program asks (`fsync`). So `cp` ends without an error when a file
+  is too big for the disk of this Mac. Most other reasons are told when the lock is refused.
+- **`df` shows no free space.** macOS never asks a WebDAV server about it.
+- **The `curl` of macOS cannot connect.** It has no TLS 1.3, and LockTight speaks nothing older.
+- **Windows Explorer does not accept a certificate that a Mac made itself**
+  ([Microsoft](https://techcommunity.microsoft.com/t5/microsoft-sharepoint-blog/troubleshooting-explorer-view-and-mapped-drives-to-sharepoint/ba-p/1185909)).
+  [WinSCP](https://winscp.net/eng/docs/tls) and [Cyberduck](https://docs.cyberduck.io/protocols/webdav/) can, by
+  their own documentation. Neither was tried.
+
+## 11. Tests, and what still has to be tried
+
+| Suite | What it proves |
+|---|---|
+| `crates/locktight-share/tests/certificate.rs` | macOS, OpenSSL and `rustls` accept the certificate for its names and its time, and for nothing else |
+| `crates/locktight-share/tests/engine.rs`, `local_sharing.rs` | Every request over real TLS on 127.0.0.1: ranges, uploads that are cut off, a full disk, Drop-box, locks, moves, guessing passwords, limits, the key exchange, and that every connection ends when it should and every device hears of it |
+| `crates/locktight-mount/tests/sharing.rs` | The settings are encrypted and only on this Mac. Lock, sleep, networks that come and go, a port that is taken, a folder that is moved, damaged settings |
+| `crates/locktight-mount/tests/sharing_vault.rs` | What other devices change waits as Finder changes, in one step or not at all, also with a full disk and with programs on this Mac that use the same files |
+| `scripts/sharing-mount-test.py` | macOS's own WebDAV client, the one that Finder uses: copies, folders, tags, saving as Mac apps do, 500 files, and switching sharing off during a copy |
+| `SharingTests.swift` and the story `sharing` of `scripts/gui-test.sh` | The app's page, its sheets and the menu bar, with a stand-in for a device |
+
+**Still to try, by a person:**
+
+1. An iPhone or iPad: scan the code, accept the certificate in Safari, and open a film. Then the same with an app for WebDAV.
+2. Finder: **Go > Connect to Server**, with macOS's question about the certificate.
+3. A device in Tailscale or NetBird.
+4. **Announce it in the local network (Bonjour)**. macOS asks once for the Local Network permission.
+5. The firewall of macOS, if it is on. It can ask whether LockTight may accept connections.

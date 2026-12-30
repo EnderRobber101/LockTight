@@ -24,7 +24,11 @@ final class AppSettings {
     /// Let a Full Check run on a phone hotspot or in Low Data Mode.
     var checkOnMetered: Bool { didSet { d.set(checkOnMetered, forKey: "checkOnMetered") } }
 
-    // Auto upload of Finder changes. Changing the schedule restarts it from its next time.
+    // Auto upload of Finder changes. Changing the schedule restarts it from its next time, and
+    // changing the wait after changes starts the wait again.
+    var autoUploadWhen: AutoUploadWhen { didSet { d.set(autoUploadWhen.rawValue, forKey: "autoUploadWhen"); scheduleChanged() } }
+    /// Minutes after the last change.
+    var autoUploadWait: Int { didSet { d.set(autoUploadWait, forKey: "autoUploadWait"); scheduleChanged() } }
     var autoUploadEnabled: Bool { didSet { d.set(autoUploadEnabled, forKey: "autoUploadEnabled"); scheduleChanged() } }
     var autoUploadChoice: AutoUploadSchedule.Choice {
         didSet {
@@ -66,9 +70,18 @@ final class AppSettings {
                            anchorDay: autoUploadConfiguredAt)
     }
 
+    @ObservationIgnored var onScheduleChange: @MainActor () -> Void = {}
+
     private func scheduleChanged() {
         autoUploadConfiguredAt = Date()
         d.set(autoUploadConfiguredAt.timeIntervalSince1970, forKey: "autoUploadConfiguredAt")
+        onScheduleChange()
+    }
+
+    /// "every day at 12:00 PM", "10 minutes after the last change".
+    var autoUploadText: String {
+        guard autoUploadEnabled, autoUploadWhen == .changes else { return autoUpload.summary() }
+        return "\(AutoLockPolicy.label(autoUploadWait)) after the last change"
     }
 
     private static func date(_ t: Double) -> Date? { t > 0 ? Date(timeIntervalSince1970: t) : nil }
@@ -78,7 +91,8 @@ final class AppSettings {
         d.register(defaults: ["autoLockMinutes": 60, "autoLockNotice": true, "lockOnSleep": true, "slowMode": false,
                               "ssdCache": Double(10 << 30), "ramCache": Double(1 << 30),
                               "zipFolders": true, "autoUploadEnabled": true, "autoUploadEvery": 1,
-                              "autoUploadUnit": "days", "autoUploadStart": 12 * 60, "autoUploadAskAbove": 50])
+                              "autoUploadUnit": "days", "autoUploadStart": 12 * 60, "autoUploadAskAbove": 50,
+                              "autoUploadWait": 10])
         let m = d.integer(forKey: "autoLockMinutes")
         autoLockMinutes = m == 0 ? nil : m
         autoLockNotice = d.bool(forKey: "autoLockNotice")
@@ -96,6 +110,8 @@ final class AppSettings {
         selectedVault = d.string(forKey: "selectedVault")
         checkOnMetered = d.bool(forKey: "checkOnMetered")
         autoUploadEnabled = d.bool(forKey: "autoUploadEnabled")
+        autoUploadWhen = AutoUploadWhen(rawValue: d.string(forKey: "autoUploadWhen") ?? "") ?? .times
+        autoUploadWait = max(1, d.integer(forKey: "autoUploadWait"))
         autoUploadChoice = AutoUploadSchedule.Choice(
             every: max(1, d.integer(forKey: "autoUploadEvery")),
             unit: AutoUploadSchedule.Unit(rawValue: d.string(forKey: "autoUploadUnit") ?? "") ?? .days)
@@ -153,6 +169,7 @@ enum Section: String, CaseIterable, Identifiable {
     case changes = "Finder Changes"
     case upload = "Upload"
     case offline = "Offline Files"
+    case sharing = "Local Sharing"
     case speed = "Internet Speed"
     case deleted = "Recently Deleted"
     case check = "Check & Repair"
@@ -165,7 +182,7 @@ enum Section: String, CaseIterable, Identifiable {
 
     var group: SidebarGroup {
         switch self {
-        case .overview, .changes, .upload, .offline, .speed, .deleted: return .files
+        case .overview, .changes, .upload, .offline, .sharing, .speed, .deleted: return .files
         case .check, .cleanup: return .health
         case .backups, .security, .inspect: return .protection
         }
@@ -177,6 +194,7 @@ enum Section: String, CaseIterable, Identifiable {
         case .changes: return "arrow.up.doc.fill"
         case .upload: return "square.and.arrow.up.fill"
         case .offline: return "pin.fill"
+        case .sharing: return "antenna.radiowaves.left.and.right"
         case .speed: return "speedometer"
         case .deleted: return "trash.fill"
         case .check: return "checkmark.seal.fill"
@@ -193,6 +211,7 @@ enum Section: String, CaseIterable, Identifiable {
         case .changes: return .lavender
         case .upload: return .mint
         case .offline: return .peach
+        case .sharing: return .butter
         case .speed: return .sky
         case .deleted: return .rose
         case .check: return .mint
@@ -222,6 +241,8 @@ final class AppModel {
     let settings: AppSettings
     let backups: BackupModel
     let login: LoginItem
+    /// Folders of the open vault for other devices in the local network.
+    let sharing = SharingModel()
     var phase: Phase = .starting
     var vaults: [VaultEntry] = []
     var status: MountStatus?
@@ -238,6 +259,7 @@ final class AppModel {
         didSet {
             open = unlockedAt.map { Stopwatch(ago: max(0, -$0.timeIntervalSinceNow)) }
             lockStep = .open
+            uploadedForLock = false
         }
     }
     @ObservationIgnored private var open: Stopwatch?
@@ -270,6 +292,12 @@ final class AppModel {
     var autoUploadWaiting: String?
     /// Finder changes the auto upload left for review (they'd delete or replace many files).
     var autoUploadHeld = false
+    /// What waits in the open vault's folder and since when, for uploads that go by changes.
+    private var watch = ChangeWatch()
+    @ObservationIgnored private let uptime = Stopwatch()
+    /// For the self-tests: so many seconds later.
+    @ObservationIgnored var pretendLater: TimeInterval = 0
+    private var uploadClock: TimeInterval { uptime.elapsed + pretendLater }
 
     @ObservationIgnored private(set) var cli: CLI?
     @ObservationIgnored private(set) var daemon: MountDaemon?
@@ -307,11 +335,18 @@ final class AppModel {
     /// Why the last scheduled upload failed. It is tried again every 15 minutes.
     @ObservationIgnored private var autoUploadFailure: String?
     @ObservationIgnored private var autoUploadFailureNotified: String?
+    /// When the person was last told that changes wait for them. A day later they are told again.
+    @ObservationIgnored private var autoUploadHeldNotified: Stopwatch?
+    /// The automatic lock has already let the waiting changes go up first.
+    @ObservationIgnored private var uploadedForLock = false
+    /// Holds off the sleep of an idle Mac while other devices use the vault.
+    @ObservationIgnored private var awake: NSObjectProtocol?
 
     init(settings: AppSettings? = nil) {
         self.settings = settings ?? AppSettings()
         backups = BackupModel()
         login = LoginItem()
+        self.settings.onScheduleChange = { [weak self] in self?.restartWatch() }
     }
 
     /// A model frozen in one state, for screenshots of the views.
@@ -475,6 +510,7 @@ final class AppModel {
         signInChecked = Date()
         googleSignedOut = false
         autoUploadAttempt = nil
+        watch.mended()
         now = Date()
         show(wasOut ? "Signed in with Google. Anything that waited continues now." : "Signed in with Google.")
         maybeAutoUpload()
@@ -511,7 +547,10 @@ final class AppModel {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in await self?.retryLock() }
+            Task { @MainActor in
+                await self?.continueSharingAfterSleep()
+                await self?.retryLock()
+            }
         }
         let watcher = NetworkWatcher { [weak self] state in
             Task { @MainActor in self?.networkChanged(state) }
@@ -739,6 +778,7 @@ final class AppModel {
         storageUpdated = nil
         storageWarned = nil
         unlockedAt = nil
+        forgetSharing()
         lockWhenIdle = false
         ownsMount = false
         attachedProcess = nil
@@ -754,6 +794,7 @@ final class AppModel {
         // An upload that locking cut off is still due.
         if autoCommitRunning { settings.lastAutoProblem = "LockTight locked while it ran" }
         autoCommitRunning = false
+        watch = ChangeWatch()
         phase = vaults.isEmpty ? .setup : .locked
         for w in lockWaiters { w.resume() }
         lockWaiters.removeAll()
@@ -856,7 +897,23 @@ final class AppModel {
         case .lockWhenIdle: lockWhenIdle = true
         case .lock: lockBeforeSleep()
         }
+        endSharingBeforeSleep()
     }
+
+    /// macOS does not let this Mac fall asleep by itself while this is on. Closing the lid and the
+    /// Apple menu still work.
+    func keepAwake(_ on: Bool) {
+        guard on != (awake != nil) else { return }
+        if let a = awake {
+            ProcessInfo.processInfo.endActivity(a)
+            awake = nil
+        } else {
+            awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled,
+                                                          reason: "Other devices use folders of the open vault")
+        }
+    }
+
+    var isKeptAwake: Bool { awake != nil }
 
     /// Blocks the main thread, and macOS waits for it, until the vault's process has ended. That
     /// takes a second or two. Only its end counts: "locked" is never shown on a promise.
@@ -913,7 +970,7 @@ final class AppModel {
         guard step != lockStep || step == .lock else { return }
         let before = lockStep
         lockStep = step
-        if step == .lock { Task { await lockNow() } }
+        if step == .lock, !uploadsFirst() { Task { await lockNow() } }
         if step == .soon, before == .open, settings.autoLockNotice { tellAboutLock() }
     }
 
@@ -924,29 +981,79 @@ final class AppModel {
                       force: true, kind: .lockSoon)
     }
 
-    // MARK: Auto upload
-
-    /// The next automatic upload, if auto upload is on.
-    var nextAutoUpload: Date? {
-        settings.autoUpload.enabled ? settings.autoUpload.nextSlot(after: now) : nil
+    /// Changes that had their wait before them would stay on this Mac, not encrypted, until the next
+    /// unlock. The automatic lock lets them go up first, if they can now. There is one try: a vault
+    /// must not stay open because an upload does not work.
+    private func uploadsFirst() -> Bool {
+        if autoUploading { return true }
+        guard settings.autoUploadWhen == .changes, settings.autoUploadEnabled, !autoUploadsPaused, !googleSignedOut,
+              !uploadedForLock, watch.isWaiting, uploadDecision == .run else { return false }
+        uploadedForLock = true
+        Task { await autoUploadNow() }
+        return true
     }
 
-    /// Whether an upload time has passed that is still waiting to run.
+    // MARK: Auto upload
+
+    /// The next automatic upload, if auto upload is on. For one that goes by changes: if nothing
+    /// changes until then. Nil if nothing waits.
+    var nextAutoUpload: Date? {
+        guard settings.autoUploadEnabled else { return nil }
+        switch settings.autoUploadWhen {
+        case .times: return settings.autoUpload.nextSlot(after: now)
+        case .changes: return watch.due(wait: wait).map { now.addingTimeInterval(max(0, $0 - uploadClock)) }
+        }
+    }
+
+    private var wait: TimeInterval { TimeInterval(settings.autoUploadWait * 60) }
+
+    private func restartWatch() { watch.restart(at: uploadClock) }
+
+    /// For the pictures: three changes wait, and the last one came so long ago.
+    func pretendChanges(ago: TimeInterval) {
+        watch = ChangeWatch()
+        watch.saw(items: 0, bytes: 0, lastChange: 0, at: uploadClock - ago)
+        watch.saw(items: 3, bytes: 1, lastChange: 3, at: uploadClock - ago)
+    }
+
+    /// Whether an upload time has passed that is still waiting to run. For uploads that go by
+    /// changes: whether one is tried again.
     var autoUploadDue: Bool {
-        settings.autoUpload.isDue(handledThrough: settings.autoUploadHandledThrough,
-                                  configuredAt: settings.autoUploadConfiguredAt,
-                                  lastAttempt: nil, now: now)
+        guard settings.autoUploadWhen == .times else { return settings.autoUploadEnabled && watch.triesAgain }
+        return settings.autoUpload.isDue(handledThrough: settings.autoUploadHandledThrough,
+                                         configuredAt: settings.autoUploadConfiguredAt,
+                                         lastAttempt: nil, now: now)
+    }
+
+    /// Whether to begin one now.
+    private var autoUploadBegins: Bool {
+        guard settings.autoUploadWhen == .times else { return watch.due(wait: wait).map { $0 <= uploadClock } ?? false }
+        return settings.autoUpload.isDue(handledThrough: settings.autoUploadHandledThrough,
+                                         configuredAt: settings.autoUploadConfiguredAt,
+                                         lastAttempt: autoUploadAttempt, now: now)
     }
 
     /// One line for the menu, Overview and Finder Changes: when the changes upload by themselves.
     var autoUploadLine: String {
-        let s = settings.autoUpload
-        guard s.enabled else { return "Auto upload is off." }
+        guard settings.autoUploadEnabled else { return "Auto upload is off." }
         if let t = autoUploadPauseText { return "Automatic uploads are paused \(t)." }
         if let w = autoUploadWaiting { return "Auto upload waits: \(w)." }
         if status?.needsKit == true { return "Auto upload waits until you have entered your recovery words." }
-        if let n = nextAutoUpload { return "Uploads automatically \(AutoUploadSchedule.whenText(n, now: now))." }
-        return "Uploads automatically \(s.summary())."
+        guard let n = nextAutoUpload else { return "Uploads automatically \(afterNextChange ?? settings.autoUploadText)." }
+        let when = AutoUploadSchedule.whenText(n, now: now)
+        return "Uploads automatically \(when)\(settings.autoUploadWhen == .changes ? ", if nothing changes until then" : "")."
+    }
+
+    /// "10 minutes after the next change".
+    private var afterNextChange: String? {
+        settings.autoUploadWhen == .changes ? "\(AutoLockPolicy.label(settings.autoUploadWait)) after the next change" : nil
+    }
+
+    /// For Settings: when the next automatic upload is.
+    var nextAutoUploadText: String {
+        if autoUploadsPaused { return "After the pause" }
+        if settings.autoUploadWhen == .changes, autoUploadWaiting != nil { return "At the next chance" }
+        return nextAutoUpload.map { AutoUploadSchedule.whenText($0, now: now) } ?? afterNextChange ?? "—"
     }
 
     // MARK: A break in automatic uploads
@@ -993,22 +1100,28 @@ final class AppModel {
         await poll()
     }
 
-    /// Run the auto upload if an upload time has passed and this Mac is ready for it.
+    /// Whether this Mac is ready for an upload.
+    private var uploadDecision: AutoUploadPolicy.Decision {
+        AutoUploadPolicy.decide(
+            unlocked: phase == .unlocked && status != nil, staged: Int(status?.stagedItems ?? 0),
+            jobRunning: jobRunning, network: network, allowMetered: settings.autoUploadOnMetered,
+            pendingResume: status?.hasPending ?? false, readOnly: status?.readOnly ?? false,
+            needsKit: status?.needsKit ?? false)
+    }
+
+    /// Run the auto upload if its time has come and this Mac is ready for it.
     private func maybeAutoUpload() {
+        // A held upload stops waiting once the changes are uploaded or discarded by hand.
+        if phase == .unlocked, let st = status, st.stagedItems == 0 {
+            if autoUploadHeld { autoUploadHeld = false }
+            autoUploadHeldNotified = nil
+        }
         if autoUploadsPaused || autoCommitRunning { return }
-        let s = settings.autoUpload
-        guard s.enabled, !autoUploading else {
-            if !s.enabled { autoUploadWaiting = nil; autoUploadHeld = false }
+        guard settings.autoUploadEnabled, !autoUploading else {
+            if !settings.autoUploadEnabled { autoUploadWaiting = nil; autoUploadHeld = false }
             return
         }
-        guard s.isDue(handledThrough: settings.autoUploadHandledThrough,
-                      configuredAt: settings.autoUploadConfiguredAt,
-                      lastAttempt: autoUploadAttempt, now: now)
-        else {
-            // A held upload stops waiting once the changes are uploaded or discarded by hand.
-            if autoUploadHeld && phase == .unlocked && (status?.stagedItems ?? 0) == 0 {
-                autoUploadHeld = false
-            }
+        guard autoUploadBegins else {
             // Between two tries the reason of the last failure stays on screen.
             if !autoUploadHeld { autoUploadWaiting = autoUploadDue ? autoUploadFailure : nil }
             return
@@ -1018,12 +1131,7 @@ final class AppModel {
             return
         }
         autoUploadHeld = false
-        let decision = AutoUploadPolicy.decide(
-            unlocked: phase == .unlocked && status != nil, staged: Int(status?.stagedItems ?? 0),
-            jobRunning: jobRunning, network: network, allowMetered: settings.autoUploadOnMetered,
-            pendingResume: status?.hasPending ?? false, readOnly: status?.readOnly ?? false,
-            needsKit: status?.needsKit ?? false)
-        switch decision {
+        switch uploadDecision {
         case .nothingToDo:
             settings.autoUploadHandledThrough = now
             autoUploadWaiting = nil
@@ -1045,17 +1153,18 @@ final class AppModel {
         do {
             let plan = try await c.send(.scheduledChanges, as: PlanReply.self, timeout: 120)
             if plan.empty {
+                watch.dealt(with: plan.lastChange)
                 autoUploadHandled(LeftForLater(beingSaved: plan.beingSaved, waiting: plan.waiting))
                 return
             }
             if AutoUploadPolicy.needsReview(plan.changes, askAbove: settings.autoUploadAskAbove) {
                 let n = plan.changes.overwritten.count + plan.changes.deleted.count
                 settings.autoUploadHandledThrough = Date()
+                watch.dealt(with: plan.lastChange)
                 autoUploadHeld = true
                 autoUploadWaiting = "these changes delete or replace \(n) files, so they wait for you to review them in Finder Changes"
-                Notifier.post("Auto upload is waiting for you",
-                              "Your Finder changes would delete or replace \(n) files. Review and upload them in LockTight → Finder Changes.",
-                              force: true)
+                notifyHeld("Auto upload is waiting for you",
+                           "Your Finder changes would delete or replace \(n) files. Review and upload them in LockTight → Finder Changes.")
                 return
             }
             // The mount checks the limit again on the exact plan it commits, under the lock.
@@ -1072,11 +1181,20 @@ final class AppModel {
         }
     }
 
-    /// The scheduled upload is done, but for what it left out. Files that were being saved are tried
+    /// With uploads every few minutes the same changes are held again and again. The page and the menu
+    /// show that, and once a day is enough for a notification.
+    private func notifyHeld(_ title: String, _ body: String) {
+        if let s = autoUploadHeldNotified, s.elapsed < 20 * 3600 { return }
+        autoUploadHeldNotified = Stopwatch()
+        Notifier.post(title, body, force: true)
+    }
+
+    /// The automatic upload is done, but for what it left out. Files that were being saved are tried
     /// again within 15 minutes; the others wait for the person.
     private func autoUploadHandled(_ left: LeftForLater) {
         if (left.beingSaved ?? 0) > 0 {
             autoUploadAttempt = Date()
+            watch.lookAgain(at: uploadClock, wait: wait)
             autoUploadFailure = "\(LeftOut.summary(left.waiting ?? []) ?? "a file is still being saved"). The next try is within 15 minutes"
             autoUploadWaiting = autoUploadFailure
             return
@@ -1088,14 +1206,14 @@ final class AppModel {
         guard let what = LeftOut.summary(mine) else { return }
         autoUploadHeld = true
         autoUploadWaiting = "\(what). Look at it in Finder Changes, and upload it there"
-        Notifier.post("Auto upload left something out",
-                      "\(mine.count == 1 ? "One file waits" : "\(mine.count) files wait") for you in LockTight → Finder Changes: \(what).",
-                      force: true)
+        notifyHeld("Auto upload left something out",
+                   "\(mine.count == 1 ? "One file waits" : "\(mine.count) files wait") for you in LockTight → Finder Changes: \(what).")
     }
 
     /// Tried again in 15 minutes (or at the next upload time).
     private func autoUploadFailed(_ why: String) {
         autoUploadAttempt = Date()
+        watch.failed(at: uploadClock)
         settings.lastAutoTry = Date()
         settings.lastAutoProblem = why
         autoUploadFailure = "the last try failed, and the next is within 15 minutes. \(why)"
@@ -1122,6 +1240,16 @@ final class AppModel {
         }
     }
 
+    /// An upload of Finder changes has ended, one that the person started too. After one that failed
+    /// or was stopped the next does not begin at once behind their back.
+    private func uploadLookedAt(_ j: JobResult) {
+        if j.ok || j.stopped == true {
+            watch.dealt(with: j.ok ? j.lastChange : nil)
+        } else {
+            watch.failed(at: uploadClock)
+        }
+    }
+
     // MARK: Status
 
     private func startPolling() {
@@ -1145,7 +1273,12 @@ final class AppModel {
             if let pretendUse { st.inUse = pretendUse }
             let previous = status
             status = st
+            // Written back only if it is another one, so that nothing is drawn again for it.
+            var seen = watch
+            seen.saw(items: st.stagedItems, bytes: st.stagedBytes, lastChange: st.lastChange, at: uploadClock)
+            if seen != watch { watch = seen }
             silent = nil
+            keepAwake(sharingKeepsAwake)
             if settings.internetMode != st.internetMode { settings.internetMode = st.internetMode }
             if st.signedOutSince != nil || st.job?.needsSignIn == true {
                 noteSignedOut()
@@ -1219,6 +1352,7 @@ final class AppModel {
             Task { await refreshStorage() }
         }
         let automatic = autoCommitRunning && j.kind == "commit"
+        if j.kind == "commit" { uploadLookedAt(j) }
         if automatic { autoCommitEnded(j) }
         if j.stopped == true {
             show(j.message)
@@ -1263,10 +1397,19 @@ final class AppModel {
             } else {
                 show("Finder changes uploaded.")
             }
-            Notifier.post("Finder changes uploaded", "Your changes are now in the vault.")
+            // Uploads after changes come many times a day. Then only a problem is worth a notification.
+            if !automatic || settings.autoUploadWhen == .times {
+                Notifier.post("Finder changes uploaded", "Your changes are now in the vault.")
+            }
         case "repair":
-            show("Repair finished.")
-            Notifier.post("Repair finished", "Damaged blobs were rebuilt and checked.")
+            if j.data.decode(RepairJobData.self)?.failed.isEmpty != false {
+                show("Repair finished.")
+                Notifier.post("Repair finished", "Damaged blobs were rebuilt and checked.")
+            } else {
+                section = .check
+                show("Repair finished, but not everything could be rebuilt. See Check & Repair.", error: true)
+                Notifier.post("Repair finished, but not everything could be rebuilt", "Open LockTight → Check & Repair. Nothing was deleted.")
+            }
         case "cleanup":
             if let d = j.data.decode(CleanupJobData.self) {
                 var parts: [String] = []

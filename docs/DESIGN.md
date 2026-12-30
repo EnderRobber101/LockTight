@@ -1,6 +1,7 @@
 # LockTight design document
 
-**Status:** Phases 1 to 5 built and tested, as of 2026-12-23.
+**Status:** Phases 1 to 5 built and tested, as of 2026-12-23. Local Sharing was built on 2026-12-29 and has not been
+tried with other devices yet.
 
 This document explains how LockTight was designed and built: what is included, how each part
 works, and why each decision was made. It also records the changes made along the way and the
@@ -15,6 +16,7 @@ Related documents:
 | [TESTING.md](TESTING.md) | Step-by-step instructions for running every test yourself |
 | [SETUP.md](SETUP.md) | The setup guide for users: install, connect Google, first vault, more Macs |
 | [GOOGLE_OAUTH_SETUP.md](GOOGLE_OAUTH_SETUP.md) | Creating the Google Cloud OAuth client, in detail |
+| [LOCAL_SHARING.md](LOCAL_SHARING.md) | Local Sharing: the owner's design, what was built in another way, its limits and its tests |
 | [README](../README.md) | Building, the Mac app, the CLI commands |
 
 Where this document and ARCHITECTURE.md overlap, ARCHITECTURE.md has the exact byte layouts and
@@ -74,15 +76,18 @@ owner's other Drive files are never touched; Google itself enforces that.
 | Audit | A security audit with 12 fixes, and room always left on this Mac's disk | 2026-12-23 |
 | Reviews | Four developer reviews and a release review, with 48 findings, all changed (§19) | 2026-12-20 to 24 |
 | Tests | Power cuts, sleep, the app's windows, damaged files, full and missing disks, several programs and Macs at once. They found about 150 more problems, all changed but one (§19) | 2026-12-24 to 26 |
+| Local Sharing | Folders of the open vault for a phone or another computer in the same network or VPN, by WebDAV over HTTPS (§14) | 2026-12-29 |
+| Uploads after changes | Automatic uploads some time after the last change (§14), and a test of the update from build 1 (§17) | 2026-12-30 |
 
 ### Size of the code
 
 | Part | Language | Lines |
 |---|---|---|
-| `crates/locktight-core` (engine, with its tests) | Rust | about 56,900 |
-| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 25,700 |
-| `crates/locktight-cli` (command-line tool) | Rust | about 5,600 |
-| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 16,200 |
+| `crates/locktight-core` (engine, with its tests) | Rust | about 60,200 |
+| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 32,300 |
+| `crates/locktight-share` (Local Sharing, with its tests) | Rust | about 9,400 |
+| `crates/locktight-cli` (command-line tool) | Rust | about 7,200 |
+| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 20,800 |
 | `vendor/nfsserve` (patched NFS server library) | Rust | about 5,200 |
 
 ---
@@ -115,13 +120,16 @@ Added by the owner during the project:
   Drive, and a Full Check verifies everything on demand.
 - **Encrypted backups of Mac folders** (2026-12-18).
 - **Everything from the app** (2026-12-20). The CLI should not be needed for normal use.
-- **Do not forget to upload** (2026-12-20). Automatic upload on a schedule the owner picks.
+- **Do not forget to upload** (2026-12-20). Automatic upload on a schedule the owner picks, or some time after
+  the last change (2026-12-30).
+- **Open files on the owner's other devices** (2026-12-29). Only in the local network or a VPN, only while the vault is
+  unlocked, and only if the owner turns it on.
 
 ### Non-goals
 
 - **Not a protection against a compromised Mac.** The Mac is trusted (see §3). Malware running
   as the owner while the vault is unlocked can read the files.
-- **Not file sharing between people.** One owner, one Google account.
+- **Not file sharing between people.** One owner, one Google account. Local Sharing is for the owner's own devices.
 - **Not live two-way sync.** Several Macs can use one vault, but only one writes at a time, and
   changes reach other Macs when they upload and the others pull.
 - **Not a replacement for a second backup location.** Parity and the vault live in the same
@@ -141,6 +149,7 @@ Added by the owner during the project:
 | Someone who changes files on Drive | Write access to the folder | Every 64 KiB frame is authenticated, the catalog is signed, rollbacks are detected |
 | Another user account on the same Mac | Access to 127.0.0.1 | A 0700 mount folder, a secret per-session export path, HMAC-protected file handles, limits on connections and message sizes |
 | Someone who finds the backup USB stick | The backup key file | Optional passphrase on the key file; the Google account is not written in the file |
+| Someone in the same network, while Local Sharing is on | Can reach one port of the Mac | TLS 1.3, a list of allowed devices that is checked before anything is read, a login for each folder, a limit for wrong passwords and for everything that a client sends |
 
 ### What is protected
 
@@ -174,12 +183,18 @@ Anyone with the Drive data can see:
 
 They cannot see anything about individual files.
 
+While Local Sharing is on, someone in the same network can see that a port of this Mac is open. A device that is not
+allowed gets nothing else from it, also not the certificate. With Bonjour, which is off by default, everybody in the
+network can see the name of the Mac and that it shares something.
+
 ### What an attacker can still do
 
 - **Delete or withhold data.** Parity covers a few lost files per group. Deleting the whole folder
   is covered only by backups on another target.
 - **Roll a brand-new Mac back** to an older signed catalog. A Mac that already used the vault keeps
   a high-water mark and reports a rollback. A new Mac has nothing to compare against.
+- **Use a device that is allowed.** Whoever has an unlocked phone with the login of a share can open that share while
+  sharing is on. **Block** and a new password for the folder end that.
 
 ### Detection never deletes
 
@@ -199,6 +214,7 @@ replaces goes to the Drive trash, so it is still there for manual recovery.
  ┌──────────── locktight mount (Rust process, started by the app) ─────────────┐
  │  NFS server (vendor/nfsserve)  →  MountFs: catalog view + staging overlay     │
  │  control socket (JSON lines)   ←  the app and the CLI                         │
+ │  Local Sharing, if it is on    ←  phones and computers, WebDAV over TLS 1.3   │
  │  VaultActor  →  locktight-core: crypto, packer, catalog, parity, check …      │
  └──────────────────────────────────────┬──────────────────────────────────────┘
                                         │  HTTPS, Google Drive API v3, scope drive.file
@@ -209,7 +225,7 @@ replaces goes to the Drive trash, so it is still there for manual recovery.
                          ── one-shot commands with --json ──────────► locktight (CLI)
 ```
 
-### The three Rust crates
+### The four Rust crates
 
 - **`locktight-core`** is the engine. It knows nothing about Finder or the app. Its modules:
   - `crypto`: keys, the frame cipher, the hybrid KEM and signatures, Argon2id, the recovery seed.
@@ -224,6 +240,8 @@ replaces goes to the Drive trash, so it is still there for manual recovery.
   - `backend/`: Google Drive, a local folder, and a fault injector for tests.
 - **`locktight-mount`** is the Finder mount: the NFS filesystem, staging, caches, zip browsing and
   the control socket.
+- **`locktight-share`** is the server of Local Sharing. It knows nothing of the vault. The mount gives it one through a
+  small interface (`ShareFs`), so it can be tested without one.
 - **`locktight-cli`** is the `locktight` command. The app bundles it and runs it.
 
 ### The Mac app
@@ -241,7 +259,7 @@ replaces goes to the Drive trash, so it is still there for manual recovery.
 
 | Place | What |
 |---|---|
-| `~/Library/Application Support/LockTight/` | Settings (`config.json`), the Google sign-in client, and one folder per vault: the catalog, the key file, the tail copy, the open parity group, staged changes, the cache, the check progress |
+| `~/Library/Application Support/LockTight/` | Settings (`config.json`), the Google sign-in client, and one folder per vault: the catalog, the key file, the tail copy, the open parity group, staged changes, the cache, the check progress, the settings of Local Sharing |
 | The login Keychain | The Google refresh token |
 | `~/LockTight` | The mount point, only while unlocked |
 | `~/Downloads` | The backup key file, until the owner moves it to a USB drive |
@@ -630,7 +648,7 @@ with no copy on the SSD.
 - **The cost.** Every commit that touches the tail uploads a full 256 MiB blob. This shaped later
   decisions:
   - Finder changes are staged and uploaded in batches (§13);
-  - automatic upload defaults to once a day (§14);
+  - automatic upload defaults to once a day, and an upload after changes waits until things are quiet (§14);
   - parity does not cover the tail (§10).
 
 ### Measured speed
@@ -883,7 +901,9 @@ blob is checked against the blob's own tags.
 2. **Preview.** The Pre-Flight Diff shows what will be rebuilt and how much will be downloaded.
 3. **Reading only what is needed.** When only frames are damaged, only those byte ranges are read
    from the other members: a few flipped bytes cost a few MiB, not 10 GiB. A whole missing blob
-   needs 40 of the other 41 blobs, about 10 GiB.
+   needs 40 of the other 41 blobs, about 10 GiB. Every frame that is read this way is checked too. If one of them is
+   damaged, and nobody knew it, LockTight reads the rest of the group, notes all the damage it finds and writes nothing
+   in this group. The next preview includes it, and then parity can often rebuild both (2026-12-30, §19).
 4. **Checking before upload.** A rebuilt blob must pass its header, every frame tag and every
    SHA-512 of the files with data in it. If not, the group has more damage than parity covers:
    nothing changes, and the affected files are listed by path.
@@ -970,6 +990,10 @@ It waits for confirmation.
 
 The report (`check/report.json` on the Mac) lists damaged files by path, damaged or missing blobs,
 and which of them parity can repair. Repair is a separate step with its own preview.
+
+**Damage that was found is remembered** (`check/known.json`), whether a check or a repair found it. It is forgotten when it is
+repaired, or when a later check has looked at the same place and found it whole. A spot check or a new check that is not
+finished forgets nothing that it has not looked at (2026-12-30, §19).
 
 ### Quick verify and Full Check
 
@@ -1368,6 +1392,18 @@ patches are listed in its README).
   repair, before the old data is deleted. If another Mac moved the data, the read waits while LockTight fetches the
   newer file list (§19).
 
+### Decision: macOS keeps what it knows for 1 to 2 seconds (2026-12-29)
+
+- **The problem.** With Local Sharing, a phone can change a file while Finder shows it on this Mac. macOS asks an NFS server
+  again only after 5 to 60 seconds, so Finder showed the old state for about 5 seconds.
+- **What was built.** The mount asks macOS to look again after 1 to 2 seconds (`acregmin` and the like). It costs a few
+  small questions to a server on the same Mac.
+- **A second problem was behind it.** macOS throws away the contents that it has of a file only if the date of the file is
+  another one. NFS dates here are whole seconds (§20). A phone that saved a file twice within one second could
+  leave the first version on the Mac's screen, without an end.
+- **What was built.** Contents that come from another device always get a date that the old ones did not have, if need be one
+  second later.
+
 ### Decision: Keep Offline has no cap of its own
 
 - **Before.** Pinned pages lived in the SSD cache and counted toward its 10 GB limit. Many pins
@@ -1507,7 +1543,9 @@ patches are listed in its README).
   - *Lock, but let what is running finish first* (the default). If a job runs, or an app copies files in the
     folder, the vault stays unlocked while the Mac sleeps, and locks when that has ended after waking up. The
     settings say so.
-  - *Lock, and stop what is running.* macOS waits up to 15 seconds while LockTight locks.
+  - *Lock, and stop what is running.* macOS waits up to 15 seconds while LockTight locks. An upload is stopped
+    before the folder is taken away, because macOS can need many seconds for the folder. If the upload is already in its last
+    step, it is finished first (2026-12-30, §19).
   - *Stay unlocked.*
 - **"Locked" means that the process has ended** (2026-12-23, §19, R8). The keys are in the memory of the
   mount process, so an answer from it is not enough. The app waits for its end. It kills its own process
@@ -1677,8 +1715,10 @@ default to once a day, be possible to turn off, and repeat from a time the owner
 | Setting | Choices | Default |
 |---|---|---|
 | Upload Finder changes automatically | on or off | on |
+| When | at set times, or after changes (see the next decision) | at set times |
 | Every | 15 or 30 minutes; 1, 2, 3, 4, 6, 8 or 12 hours; 1, 2, 3, 7 or 14 days | 1 day |
 | At / Starting at | any time | 12:00 PM |
+| Wait after the last change | 2, 5, 10, 15 or 30 minutes; 1, 2 or 4 hours | 10 minutes |
 | Also on phone hotspots and in Low Data Mode | on or off | off |
 | Ask me first if it would delete or replace | more than 10, 50 or 200 files, or never ask | more than 50 |
 
@@ -1690,7 +1730,7 @@ default to once a day, be possible to turn off, and repeat from a time the owner
   stays on its rhythm.
 - **Daylight saving changes** are handled (tested).
 
-**When it runs.** The app checks every 10 seconds and after each status poll. An upload runs when
+**When it runs at set times.** The app checks every 10 seconds and after each status poll. An upload runs when
 all of these hold:
 
 - the last scheduled time is after the last one handled, and after the schedule was set (so
@@ -1757,6 +1797,42 @@ window, in Settings → Uploads, and in the question that Stop asks.
   files while the owner is away. Holding large batches keeps that from reaching the vault
   unreviewed. Deleted files can still be restored until Clean Up either way.
 
+### Decision: an upload some time after the last change (owner, 2026-12-30)
+
+The owner asked for uploads that start by themselves when files have changed, after a time that the owner sets. Every new
+change starts that time again. So a file that is corrected right after the first save goes up once, and nothing is uploaded
+when nothing has changed.
+
+- **How it is used.** **Settings → Uploads → When: After changes**, and the wait. The line on Overview, on Finder Changes and in the
+  menu then says "Uploads automatically today at 3:42 PM, if nothing changes until then".
+- **Every change has a number.** The mount counts changes of contents, names, dates and tags, and its status says the highest
+  number among those that an upload would take (`last_change`). It is 0 when nothing waits. What macOS keeps for itself, such as
+  `.DS_Store`, gets no number. The count is kept with the staged changes, so it goes on after a restart.
+- **It costs nothing to look.** The app asks for the status every 2 seconds in any case, and now compares two numbers. No
+  folder is searched, and no file is read. The mount sees each change itself, so nothing else has to watch the folder.
+- **The rules** are in `ChangeWatch` (`LockTightKit/AutoUpload.swift`):
+
+| What happens | What LockTight does |
+|---|---|
+| Something changed | It waits until nothing has changed for the set time, and then uploads everything |
+| The changes never stop | It uploads after 4 times the wait, but not before 1 hour |
+| Changes waited already when the vault was unlocked | They go up at once. They had their wait before |
+| Something changes during an upload | It waits again, for the new changes only |
+| A file was still being saved | It looks again after the wait, at most 15 minutes later |
+| The upload failed | It tries again after 15 minutes |
+| The changes have to be reviewed first, or the owner stopped the upload | Nothing, until something else changes |
+| The owner turns this on, or sets another wait | The wait begins at that moment |
+
+- **Everything else is as with set times:** the limit for deleted and replaced files, what is left out because it may not be
+  complete, breaks, metered networks, and the reason on screen when it waits.
+- **The automatic lock lets the changes go up first.** They would stay on this Mac, not encrypted, until the next unlock. There
+  is one try, because a vault must not stay open when an upload does not work. Locking by hand does not wait.
+- **Why it is not the default.** An upload with new or changed files sends at least one blob of 256 MiB, however small the files
+  are. Someone who works in the folder all day with a wait of 2 minutes can send many of them. The settings say so.
+  Moves, new names and deletions alone send no blob.
+- **Why the wait is at least 2 minutes.** Many apps save in several steps, and an upload that nobody looks at leaves out files that
+  changed in the last 30 seconds.
+
 ### Vault names (owner, 2026-12-22)
 
 - **What it is.** A vault can have a name of up to 40 characters, such as "Family photos". It is
@@ -1815,6 +1891,39 @@ window, in Settings → Uploads, and in the question that Stop asks.
 - **It stays small.** Two files of 128 KB at most. A problem that goes on is written down once in 10 minutes, with how
   often it came.
 - **It stays on the Mac.** LockTight sends the report nowhere. The owner decides who gets the file.
+
+### Decision: Local Sharing (2026-12-29)
+
+- **The wish (owner).** Open files of the vault on a phone or another computer at home, without setting up LockTight there.
+  The owner wrote the design ([LOCAL_SHARING.md](LOCAL_SHARING.md)) and a first version of the engine.
+- **What was built.** A server for WebDAV over HTTPS. The owner chooses folders. Each one gets an address, a login and a mode:
+  Read Only, Read and Write, or Drop-Box (only upload). It is off until the owner turns it on, and off again after each
+  lock unless the owner wants it otherwise.
+- **Why WebDAV.** It needs one port and no administrator rights. Finder and many apps for phones know it. It can send any
+  part of a file, so a film can be watched without copying it first. SMB needs a port that macOS uses itself, and NFS has
+  no encryption and no real logins.
+- **Why inside the process of the mount.** That process has the keys of the open vault. Another one would need them as well,
+  and it would have to be ended by itself at each lock.
+- **Why a new device is turned away first.** A device that is not on the list cannot even try a password. The app shows who was
+  turned away, and one click lets it in. So nobody has to look up addresses.
+- **Why the Mac makes its certificate itself.** No authority signs one for an address in a home network. So each device
+  warns once, and the app shows the fingerprint to compare.
+- **Why no new library.** The certificate needs a few hundred bytes of one fixed form. A library that can make every form
+  would have been one more thing to trust. LockTight writes it with `aws-lc-rs`, which is in the app for HTTPS anyway,
+  and three other programs check it in the tests. WebDAV is written in LockTight too, because each request has to go
+  through the same checks.
+- **Lock means lock.** At lock, quit and sleep, sharing ends before anything else. The lock goes on when no device is
+  connected any more and no change is being made.
+- **What a device changes is a Finder change.** It waits on this Mac and shows up in the Pre-Flight Diff. So the automatic
+  upload also stops and asks if a device deletes many files.
+- **A change is made whole or not at all.** A phone can lose its connection at any moment. A half upload never gets into the
+  vault, and a folder is deleted with everything in it or stays.
+- **What is written on this Mac comes first.** A file that an app here is writing is "locked" for other devices.
+- **What it costs.** There is one more way into an open vault. An allowed device with the login of a folder can open that
+  folder. This is why it is off by default, why every folder has its own login, and why the list of allowed devices
+  comes first.
+- **The page of the app** says in words what is on, who is connected, who was turned away and what keeps a device from
+  connecting. A sheet for each kind of device has the steps, with a QR code of the address. The code never has the password.
 
 ---
 
@@ -1993,8 +2102,8 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 
 ### Automatic upload
 
-1. At the scheduled time, if the vault is unlocked and there are staged changes, the app asks
-   for the Pre-Flight Diff. Files that are not surely complete are not in it (§14).
+1. At the scheduled time, or when nothing has changed for the set time, the app asks for the Pre-Flight Diff if the
+   vault is unlocked and there are staged changes. Files that are not surely complete are not in it (§14).
 2. If it would delete or replace more than the set number of files, it stops and notifies the
    owner.
 3. Otherwise it commits with the preview's token, as above. The time is recorded when the upload has
@@ -2041,6 +2150,7 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
 3. The report lists damaged files and what parity can fix.
 4. **Repair** previews what it will rebuild and download, rebuilds, checks every tag and hash,
    uploads, reads the result back, and only then trashes the damaged copies.
+5. If it finds more damage on the way, it leaves that group as it is and says so. The next preview includes it.
 
 ### A new or replacement Mac
 
@@ -2062,6 +2172,19 @@ PLAN.md §12; code in `crates/locktight-core/src/backup/`.
    older version had, and that are gone from this Mac, are named in the result.
 2. **A restore** needs the key file and the Google account. It checks the signed index, downloads
    the pieces, and checks every file's SHA-512.
+
+### A phone opens a shared folder
+
+1. The owner shares a folder on the page **Local Sharing** and turns sharing on. LockTight makes the certificate, if there is
+   none yet, and listens on each address of this Mac in a local network or a VPN.
+2. The phone scans the QR code. Its address is not on the list, so the connection ends before anything is read. The page
+   shows the phone, and the owner clicks **Allow**.
+3. The phone tries again. Its browser warns about the certificate, and the owner compares the fingerprint.
+4. The phone sends the login of the folder. Every request is kept inside that folder.
+5. A file is read like in Finder: from the caches of this Mac, or from Drive in pieces while it is being sent.
+6. What the phone uploads goes to a temporary file. When all of it is there, it becomes a Finder change in one step, and
+   it goes to Drive with the next upload.
+7. The owner locks the vault. All connections end at once, and then the vault is locked.
 
 ### Delete Vault
 
@@ -2124,34 +2247,40 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 - **By taking the power away.** `scripts/power-loss-test.py` copies a disk image at random moments, with only what
   has reached the disk, and opens every copy.
 - **Like a person.** `scripts/gui-test.sh` uses the app's real windows by the texts on them.
+- **As an update.** `scripts/upgrade-test.py` takes the released installer of build 1, checks its SHA-256, and lets that app make
+  what people have: a vault with parity, changes that wait, tags, offline and deleted files, a backup, the app's settings, and
+  an upload that was cut off. Then the new version takes its place and has to go on with all of it.
 - **By looking.** `LockTight --snapshot` renders every screen. The running app is clicked through
   on throwaway folders.
 - **On the real Google Drive.** Throwaway vaults, asked for each time, always removed afterwards to
   the Drive trash, with the owner's other files checked untouched.
 
-### Current results (2026-12-27)
+### Current results (2026-12-30)
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 650 passed. 8 are skipped by default: two with very large files (passed when run on their own), a benchmark, and five helpers for other tests |
+| Rust tests (`cargo test --workspace`) | 776 passed. 9 are skipped by default: two with very large files, a benchmark, five helpers for other tests, and one that would make macOS's firewall ask |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 78 passed and 1 skipped, including the integration tests |
+| Swift tests (`swift test`) | 96 passed and 1 skipped, including the integration tests |
+| `scripts/upgrade-test.py` (the update from the released build 1, and the way back) | 55 of 55 |
 | Random histories | 800 of the vault, 1,000 of backups and 400 of the Finder folder, with 60 to 120 steps each. About half of the first two ran over a stand-in for Google that loses answers, breaks off uploads and is late with its lists. Three failed, each time because of the test itself (§19), and pass since it is corrected. With the changes of 2026-12-26: 1,040 more of the vault, 480 of backups and 220 of the Finder folder, and none failed. The suite itself runs only a few |
 | Old and new versions of LockTight take turns on one vault, with two Macs (not a part of the project) | 66 random histories with two older versions. None failed since a mistake of the script is corrected |
 | `scripts/power-loss-test.py` (disk images at random moments) | passed, 6 stories. The repair story passed 32 more times since it really runs its check (§19) |
-| `scripts/gui-test.sh` (the app's real windows) | 12 stories, 1,055 steps |
+| `scripts/gui-test.sh` (the app's real windows) | 15 stories, 1,288 steps |
+| `scripts/sharing-mount-test.py` (macOS's own WebDAV client) | 49 of 49, six times on 2026-12-29, and three times on 2026-12-30 with the changed way in which a connection ends (§19) |
 | All 511 quick Rust tests ten times each, ten at once, on a busy Mac | 5,110 runs, none failed. With the changes of 2026-12-26, 392 of them five times each: 1,960 runs, none failed. Tests that fail now and then can hide a real problem (§19) |
 | The reviewer's own checks of 2026-12-24 for backups | passed |
 | `scripts/live-sleep-test.py` (a Mac that sleeps during an upload and a download on real Drive) | 12 of 12 on 2026-12-26. The owner put the Mac to sleep, and it slept for 6 minutes |
 | `scripts/feature-tests.sh` (damage and every command) | 191 of 191 |
 | `scripts/app-signin-test.sh` (Google's sign-out and a Drive API that is off, seen from the app; what an automatic upload leaves out; Delete Vault with changes that were never uploaded) | passed |
-| `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 120 of 120 |
+| `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 128 of 128 |
 | `scripts/build-dmg.sh` (the installer checks itself) | passed; the app installed from it opens its setup window on the first start |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, a second vault recovered next to the first, sleep with a vault that Terminal opened (also one that hangs), and the recovery words of an older vault |
 | `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review, with its fixes, and again with the fixes of the third review. Passed on 2026-12-26 with everything since then, after it had shown a mistake (§19) |
-| `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 on 2026-12-21, and again on 2026-12-26 with this version |
-| `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22, and again on 2026-12-26 with this version |
-| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, on 2026-12-23 with the audited build, and on 2026-12-26 with this version |
+| `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 on 2026-12-21, on 2026-12-26 with build 1, and on 2026-12-30 with this version |
+| `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22, and again on 2026-12-26 with build 1 |
+| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, on 2026-12-23 with the audited build, on 2026-12-26 with build 1, and on 2026-12-30 with this version |
+| `scripts/live-changes-test.py` (an upload some time after the last change on real Drive) | 10 of 10 on 2026-12-30. The upload began 122 seconds after the last change, with a wait of 2 minutes |
 | `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before both reviews; 58 of 58 against the stand-in for Google after them |
 | `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before both reviews; 26 of 26 against the stand-in for Google after them |
 | `scripts/live-repair-selftest.sh` (the safety of those two) | 22 of 22 |
@@ -2159,8 +2288,8 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 | `scripts/scale-test.py` (100,000 files) | passed. Times and memory are in §19 |
 | Files of more than 4 GiB (`large.rs` of the mount) | passed |
 
-The pause, outage, sleep and big-file tests ran on the real Google Drive with build 1 of 2026-12-26. The improvements after it (§19) did
-not run there. They change nothing in how files are uploaded. The two repair tests did not run there with build 1,
+The sleep and big-file tests ran on the real Google Drive with build 1 of 2026-12-26, and not with this version. The changes
+since then (§19) change nothing in how files are uploaded. The two repair tests did not run there with build 1,
 because they need a second Google account. Against the stand-in for Google they passed with it: repair 58 of 58, backup 26 of 26.
 
 ### What each suite covers
@@ -2200,9 +2329,14 @@ because they need a second Google account. Against the stand-in for Google they 
 | `vault_name` | Named, renamed and unnamed; the name reaches a second Mac; Google cannot see it |
 | `edge_cases` | Finder tags kept and restored; a file that changes while it is read; one that never holds still; unreadable files left out and named; names that differ only in case or accents; a vault from a newer version; an upload and a backup paused, continued and stopped; stopping while the connection is down |
 | `awake` | macOS is asked to stay awake only while data moves (checked with `pmset`) |
+| `certificate`, `engine`, `local_sharing` (`locktight-share`) | The sharing server over real TLS: who gets in, what each kind of share allows, uploads that are cut off or stop moving, ranges, locks, guessing, limits, the certificate as macOS, OpenSSL and `rustls` see it, and each way in which connections have to end at once |
+| `sharing`, `sharing_vault` (mount) | Sharing of a real vault: settings, lock, sleep, networks that come and go, a port that is taken; and what other devices change, whole or not at all, also with a full disk and with programs here that use the same files |
+| `scripts/sharing-mount-test.py` | macOS's own WebDAV client on a share of a throwaway vault |
+| `last_change` (mount) | The number of the newest change: which changes count, that it goes on after a restart, and that something that is again as the vault has it does not wait |
+| `scripts/upgrade-test.py` | An update from build 1 with everything that it can leave behind, another Mac that still has build 1, and the way back |
 | `tags` (mount) | Tags set in Finder are saved with their items, follow changes from another Mac unless changed here, and can be removed; a stopped upload keeps the changes staged |
 | `throughput` | A simulated connection with a fixed speed and delay per request: one large file downloads at least 4 times faster over 16 connections, and 8 blobs upload at least 2.5 times faster 8 at a time; one at a time stays one at a time |
-| Swift tests | Every reply decodes, 64-bit tokens, secrets cannot inject lines, auto-lock rules, recovery words, QR code, Touch ID store, the upload schedule (10 tests), the helper's environment and trust check, the write-safety replies |
+| Swift tests | Every reply decodes, 64-bit tokens, secrets cannot inject lines, auto-lock rules, recovery words, QR code, Touch ID store, the upload schedule and uploads after changes (19 tests), the helper's environment and trust check, the write-safety replies |
 
 ### What is verified where
 
@@ -2222,11 +2356,14 @@ because they need a second Google account. Against the stand-in for Google they 
 | Delete Vault | yes | yes (with a second vault present) |
 | Remove from This Mac | yes (a folder, and a Drive without a sign-in) | not yet |
 | Backups, restore on a "new Mac", Delete This Backup | yes | yes (26 checks) |
-| Automatic upload | yes (end to end in the app, on a local stand-in) | yes (2026-12-22, owner's run) |
+| Automatic upload at set times | yes (end to end in the app, on a local stand-in) | yes (2026-12-22, owner's run) |
+| Automatic upload after changes | yes (in the app's windows, on a local stand-in) | yes (2026-12-30, 10 checks) |
+| Update from build 1 | yes (the released installer, a vault in a folder) | only reading the saved Google sign-in (2026-12-30) |
 | Pause, continue and stop an upload | yes (also clicked through in the running app) | yes (24 checks, with tags) |
 | Pause, continue and stop a backup | yes | not yet |
 | Finder tags | yes, also through macOS's NFS client (owner's run) | yes, read back on a "new Mac" |
 | Finder mount through macOS's NFS client | yes (owner's run) | (local) |
+| Local Sharing | yes, on one Mac: macOS's WebDAV client, Safari's engine, the app's windows. No iPhone, no Finder window, no VPN yet | (local) |
 | Several real Macs | simulated only | not yet |
 | Touch ID with a real fingerprint | logic only | (no fingerprint on the development Mac) |
 | Full 40-blob groups of 256 MiB blobs | small blobs only | largest live upload 327 MB |
@@ -2393,6 +2530,13 @@ The ones from before:
 - **Ready for others as a beta (2026-12-23).** The owner decided that each person sets up their own
   Google Cloud project. That led to the setup guide, the steps in the app, the installer (§14), the
   license notices, and a README that says how AI was used.
+- **On GitHub, and Local Sharing (2026-12-28 and 29).** The owner published the project with shorter guides and a website, wrote
+  the design of Local Sharing and a first version of its engine, and asked to go on from there. The engine was gone
+  through line by line and connected to the vault, and the app got its page (§14, §19).
+
+- **Uploads after changes, and the update from build 1 (2026-12-30).** The owner asked for automatic uploads that start some time
+  after the last change (§14), and for a test that the next version works as an update of build 1, which people have from
+  GitHub. No migration is needed. The tests on the way found six more problems (§19).
 
 ### Changes from the original plan
 
@@ -2419,6 +2563,7 @@ The ones from before:
 | Touch ID unlock | A quick-key slot sealed to a Secure Enclave key needing current fingerprints | The passphrase is never stored |
 | Re-auth timeout | Counted from unlocking; a running job postpones it | Locking would stop the job |
 | Backups not planned | Phase 5 | Owner's request |
+| Files are only on the Mac with the vault | Local Sharing, off by default | Owner's request: open files on a phone or another computer at home |
 | Single writer by lease alone | One designated writer recorded in the catalog, a local write lock, a confirmed takeover | Developer review: one active client is enough, and an expired lease is not proof the other Mac stopped |
 | Repair replaced the damaged copy in place | Upload, read back, publish, then trash, with a journal | Developer review: a crash must never leave a blob missing |
 | Standard and Slow Internet modes | Slow Internet, Normal and Fast, setting parallel downloads, uploads and read-ahead | Owner's request: fill a 1 Gbps line, and keep a gentle mode for a slow one |
@@ -3164,6 +3309,74 @@ name that cannot be Korean is shown as before. Japanese and Chinese names are no
 (`problems.rs`), `testAutoLockWaitsForCopies` and `testProblemLog` (app), and the story `timer` of `scripts/gui-test.sh`, in
 which the time of the lock runs out during a copy.
 
+### Local Sharing (2026-12-29)
+
+**The first version of the engine.** It had the design's rules and good tests. Reading it line by line, with "what would a client
+do that wants to break this?" in mind, showed these weak spots before it met a real vault.
+
+| Before | Now |
+|---|---|
+| A download was read into memory as a whole before the first byte was sent | It is sent in pieces of 1 MiB |
+| A lock was given to everyone who asked, and no change looked at it | A lock belongs to one client. Others get "locked" |
+| A name that is no share was answered in another way than a real one, so names could be found out | Both get the same answer after the same work |
+| The right password for one folder made LockTight forget the wrong ones for all folders. So whoever had one password could go on guessing the others | Each folder counts by itself |
+| A connection could miss that it was to be cut. When the rules changed, only the first 200 devices were looked at, and one that came in at that moment was missed | The rules and all connections are behind one lock. A cut connection stays cut |
+| Switching off one folder, or changing its password, did not end the connections to it | It does, and the other folders go on |
+| The free space was looked at only if the client said how long the file is | It is looked at again after every 32 MiB |
+| There was no limit for connections, and a silent one stayed for ever. The idle timer waited for it | 24 for one device, 96 in all, and 60 seconds. The timer counts use |
+| A range that LockTight cannot read was refused | The whole file is sent, as the standard says |
+
+**Found with real programs.** The tests of the engine passed, and then macOS's own client, Safari's engine and the app showed more.
+
+| Problem | Now |
+|---|---|
+| Copying a file with Finder tags to a share failed in rare moments. macOS makes a small `._` file for the tags and sometimes reads it again at once, but LockTight had already dropped it | These files are held in memory for 10 minutes. 2,800 copies with tags went through without an error |
+| `cp` said nothing when LockTight refused an upload, because macOS does not pass that on | LockTight refuses when the client asks for a lock, and macOS does pass that on |
+| Finder on this Mac could go on showing the old contents of a file that a phone had saved twice within a second | Such contents always get a new date (§13) |
+| Films and sound did not play in Safari's engine | They have a policy of their own, without `sandbox` |
+| Two programs could get the same port, LockTight on one address and the other one on all | LockTight looks whether anybody has the port, and says so |
+| A mistake that was older than sharing: a file that lost its Finder tags and was then deleted came back from **Discard** without its tags | It comes back with them |
+| macOS lets a program that the app starts open only 256 files. Many connections and files at once could use them up | LockTight raises its own limit to 10,240 |
+| When the vault was locked while devices loaded files at full speed, almost half of them were never told. They waited until their own time limit. LockTight ended the connection with a reset, which is sent only once, and macOS ignores it if the data before it fills the buffer of the receiver. iPhones have the same network code | What macOS has already taken over may go on for a quarter of a second, and then the device hears a normal end. A device that has no room for more gets the reset, which it hears. 6,000 cuts of nine devices each went through without a miss |
+
+**What macOS does by itself.** One loss is left, and it is not LockTight's. If a program on another Mac has read a file by memory
+mapping and then changes a part of it, macOS's WebDAV client can drop the change without an error. The same happens with
+Apple's own Apache server. LOCAL_SHARING.md §10 has it with the other limits of clients.
+
+### Uploads after changes, and the update from build 1 (2026-12-30)
+
+**The update needs no migration.** Nothing that build 1 wrote has another format now: not the files on storage, not those on this
+Mac, and not the settings of the app. New are the settings of Local Sharing (`sharing.enc`, once it is used), the list of known
+damage (`check/known.json`) and five settings of the app, which begin with what build 1 did. So updating means replacing the
+app. The way back works too, and a Mac that still has build 1 can use the same vault.
+
+**How that is tested.** `scripts/upgrade-test.py` runs the app from the released installer in a folder of its own. After the
+new version has taken its place, the test compares every file, the changes that wait, the tags, the offline files with the storage
+taken away, the deleted files, the backup and the settings. It goes on with the upload that build 1 had not finished, repairs
+damage with the parity that build 1 made, and gives the new app the answers of a build 1 that still runs. At the end build 1
+opens the vault again.
+
+**On the real Google Drive (2026-12-30).** The new version passed the tests there of a dropped connection, a crash, Clean Up,
+pause, stop, tags, and an upload after changes. Google had ended the sign-in before the first of them, because its 7 days were
+over. LockTight said so and created nothing. After a new sign-in the tests went on.
+
+**Six problems came up on the way.** Build 1 has all of them. None lost data, but the second and the third could leave damage
+unrepaired for longer, because nobody was told.
+
+| Problem | Now |
+|---|---|
+| "2 changes wait" stayed on screen after a complete upload. LockTight counted entries that say the same as the vault | Only what an upload would take counts |
+| A repair met a second damaged blob in the same group, which no check had seen. It gave up with "more damage than its parity covers", although parity could rebuild both. It published a new version without a change, and forgot damaged parity files of groups that it had not rebuilt. The app said "Repair finished. Damaged blobs were rebuilt and checked." | The repair checks all that it reads, notes the new damage, and writes nothing in that group. The next preview includes it, and the app lists what was not rebuilt (§10) |
+| A spot check made LockTight forget damage that a Full Check had found | Damage stays noted until it is repaired or found whole (§11) |
+| "Lock, and stop what is running" took the folder away first, and stopped the upload only then. macOS can need many seconds for the folder, for example while another network volume hangs. The upload went on in that time, and could even finish | The upload is stopped first |
+| When LockTight was locked at once or quit in the last step of an upload, that step was cut off. The next unlock asked about an unfinished upload | The last step cannot be stopped, so it gets up to 10 seconds to finish |
+| With a vault on a disk, a check could report a damaged copy of the file list that was only gone: another program had replaced it between looking and reading. On Google Drive this was right already | A copy that is gone is left out |
+
+**Tests:** `a_repair_notes_damage_that_no_check_has_seen`, `a_full_check_replaces_what_a_repair_noted` and
+`a_quick_check_forgets_no_damage` (`parity`), `last_change` (mount), `ChangeWatchTests` (app), the stories `changes` and `damage` of
+`scripts/gui-test.sh`, "Locking at once" in `scripts/app-plumbing-test.sh`, with a macOS that seems to need 4 seconds for the folder, and
+`a_copy_that_goes_away_is_not_a_damaged_one` (core).
+
 ### What changed for the owner
 
 - A Mac set up from the recovery kit can read the vault but cannot write until it is made the
@@ -3200,6 +3413,10 @@ which the time of the lock runs out during a copy.
 - The automatic lock waits for copies and downloads, and says 5 minutes before that it comes.
 - LockTight asks once whether it should open at login.
 - **Settings → General → Save Problem Report…** makes a file for whoever looks for the cause of a problem.
+- The page **Local Sharing** opens folders of the vault for a phone or another computer. It is off until it is turned on.
+- Automatic uploads can start some time after the last change, instead of at set times. The daily upload stays until the owner
+  chooses that.
+- If a repair could not rebuild everything, **Check & Repair** lists what is left.
 
 ### Security audit (2026-12-23)
 
@@ -3290,7 +3507,7 @@ memory.
   Drive).
 - Some changes since 2026-12-23 on the real Google Drive: what LockTight does when the folder was renamed, moved or put in the
   trash, when a list comes late, when Drive lost a file list, and when a second Mac reads while the first one cleans up. Normal
-  use, a dropped connection, a crash, Clean Up and an automatic upload passed there on 2026-12-26.
+  use, a dropped connection, a crash, Clean Up and an automatic upload passed there on 2026-12-26 and 2026-12-30.
 - The live damage test with its new safety rules. It has only run against the stand-in for Google.
 - A real power cut. The tests copy a disk image while LockTight works, with only what macOS has written by then.
   They cannot show a disk that loses writes it has confirmed.
@@ -3305,7 +3522,12 @@ memory.
 - Full parity groups of 40 production-size blobs (the largest live test had two full blobs and two
   parity files).
 - Touch ID with a real fingerprint (none is set up on the development Mac).
+- Local Sharing with another device: an iPhone, Finder's window on another Mac, WinSCP and Cyberduck, a device in Tailscale or
+  NetBird, Bonjour with macOS's question for the Local Network permission, and the question of macOS's firewall. All tests
+  ran on one Mac, over 127.0.0.1.
 - A real change of the Mac's clock or time zone while LockTight runs. The tests give LockTight files with wrong dates.
+- An update from build 1 with Touch ID. Its code is as in build 1. The Google sign-in that an earlier version had saved in the
+  Keychain could be read by the new one, after macOS had asked (2026-12-30).
 
 ### Edge cases found on 2026-12-21, all fixed
 
@@ -3350,7 +3572,7 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 ### Design trade-offs that remain
 
 - **Each upload that touches the Active Tail sends 256 MiB.** Batching and the daily default
-  limit it.
+  limit it. Uploads after changes with a short wait send more.
 - **The newest small files are not covered by parity** until the tail fills.
 - **Staged changes are unencrypted on the Mac**, and a power cut can lose the last seconds of what was
   being saved. LockTight then holds that file back and says so. It never uploads a damaged or empty file
@@ -3383,6 +3605,11 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
   after it show as conflicts, and deleted ones come back. Nothing is lost.
 - **A vault whose files are there cannot be removed from one Mac alone.** Delete Vault removes it for every Mac. Whoever has
   neither the passphrase nor the 24 words has to move its files to the trash by hand, and can remove it then.
+- **Local Sharing opens one more way into an unlocked vault.** It is off by default. An allowed device with the login of a folder
+  can open that folder, whoever holds the device.
+- **Finder cannot use a Drop-Box folder,** and the Explorer of Windows does not accept a certificate that a Mac made.
+- **macOS's WebDAV client can lose a change of a part of a file** without an error (§19). Whole files always arrive.
+- **What Finder on another Mac writes about tags is not kept.** The tags of the vault's own files stay.
 - **LockTight cannot free the disk by itself.** Finder changes that are not uploaded yet stay on this
   Mac. When space is low, the owner has to upload them or free space elsewhere (§19).
 - **Only the helper wipes the passphrase.** macOS manages the password field in the app's window, so a
@@ -3428,12 +3655,15 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 | Term | Meaning |
 |---|---|
 | **Active Tail** | The one blob that may be partly full; it takes the newest small files and is rewritten under a new name on each upload |
+| **Allowlist** | The devices that may connect to Local Sharing. Every other one is turned away before anything is read |
 | **Blob** | A 256 MiB encrypted file on Drive holding pieces of files |
 | **Catalog** | The SQLite file list on the Mac: every file, folder, piece and blob |
 | **Catalog snapshot** | The catalog encrypted, signed and padded, as stored on Drive |
 | **Chunk, piece** | A 4 MiB part of a file, compressed on its own |
 | **Commit id** | A random id per commit that tells two Macs' commits of the same version apart |
+| **Drop-Box** | A shared folder into which other devices can only put new files. It has nothing to do with the company |
 | **Extent** | A catalog row saying where a piece of a file lives: blob, offset, length, compression |
+| **Fingerprint** | The SHA-256 of this Mac's certificate for Local Sharing. If a device shows the same one, nobody is in between |
 | **Frame** | 64 KiB of data encrypted and authenticated on its own inside a blob |
 | **Group, stripe** | Up to 40 blobs protected by the same parity files |
 | **High-water mark** | The highest catalog version this Mac has seen; anything lower is a rollback |
@@ -3446,7 +3676,9 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
 | **Quick key** | A random key, sealed by the Secure Enclave, that unlocks the vault with Touch ID |
 | **Recovery kit** | The 24 words that open the vault on any Mac |
 | **Backup key file** | The file (24 words and 52 characters) that opens the backups; kept on a USB drive |
+| **Share** | A folder of the vault that other devices can open, with an address, a login and a mode of its own |
 | **Staging** | Where Finder changes wait on the Mac until they are uploaded |
 | **Stray** | An unusual leftover file of this vault (a duplicate, an odd size, an old snapshot); Clean Up trashes it |
 | **Token** | A short hash of a preview, sent back to run exactly that change |
+| **WebDAV** | A standard way to work with files over HTTP. Finder and many apps for phones know it |
 | **`drive.file`** | The Google permission that lets LockTight see only files it created |

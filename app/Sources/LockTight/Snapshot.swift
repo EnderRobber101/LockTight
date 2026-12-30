@@ -2,11 +2,14 @@ import AppKit
 import LockTightKit
 import SwiftUI
 
-/// `LockTight --snapshot DIR`: draws each screen with sample data into PNG files, to check
+/// `LockTight --snapshot DIR [PART]`: draws each screen with sample data into PNG files, to check
 /// layouts without running the app (no vault, no CLI, no screen recording needed). The sample
 /// words are not a real recovery kit.
 @MainActor
 enum Snapshot {
+    /// Only the pictures with this in their name.
+    static var only: String?
+
     static func run(into dir: URL) {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
@@ -256,11 +259,32 @@ enum Snapshot {
         render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(unlocked),
                "settings-uploads", dir)
 
+        // Uploads some time after the last change: nothing waits, and three changes wait.
+        let after = AppModel(preview: .unlocked)
+        after.vaults = [vault]
+        after.mountpoint = "/Users/you/LockTight"
+        after.settings.autoUploadsPausedUntil = nil
+        after.settings.autoUploadWhen = .changes
+        after.status = sampleStatus(job: "null", lastJob: "null", staged: 0)
+        render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(after),
+               "settings-uploads-changes", dir)
+        render(MenuContent().environment(after), "menu-changes-none", dir)
+        after.status = sampleStatus(job: "null", lastJob: "null", staged: 3)
+        after.pretendChanges(ago: 120)
+        after.section = .changes
+        render(MenuContent().environment(after), "menu-changes", dir)
+        render(MainWindow().environment(after).frame(width: 900, height: 620), "window-changes", dir)
+        render(Form { AutoUploadSettings() }.formStyle(.grouped).frame(width: 520).environment(after),
+               "settings-uploads-changes-waiting", dir)
+        after.settings.autoUploadWhen = .times
+
         // Recently Deleted with an item whose folder is deleted too, and Delete Vault with changes
         // that were never uploaded.
         let day = Int64(Date().timeIntervalSince1970) - 86_400
         let gone: DeletedReply = decode(#"{"items":[{"uid":3,"path":"/Taxes/2024/receipts.pdf","folder":false,"files":1,"bytes":1290000,"deleted_at":\#(day),"restore_first":{"path":"/Taxes/2024","uid":2,"deleted_at":\#(day + 7200)}},{"uid":2,"path":"/Taxes/2024","folder":true,"files":14,"bytes":88000000,"deleted_at":\#(day + 7200),"restore_first":null},{"uid":1,"path":"/story.txt","folder":false,"files":1,"bytes":2048,"deleted_at":\#(day),"restore_first":null}]}"#)
         render(DeletedView(sample: gone.items).environment(unlocked).frame(width: 760, height: 420), "deleted-items", dir)
+
+        sharingPages(vault, dir)
 
         // Backups.
         let fresh = AppModel(preview: .locked, backups: BackupModel(preview: nil, sets: []))
@@ -339,7 +363,91 @@ enum Snapshot {
         ask(.remove, vault, .passphrase, "remove-whose-files")
     }
 
+    /// Local sharing: before the first folder, in use, limited, and with settings that are damaged.
+    private static func sharingPages(_ vault: VaultEntry, _ dir: URL) {
+        func model(_ state: SharingState?, _ devices: [ShareDevice] = [], _ sum: SharingSummary? = nil) -> AppModel {
+            let m = AppModel(preview: .unlocked)
+            m.vaults = [vault]
+            m.mountpoint = "/Users/you/LockTight"
+            m.section = .sharing
+            m.unlockedAt = Date().addingTimeInterval(-600)
+            m.status = sampleStatus(job: "null", lastJob: "null", staged: 0)
+            m.status?.sharing = sum
+            m.sharing.state = state
+            m.sharing.devices = ShareDevices(items: devices)
+            m.sharing.names = ["en0": "Wi-Fi", "en7": "USB 10/100/1000 LAN"]
+            return m
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+        let wifi = ShareNetwork(interface: "en0", kind: .lan, addresses: [
+            .init(ip: "192.168.1.20", network: "192.168.1.0/24"),
+            .init(ip: "fd12:3456:789a:1::12", network: "fd12:3456:789a:1::/64")])
+        let tail = ShareNetwork(interface: "utun4", kind: .tailscale, addresses: [.init(ip: "100.70.12.5", network: "100.64.0.0/10")])
+        let vm = ShareNetwork(interface: "bridge100", kind: .virtual, used: false,
+                              addresses: [.init(ip: "192.168.64.1", network: "192.168.64.0/24")])
+        let photos = Share(id: "1", slug: "photos-2026", rootPath: "/Photos/2026", mode: .readOnly, username: "photos-2026")
+        let work = Share(id: "2", slug: "work", rootPath: "/Work/Projects", mode: .readWrite, username: "work")
+        let inbox = Share(id: "3", slug: "inbox", rootPath: "/Inbox", mode: .dropBox, username: "inbox", enabled: false,
+                          disabledReason: "Its folder /Inbox was moved, renamed or deleted. Choose the folder again under Edit, or remove it here.")
+        var on = SharingState(on: true, shares: [photos, work, inbox], networks: [wifi, tail, vm])
+        on.hostName = "my-mac.local"
+        on.allowlist = ["192.168.1.31", "100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+        on.blocklist = ["192.168.1.77"]
+        let pairs = (0..<32).map { String(format: "%02X", ($0 * 37 + 11) % 256) }.joined(separator: ":")
+        on.certificate = ShareCertificate(fingerprint: pairs, createdAt: now - 86_400, expiresAt: now + 800 * 86_400)
+        let devices = [
+            ShareDevice(ip: "192.168.1.31", activeConnections: 2, attemptCount: 48, lastSeen: now - 5, lastOutcome: .allowed, events: [
+                .init(timestamp: now - 5, shareSlug: "photos-2026", method: "GET", outcome: .allowed),
+                .init(timestamp: now - 65, shareSlug: "photos-2026", method: "PROPFIND", outcome: .allowed),
+                .init(timestamp: now - 70, outcome: .connected)], allowed: true),
+            ShareDevice(ip: "192.168.1.44", attemptCount: 3, lastSeen: now - 130, lastOutcome: .notAllowed, allowed: false),
+            ShareDevice(ip: "100.70.12.9", network: .vpn, attemptCount: 5, lastSeen: now - 900, lastOutcome: .wrongLogin, allowed: true),
+            ShareDevice(ip: "fe80::1c2d:3e4f:5a6b:7c8d", network: .ipv6Local, attemptCount: 1, lastSeen: now - 4000, lastOutcome: .noTls, allowed: true),
+            ShareDevice(ip: "192.168.1.77", attemptCount: 212, lastSeen: now - 8000, lastOutcome: .blocked, allowed: false, blocked: true),
+        ]
+        let sum = SharingSummary(on: true, shares: 2, clients: 1, waiting: 1)
+
+        let empty = model(SharingState())
+        render(MainWindow().environment(empty).frame(width: 900, height: 620), "window-sharing-empty", dir)
+        let busy = model(on, devices, sum)
+        busy.sharing.query.expandIp = "192.168.1.31"
+        render(MainWindow().environment(busy).frame(width: 900, height: 620), "window-sharing", dir)
+        render(SharingView().environment(busy).frame(width: 690, height: 1900), "sharing-page", dir)
+        render(SharingView().environment(busy).background(Color(nsColor: .windowBackgroundColor)).frame(width: 690, height: 1900),
+               "sharing-page-dark", dir, dark: true)
+        render(MenuContent().environment(busy), "menu-sharing", dir)
+        render(ShareSheet(share: nil, folder: "/Photos/2026").environment(empty), "sharing-new", dir)
+        render(ShareSheet(share: nil).environment(empty), "sharing-new-empty", dir)
+        render(ConnectSheet(share: photos, password: "sample").environment(busy), "sharing-connect-phone", dir)
+        render(ConnectSheet(share: work, password: "sample", device: .mac).environment(busy), "sharing-connect-mac", dir)
+        render(ConnectSheet(share: inbox, password: "sample", device: .mac).environment(busy), "sharing-connect-mac-upload", dir)
+        render(ConnectSheet(share: photos, password: "sample").environment(model(on, [], sum)), "sharing-connect-wait", dir)
+
+        // Off by itself, chosen connections, a new address, and another Mac is the writer.
+        var off = on
+        off.on = false
+        off.notice = "Sharing was turned off, because no device used it for 1 hour."
+        off.bindInterfaces = ["en0", "en9"]
+        off.networks[1].used = false
+        off.networks[0].addresses[1].error = "The port is used by another program."
+        off.aclMode = .blocklist
+        off.advertiseBonjour = true
+        off.bonjourProblem = "macOS does not let LockTight announce itself. Allow it in System Settings, under Privacy & Security, Local Network."
+        off.certificate?.missing = ["192.168.1.20"]
+        let limited = model(off, [], SharingSummary(on: false, shares: 2, notice: true))
+        limited.status?.thisMacWrites = false
+        limited.settings.autoLockMinutes = nil
+        render(SharingView().environment(limited).frame(width: 690, height: 1900), "sharing-limited", dir)
+        render(MenuContent().environment(limited), "menu-sharing-off", dir)
+        render(ConnectSheet(share: inbox, password: "sample").environment(limited), "sharing-connect-off", dir)
+        limited.settings.autoLockMinutes = 60
+        var broken = SharingState()
+        broken.unreadable = "The settings for sharing on this Mac are damaged."
+        render(MainWindow().environment(model(broken)).frame(width: 900, height: 620), "window-sharing-unreadable", dir)
+    }
+
     static func render<V: View>(_ view: V, _ name: String, _ dir: URL, dark: Bool = false) {
+        if let only, !name.contains(only) { return }
         // The window's appearance, not only SwiftUI's color scheme, decides system colors such
         // as the window background, so a dark snapshot needs a dark window too.
         let look = NSAppearance(named: dark ? .darkAqua : .aqua)

@@ -94,7 +94,7 @@ struct AboutRow: View {
     }
 }
 
-/// Auto upload of Finder changes: on or off, how often, from what time, on which networks, and
+/// Auto upload of Finder changes: on or off, at set times or after changes, on which networks, and
 /// when to ask first. In Settings → Uploads and in Finder Changes.
 struct AutoUploadSettings: View {
     @Environment(AppModel.self) private var model
@@ -110,26 +110,20 @@ struct AutoUploadSettings: View {
         }
         if s.enabled {
             SwiftUI.Section {
-                Picker("Every", selection: $settings.autoUploadChoice) {
-                    ForEach(AutoUploadSchedule.choices) { c in Text(c.label).tag(c) }
+                Picker("When", selection: $settings.autoUploadWhen) {
+                    ForEach(AutoUploadWhen.allCases) { w in Text(w.label).tag(w) }
                 }
-                DatePicker(s.unit == .days ? "At" : "Starting at", selection: Binding(
-                    get: {
-                        Calendar.current.date(bySettingHour: settings.autoUploadStart / 60,
-                                              minute: settings.autoUploadStart % 60, second: 0, of: Date()) ?? Date()
-                    },
-                    set: { d in
-                        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
-                        settings.autoUploadStart = (c.hour ?? 12) * 60 + (c.minute ?? 0)
+                switch settings.autoUploadWhen {
+                case .times:
+                    times(s)
+                case .changes:
+                    Picker("Wait after the last change", selection: $settings.autoUploadWait) {
+                        ForEach(ChangeWatch.choices, id: \.self) { m in Text(AutoLockPolicy.label(m)).tag(m) }
                     }
-                ), displayedComponents: .hourAndMinute)
-                if let times = s.dailyTimesText() {
-                    Text("Each day at \(times).").font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    caption("Every change starts the wait again. So a file that you save several times goes up once, together with everything else that you changed. If the changes never stop, the upload starts after \(AutoLockPolicy.label(Int(ChangeWatch.longest(TimeInterval(settings.autoUploadWait * 60)) / 60))).")
+                    caption("New and changed files send at least 256 MB with every upload, however small they are, because the vault keeps its files in blobs of that size. A longer wait puts more into one upload.")
+                    caption("LockTight has to be unlocked to upload: if the vault locks or the Mac goes offline during the wait, it uploads at the next chance. The automatic lock lets the changes go up first.")
                 }
-                Text("Pick a time when this Mac is usually on and on your Wi-Fi. LockTight has to be unlocked to upload: if it's locked then, or the Mac is asleep or offline, it uploads at the next chance.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 LoginHint(what: "Automatic uploads")
             }
             SwiftUI.Section {
@@ -152,10 +146,7 @@ struct AutoUploadSettings: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                LabeledContent("Next upload") {
-                    Text(model.autoUploadsPaused ? "After the pause"
-                         : model.nextAutoUpload.map { AutoUploadSchedule.whenText($0, now: model.now) } ?? "—")
-                }
+                LabeledContent("Next upload") { Text(model.nextAutoUploadText) }
                 LabeledContent("Last finished automatic upload") {
                     Text(settings.lastAutoUpload.map { AutoUploadSchedule.whenText($0, now: model.now) } ?? "None yet")
                 }
@@ -173,6 +164,30 @@ struct AutoUploadSettings: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func times(_ s: AutoUploadSchedule) -> some View {
+        @Bindable var settings = model.settings
+        Picker("Every", selection: $settings.autoUploadChoice) {
+            ForEach(AutoUploadSchedule.choices) { c in Text(c.label).tag(c) }
+        }
+        DatePicker(s.unit == .days ? "At" : "Starting at", selection: Binding(
+            get: {
+                Calendar.current.date(bySettingHour: settings.autoUploadStart / 60,
+                                      minute: settings.autoUploadStart % 60, second: 0, of: Date()) ?? Date()
+            },
+            set: { d in
+                let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+                settings.autoUploadStart = (c.hour ?? 12) * 60 + (c.minute ?? 0)
+            }
+        ), displayedComponents: .hourAndMinute)
+        if let times = s.dailyTimesText() { caption("Each day at \(times).") }
+        caption("Pick a time when this Mac is usually on and on your Wi-Fi. LockTight has to be unlocked to upload: if it's locked then, or the Mac is asleep or offline, it uploads at the next chance.")
+    }
+
+    private func caption(_ s: String) -> some View {
+        Text(s).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }
 

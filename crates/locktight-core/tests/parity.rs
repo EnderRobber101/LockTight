@@ -9,6 +9,7 @@ use locktight_core::check::{CheckOptions, CheckOutcome};
 use locktight_core::crypto::KdfParams;
 use locktight_core::format::{Geometry, blob_name};
 use locktight_core::home::Home;
+use locktight_core::parity::ParityIdx;
 use locktight_core::vault::{Settings, Vault, new_vault_id};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -386,6 +387,141 @@ async fn three_losses_in_one_stripe_are_reported_not_guessed() {
             "{p}"
         );
     }
+}
+
+/// A repair reads the group of a lost blob. Damage there that no check has seen used to end it with
+/// "more damage than its parity covers", also when the parity did cover it. Now the repair notes
+/// it, changes nothing, and the next preview has all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_notes_damage_that_no_check_has_seen() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Also {
+        Blob,
+        Header,
+        Parity,
+        /// In the frame that the check found damaged in another blob.
+        SameFrame,
+    }
+    let cases = [
+        (2, Also::Blob),
+        (2, Also::Header),
+        (2, Also::Parity),
+        (2, Also::SameFrame),
+        (1, Also::Blob),
+    ];
+    for (m, also) in cases {
+        let mut fx = fixture(4, m).await;
+        let (sid, members) = fx.stripe_with(4);
+        let flip = |path: &Path, at: usize| {
+            let mut b = std::fs::read(path).unwrap();
+            b[at] ^= 0x20;
+            std::fs::write(path, b).unwrap();
+        };
+        let frame3 = 64 + 3 * 65552 + 99;
+        if also == Also::SameFrame {
+            flip(&fx.blob_path(&members[1]), frame3);
+            assert_eq!(fx.full_check().await.damaged_blobs.len(), 1);
+        } else {
+            std::fs::remove_file(fx.blob_path(&members[1])).unwrap();
+        }
+        let at = if also == Also::Header { 9 } else { frame3 };
+        if also == Also::Parity {
+            let p = fx.v.catalog().parity_of(sid).unwrap();
+            let p = p.iter().find(|r| r.idx == ParityIdx::P).unwrap();
+            flip(&fx.blob_path(&p.object_id), at);
+        } else {
+            flip(&fx.blob_path(&members[2]), at);
+        }
+
+        let dir = fx.drive_dir();
+        let stored = || -> std::collections::BTreeSet<_> {
+            let files = std::fs::read_dir(&dir).unwrap();
+            files.map(|e| e.unwrap().file_name()).collect()
+        };
+        let (version, before) = (fx.v.version(), stored());
+        let plan = fx.v.plan_repair().await.unwrap();
+        assert!(plan.unrepairable.is_empty(), "{also:?}: {plan:?}");
+        let rep = fx.v.execute_repair(plan).await.unwrap();
+        assert_eq!((rep.blobs_rebuilt, rep.parity_rebuilt), (0, 0), "{also:?}");
+        assert_eq!(rep.failed.len(), 1, "{also:?}: {rep:?}");
+        assert_eq!(rep.failed[0].object, blob_name(&members[1]));
+        assert!(rep.failed[0].reason.contains("next preview"), "{rep:?}");
+        assert_eq!((fx.v.version(), rep.version), (version, version));
+        assert_eq!(stored(), before, "{also:?}: nothing was changed");
+
+        // It knows that after a restart, too.
+        fx.reopen().await;
+        let plan = fx.v.plan_repair().await.unwrap();
+        if m == 1 {
+            assert!(plan.stripes.is_empty());
+            let lost: Vec<_> = plan.unrepairable.iter().map(|u| u.object.clone()).collect();
+            assert_eq!(lost.len(), 2, "{plan:?}");
+            assert!(plan.unrepairable.iter().any(|u| !u.files.is_empty()));
+            continue;
+        }
+        assert!(plan.unrepairable.is_empty(), "{also:?}: {plan:?}");
+        let rep = fx.v.execute_repair(plan).await.unwrap();
+        assert!(rep.failed.is_empty(), "{also:?}: {rep:?}");
+        assert_eq!(rep.blobs_rebuilt + rep.parity_rebuilt, 2, "{also:?}");
+        fx.assert_healthy().await;
+        assert!(fx.v.plan_repair().await.unwrap().is_empty(), "{also:?}");
+        assert!(fx.full_check().await.is_clean(), "{also:?}");
+    }
+}
+
+/// What a repair came across is forgotten when a full check has looked at everything since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_check_replaces_what_a_repair_noted() {
+    let mut fx = fixture(4, 2).await;
+    let (_, members) = fx.stripe_with(4);
+    let (gone, bad) = (fx.blob_path(&members[0]), fx.blob_path(&members[2]));
+    let (good_gone, good_bad) = (std::fs::read(&gone).unwrap(), std::fs::read(&bad).unwrap());
+    std::fs::remove_file(&gone).unwrap();
+    let mut b = good_bad.clone();
+    b[70_000] ^= 1;
+    std::fs::write(&bad, b).unwrap();
+    let plan = fx.v.plan_repair().await.unwrap();
+    assert_eq!(fx.v.execute_repair(plan).await.unwrap().failed.len(), 1);
+    // Somebody puts both back, for example out of a backup of the disk.
+    std::fs::write(&gone, good_gone).unwrap();
+    std::fs::write(&bad, good_bad).unwrap();
+    assert!(!fx.v.plan_repair().await.unwrap().is_empty());
+    assert!(fx.full_check().await.is_clean());
+    assert!(fx.v.plan_repair().await.unwrap().is_empty());
+}
+
+/// A new check begins without the last report. Damage from it that a quick check does not look at
+/// used to be forgotten, and then "nothing needs repair".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quick_check_forgets_no_damage() {
+    let mut fx = fixture(4, 2).await;
+    let (_, members) = fx.stripe_with(4);
+    let path = fx.blob_path(&members[1]);
+    let good = std::fs::read(&path).unwrap();
+    let mut b = good.clone();
+    b[70_000] ^= 1;
+    std::fs::write(&path, b).unwrap();
+    assert_eq!(fx.full_check().await.damaged_blobs.len(), 1);
+    let mut unseen = 0;
+    for _ in 0..12 {
+        let opts = CheckOptions {
+            sample: Some(0.05),
+            restart: true,
+            ..Default::default()
+        };
+        let run = fx.v.check(&opts, Arc::new(AtomicBool::new(false)));
+        let CheckOutcome::Finished(rep) = run.await.unwrap() else {
+            panic!("paused")
+        };
+        unseen += rep.damaged_blobs.is_empty() as usize;
+        let plan = fx.v.plan_repair().await.unwrap();
+        assert_eq!(plan.stripes.len(), 1, "after {rep:?}");
+    }
+    assert!(unseen > 0, "one of the quick checks looked at other blobs");
+    let plan = fx.v.plan_repair().await.unwrap();
+    assert_eq!(fx.v.execute_repair(plan).await.unwrap().blobs_rebuilt, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    assert!(fx.v.plan_repair().await.unwrap().is_empty());
 }
 
 /// The watch that the other tests rely on does notice a key that is used twice.

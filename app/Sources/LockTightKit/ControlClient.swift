@@ -30,6 +30,7 @@ public struct ControlRequest: Encodable, Equatable, Sendable {
     public var uid: Int64?
     public var deletedAt: Int64?
     public var toTop: Bool?
+    public var ask: SharingAsk?
 
     public init(cmd: String) { self.cmd = cmd }
 
@@ -306,6 +307,20 @@ public struct ControlClient: Sendable {
     /// Send a request whose reply doesn't matter beyond success.
     public func send(_ req: ControlRequest, timeout: TimeInterval = 15) async throws {
         _ = try await send(req, as: JSONValue.self, timeout: timeout)
+    }
+
+    /// The password of a share.
+    public func sharePassword(_ id: String) async throws -> String {
+        try await send(.sharing(.password(id)), as: SharePassword.self).password
+    }
+
+    /// Send a request and block until it is done, for the moments before the Mac sleeps. Whether the
+    /// mount did it in this time.
+    public func sendNow(_ req: ControlRequest, within seconds: TimeInterval) -> Bool {
+        guard let line = try? req.json() + Data("\n".utf8),
+              let reply = try? ControlClient.roundTrip(socketPath, line, seconds),
+              let env = try? LT.decoder.decode(Envelope<JSONValue>.self, from: reply) else { return false }
+        return env.ok
     }
 
     /// Send a request without waiting for the answer. Blocks for 2 seconds at most. Nil if the mount

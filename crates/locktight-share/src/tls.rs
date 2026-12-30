@@ -1,12 +1,11 @@
-//! Per-Mac self-signed TLS 1.3 certificate generation, fingerprint formatting, and `rustls`
-//! server configuration.
+//! The server's side of TLS: this Mac's own certificate, its fingerprint, and TLS 1.3 only.
 
 use crate::acl::normalize_ip;
+use crate::cert::{is_host_name, self_signed};
 use crate::config::StoredTls;
 use crate::tracker::unix_now;
 use crate::{Result, ShareError};
 use base64::Engine as _;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -32,58 +31,39 @@ pub fn cert_fingerprint_sha256(cert_der: &[u8]) -> String {
 /// Generate a fresh ECDSA P-256 self-signed certificate covering `hostnames` (e.g. `mac.local`,
 /// `mac.tailnet.ts.net`) and `ips` (LAN, Tailscale, NetBird, loopback).
 pub fn generate_self_signed(hostnames: &[String], ips: &[IpAddr]) -> Result<GeneratedCert> {
-    let mut params = CertificateParams::default();
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, "LockTight Local Sharing");
-    dn.push(DnType::OrganizationName, "LockTight");
-    params.distinguished_name = dn;
-
-    let mut sans = Vec::new();
-    let mut seen_dns = std::collections::HashSet::new();
+    let mut names: Vec<String> = Vec::new();
     for h in hostnames {
         let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
-        if h.is_empty() || !seen_dns.insert(h.clone()) {
-            continue;
+        // A name that cannot be in a certificate must not keep anyone from using the addresses.
+        if is_host_name(&h) && !names.contains(&h) {
+            names.push(h);
         }
-        let ia5 = h
-            .clone()
-            .try_into()
-            .map_err(|e| ShareError::Tls(format!("invalid hostname SAN '{h}': {e}")))?;
-        params.subject_alt_names.push(SanType::DnsName(ia5));
-        sans.push(h);
     }
-
-    let mut seen_ips = std::collections::HashSet::new();
     // Always include localhost so local verification / tests work out of the box.
-    for ip in ips
-        .iter()
-        .copied()
-        .chain([IpAddr::from([127, 0, 0, 1]), IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1])])
-    {
-        let ip = normalize_ip(ip);
-        if seen_ips.insert(ip) {
-            params.subject_alt_names.push(SanType::IpAddress(ip));
-            sans.push(ip.to_string());
+    let own = [
+        IpAddr::from([127, 0, 0, 1]),
+        IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+    ];
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for ip in ips.iter().chain(&own) {
+        let ip = normalize_ip(*ip);
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
         }
     }
 
-    let key_pair = KeyPair::generate().map_err(|e| ShareError::Tls(e.to_string()))?;
-    let cert = params
-        .self_signed(&key_pair)
-        .map_err(|e| ShareError::Tls(e.to_string()))?;
-
-    let cert_der = cert.der().to_vec();
-    let key_der = key_pair.serialize_der();
-    let fingerprint = cert_fingerprint_sha256(&cert_der);
+    let now = unix_now();
+    let new = self_signed(&names, &addresses, now)?;
     let b64 = base64::engine::general_purpose::STANDARD;
-
+    let addresses = addresses.iter().map(|ip| ip.to_string());
     Ok(GeneratedCert {
         stored: StoredTls {
-            cert_der_b64: b64.encode(&cert_der),
-            key_der_b64: b64.encode(&key_der),
-            fingerprint_sha256: fingerprint,
-            sans,
-            created_at: unix_now(),
+            cert_der_b64: b64.encode(&new.cert),
+            key_der_b64: b64.encode(&*new.key),
+            fingerprint_sha256: cert_fingerprint_sha256(&new.cert),
+            sans: names.iter().cloned().chain(addresses).collect(),
+            created_at: now,
+            expires_at: new.not_after,
         },
     })
 }

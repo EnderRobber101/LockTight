@@ -7,6 +7,7 @@ enum Entry {
     static func main() {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+            if i + 2 < args.count { Snapshot.only = args[i + 2] }
             Snapshot.run(into: URL(fileURLWithPath: args[i + 1]))
             return
         }

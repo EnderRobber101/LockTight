@@ -149,6 +149,55 @@ impl BlobDamage {
     }
 }
 
+impl BlobDamage {
+    fn add(&mut self, more: &BlobDamage) {
+        self.missing |= more.missing;
+        self.bad_header |= more.bad_header;
+        self.bad_frames.extend(&more.bad_frames);
+        self.bad_frames.sort_unstable();
+        self.bad_frames.dedup();
+    }
+}
+
+/// Damage that is known without the last check, in the folder `check`: what an earlier one found and
+/// this one has not looked at, and what a repair came across.
+const KNOWN: &str = "known.json";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Damage {
+    /// Each with the id of the stored file. Another one now means that the blob was replaced.
+    blobs: Vec<(String, BlobDamage)>,
+    pub parity: Vec<ParityDamage>,
+}
+
+impl Damage {
+    pub(crate) fn add_blob(&mut self, stored: &str, d: &BlobDamage) {
+        match self.blobs.iter_mut().find(|(_, o)| o.blob == d.blob) {
+            Some((_, o)) => o.add(d),
+            None => self.blobs.push((stored.to_string(), d.clone())),
+        }
+    }
+
+    pub(crate) fn add_parity(&mut self, d: ParityDamage) {
+        if !self.parity.iter().any(|o| o.object == d.object) {
+            self.parity.push(d);
+        }
+    }
+
+    pub(crate) fn blobs(&self) -> impl Iterator<Item = &BlobDamage> {
+        self.blobs.iter().map(|(_, d)| d)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blobs.is_empty() && self.parity.is_empty()
+    }
+
+    fn forget(&mut self, looked_at: impl Fn(&str) -> bool) {
+        self.blobs.retain(|(_, d)| !looked_at(&d.blob));
+        self.parity.retain(|d| !looked_at(&d.object));
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CheckReport {
     /// Every object in scope was checked (false while paused).
@@ -566,6 +615,54 @@ impl Vault {
         }
     }
 
+    /// The id of a blob's file in storage.
+    fn stored_as(&self, blob: &str) -> Option<String> {
+        let id: [u8; 16] = hex::decode(blob).ok()?.try_into().ok()?;
+        Some(self.catalog.blob(&id).ok()??.drive_file_id)
+    }
+
+    fn load_known(&self) -> Damage {
+        home::load(&self.check_dir().join(KNOWN)).unwrap_or_default()
+    }
+
+    fn save_known(&self, d: &Damage) -> Result<()> {
+        let path = self.check_dir().join(KNOWN);
+        if d.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return Ok(());
+        }
+        std::fs::create_dir_all(self.check_dir())?;
+        home::save(&path, d)
+    }
+
+    /// Everything that is known to be damaged or gone and that no repair has fixed.
+    pub(crate) fn known_damage(&self) -> Damage {
+        let mut all = self.load_known();
+        let now = |b: &str| self.stored_as(b);
+        (all.blobs).retain(|(stored, d)| now(&d.blob).as_ref() == Some(stored));
+        let last = self.last_check_report().unwrap_or_default();
+        for d in &last.damaged_blobs {
+            all.add_blob(&now(&d.blob).unwrap_or_default(), d);
+        }
+        for d in last.damaged_parity {
+            all.add_parity(d);
+        }
+        all
+    }
+
+    /// Damage that a repair came across. The next preview of a repair has it.
+    pub(crate) fn note_damage(&self, found: &Damage) -> Result<()> {
+        let mut known = self.load_known();
+        for (stored, d) in &found.blobs {
+            known.blobs.retain(|(s, o)| o.blob != d.blob || s == stored);
+            known.add_blob(stored, d);
+        }
+        for d in &found.parity {
+            known.add_parity(d.clone());
+        }
+        self.save_known(&known)
+    }
+
     /// Forget damage that a repair has fixed. A check that is paused looks at it again.
     pub(crate) fn clear_check_damage(&self, blobs: &[String], parity: &[String]) -> Result<()> {
         let clear = |r: &mut CheckReport| {
@@ -592,7 +689,9 @@ impl Vault {
             clear(&mut r);
             home::save(&self.check_dir().join("report.json"), &r)?;
         }
-        Ok(())
+        let mut known = self.load_known();
+        known.forget(|id| blobs.iter().chain(parity).any(|o| o == id));
+        self.save_known(&known)
     }
 
     /// Every object a full check covers, in check order: each stripe's members, then its parity,
@@ -686,10 +785,7 @@ impl Vault {
         let keys: HashSet<String> = current.iter().map(|o| o.key()).collect();
         st.queue.retain(|o| keys.contains(&o.key()));
         // What was damaged and has been replaced is looked at again.
-        let stored = |b: &str| -> Option<String> {
-            let id: [u8; 16] = hex::decode(b).ok()?.try_into().ok()?;
-            Some(self.catalog.blob(&id).ok()??.drive_file_id)
-        };
+        let stored = |b: &str| self.stored_as(b);
         let (damaged, done) = (&mut st.damaged, &mut st.done);
         st.damaged_as.retain(|b, file| {
             let same = keys.contains(b) && stored(b).as_ref() == Some(file);
@@ -791,7 +887,9 @@ impl Vault {
         let (st, goes_on) = self.prepare_check(opts)?;
         let dir = self.check_dir();
         if !goes_on {
+            let known = self.known_damage();
             let _ = std::fs::remove_dir_all(&dir);
+            self.save_known(&known)?;
         }
         for left in ["pause", STAGE] {
             let _ = std::fs::remove_file(dir.join(left));
@@ -925,6 +1023,9 @@ impl Vault {
         run.st.report.complete = true;
         let dir = self.check_dir();
         home::save(&dir.join("report.json"), &run.st.report)?;
+        let mut known = self.load_known();
+        known.forget(|id| run.st.sample.is_none() || run.st.done.contains(id));
+        self.save_known(&known)?;
         for name in ["state.json", RIGHT] {
             let _ = std::fs::remove_file(dir.join(name));
         }

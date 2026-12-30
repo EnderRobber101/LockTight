@@ -639,6 +639,14 @@ struct CheckView: View {
                         }
                     }
                 } else {
+                    if let j = model.status?.lastJob, j.kind == "repair", j.ok,
+                       let left = j.data.decode(RepairJobData.self)?.failed, !left.isEmpty {
+                        Label("The last repair could not rebuild everything. What it could not rebuild is as it was.",
+                              systemImage: "exclamationmark.octagon.fill").foregroundStyle(Tint.rose.base)
+                        ForEach(left) { u in
+                            Text(u.line).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     HStack {
                         Text("Rebuild damaged or missing blobs from parity (shows what it will do first).")
                             .foregroundStyle(.secondary)

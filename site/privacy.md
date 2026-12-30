@@ -1,6 +1,6 @@
 # Privacy Policy
 
-*Last updated: December 28, 2026*
+*Last updated: December 29, 2026*
 
 LockTight is a local macOS application that encrypts your files before storing them in your own
 Google Drive (or a local folder). Your privacy is built into the design: LockTight has no developer
@@ -34,6 +34,11 @@ Drive API to:
 
 All network requests go directly from your Mac to Google's official HTTPS endpoints
 (`www.googleapis.com`, `oauth2.googleapis.com`, and `accounts.google.com`).
+
+**Local Sharing** is optional and off by default. If you turn it on, devices that you allow can open the
+folders that you choose, directly from your Mac over your local network or VPN. Nothing of this passes
+through Google, the developer, or any other server. LockTight keeps the addresses of these devices in
+memory until the vault is locked. The addresses that you allow or block are stored encrypted on your Mac.
 
 ## 3. Local Storage and Security
 

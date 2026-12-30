@@ -135,6 +135,7 @@ struct MainWindow: View {
                 case .changes: ChangesView()
                 case .upload: UploadView()
                 case .offline: OfflineView()
+                case .sharing: SharingView()
                 case .speed: InternetSpeedView()
                 case .deleted: DeletedView()
                 case .check: CheckView()
@@ -156,6 +157,7 @@ struct MainWindow: View {
     func badge(_ s: Section) -> Int {
         switch s {
         case .changes: return model.status?.stagedItems ?? 0
+        case .sharing: return model.status?.sharing?.waiting ?? 0
         default: return 0
         }
     }
@@ -233,6 +235,11 @@ struct OverviewView: View {
                             Button(st.internetMode.title) { model.section = .speed }
                                 .buttonStyle(.link)
                                 .help(st.internetMode.summary)
+                        }
+                        if let s = st.sharing, s.on {
+                            InfoRow(label: "Local sharing") {
+                                Button(s.text) { model.section = .sharing }.buttonStyle(.link)
+                            }
                         }
                     }
                     if model.autoLockDeadline != nil {

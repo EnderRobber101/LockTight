@@ -27,6 +27,7 @@ scripts/app-plumbing-test.sh                                # CLI and control-so
 scripts/app-signin-test.sh                                  # simulated Google sign-out (needs test-tools)
 scripts/gui-test.sh                                         # live UI window stories (needs test-tools)
 scripts/build-app.sh && scripts/app-selftest.sh             # built app unlock/status/lock self-test
+scripts/upgrade-test.py                                     # the released build 1 is replaced by the built app
 app/.build/debug/LockTight --snapshot /tmp/lt-snap          # render every screen to PNG
 ```
 
@@ -34,6 +35,9 @@ app/.build/debug/LockTight --snapshot /tmp/lt-snap          # render every scree
 
 What each suite verifies is summarized in [ARCHITECTURE.md](ARCHITECTURE.md#tests):
 - `scripts/mount-smoke-test.sh`: end-to-end Finder mount test on a local folder stand-in.
+- `scripts/sharing-mount-test.py`: Local Sharing through macOS's own WebDAV client, on this Mac only.
+- `scripts/upgrade-test.py [OLD.dmg]`: updates a throwaway installation of build 1 to the new version, and compares
+  everything. It needs `build/LockTight-1.0.0-build-1.dmg`, the installer from the GitHub release `v1`. Run it before every release.
 - `scripts/feature-tests.sh`: exercises every CLI command and ~20 simulated damage/repair cases.
 - `scripts/live-repair-test.sh vault|backup`: runs live damage/repair tests against a dedicated
   Google test account (`LIVE_TOKEN_FILE`) using a `--features test-tools` build (or `LIVE_TARGET=local:/path` for a local dry run).
@@ -41,6 +45,7 @@ What each suite verifies is summarized in [ARCHITECTURE.md](ARCHITECTURE.md#test
 - `scripts/live-bigfile-test.py`: uploads a 600 MB file to a throwaway Drive vault and verifies restore on a simulated second Mac.
 - `scripts/live-pause-test.py`: tests Pause, Resume, Stop, and Finder tags on a throwaway Drive vault.
 - `scripts/live-outage-test.py`: tests connection drops, interrupted uploads, Clean Up, and automatic upload on a throwaway Drive vault.
+- `scripts/live-changes-test.py`: tests an upload that starts some time after the last change, with the app itself, on a throwaway Drive vault.
 - `scripts/live-speed-test.sh [MIB]`: benchmarks upload/download throughput against a throwaway Drive vault.
 
 ---
@@ -200,6 +205,21 @@ then. Every copy is opened as after a restart of the Mac and checked. This uses 
 the last line names its number, and `SEED=<number> scripts/power-loss-test.py` uses the same files and damage again. The
 moments of the cuts differ.
 
+### Local Sharing with macOS's own client (about 1 minute)
+
+```bash
+cargo build --release -p locktight-cli
+```
+```bash
+scripts/sharing-mount-test.py
+```
+
+The script shares a folder of a throwaway vault on this Mac only (127.0.0.1) and mounts it with the WebDAV client that
+Finder uses. Then it works with it as people do: copies, folders, Finder tags, saving like Mac apps do, a read-only and
+an upload-only folder, 500 files, and switching sharing off during a copy. After each change it looks into the vault. The
+last line has the number of checks. macOS may ask whether the Terminal may access files on a network volume. Click
+**Allow**.
+
 ## 4. The Mac app
 
 ### Automatic check (about 1 minute)
@@ -233,8 +253,9 @@ scripts/gui-test.sh
 This opens the real windows of a debug build outside the visible screen, and uses them by the texts on them: a vault from
 the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, uploads that
 are paused, stopped or cut off, damage and repair, a forgotten passphrase, places that are missing, changes that are
-held back, vaults whose files are gone, and the timer of the automatic lock. Each of the twelve parts prints its steps, and the
-last line is `PASS` with the number of parts and steps.
+held back, vaults whose files are gone, the timer of the automatic lock, and Local Sharing with a second program that
+stands in for a phone. Each of the thirteen parts prints its steps, and the last line is `PASS` with the number of parts and
+steps.
 
 ### Touch ID (about 3 minutes, needs a person)
 
@@ -245,6 +266,31 @@ No test can press a finger on the sensor. With at least one fingerprint in Syste
 3. Lock it again, and cancel the Touch ID window. LockTight stays locked and offers the passphrase.
 4. Add or remove a fingerprint in System Settings. LockTight must now ask for the passphrase, because the stored
    key works only with the fingerprints that were there before.
+
+### Local Sharing with real devices (about 15 minutes, needs a person)
+
+Nobody has done this yet. Use a trial vault as in the next part, so nothing mixes with your real one. You need a phone in the
+same Wi-Fi, and another Mac if you have one.
+
+1. Make a folder `Shared` in `~/LockTight` and put some pictures, a PDF and a film into it.
+2. In the window, open **Local Sharing**, click **Share a Folder…**, choose `Shared`, keep **Read Only** and click **Share
+   Folder**. Turn on the switch at the top. If macOS asks whether LockTight may accept incoming connections, click **Allow**.
+3. Click **Connect a Device…** and scan the code with the camera of the phone. The page does not open yet. The phone shows
+   up in the sheet on the Mac. Click **Allow** there, and open the page on the phone again.
+4. Safari warns about the certificate. Compare its fingerprint with the one in the sheet, and go on. Enter the user name and
+   the password.
+5. Open a picture, the PDF and the film. Jump to the middle of the film.
+6. While the film plays, click **Block & Disconnect** next to the phone under **Devices**. The film stops as soon as what
+   the phone has already loaded is over. Click **Allow** again.
+7. Click **Edit…** next to the folder and choose **Read and Write**. Add the address in an app for WebDAV on the phone.
+   Upload a photo, rename it and delete it. After each step look into `~/LockTight/Shared` and **Finder Changes**.
+8. On the other Mac, choose **Go → Connect to Server** in Finder and enter the address. Copy a folder there and back, and
+   save a document of TextEdit in it.
+9. Lock the vault while something is being copied. The copy ends with an error, and no half file is in the vault after the
+   next unlock.
+10. Turn on **Announce it in the local network (Bonjour)**. macOS asks once whether LockTight may find devices in the local
+    network.
+11. With Tailscale or NetBird: turn off Wi-Fi on the phone and open the address that the sheet shows for the VPN.
 
 ### Trying it yourself, without Google Drive (about 10 minutes)
 
@@ -284,6 +330,10 @@ a real setup.
      minutes. Copy a file into `~/LockTight`; at the next quarter hour it uploads on its own
      (Overview's version goes up, Finder Changes empties) and Settings → Uploads shows "Last
      automatic upload". Set it back to once a day afterwards.
+   - **Upload after changes**: in **Settings → Uploads**, set **When** to **After changes** and the wait to 2 minutes. Save a
+     file in `~/LockTight`, and save it again a minute later. Finder Changes says when it uploads "if nothing changes until
+     then", and the second save moves that time. Two minutes after it, the file goes up once. Set **When** back to
+     **At set times** afterwards.
    - **Pause and Stop**: upload a file of a few GB. Under the progress bar click **Pause** (it
      says "Paused" once the pieces on their way have arrived), then **Resume**; it continues from
      the same percentage. Upload another one, click **Stop…**, then **Stop**: the vault's version
@@ -384,6 +434,14 @@ goes to the Drive trash at the end.
 
 ```bash
 scripts/live-pause-test.py
+```
+
+The test of uploads after changes runs the app itself, without a window and with a wait of 2 minutes. The settings of your
+own app are not used. It takes about 3 minutes and uploads about 20 MiB with a throwaway vault, which goes to the Drive trash
+at the end. Run it in Terminal, because it saves files in the mounted folder.
+
+```bash
+scripts/live-changes-test.py
 ```
 
 The sleep test needs you to put the Mac to sleep. It starts a slow upload and a slow download, asks you to choose Apple

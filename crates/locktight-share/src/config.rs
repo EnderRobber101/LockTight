@@ -5,7 +5,9 @@
 //! `vaults/<id>/sharing.enc`, encrypted with AES-256-GCM under an HKDF subkey derived from the
 //! vault's master key. Nothing in this file is ever uploaded to Google Drive.
 
-use crate::{AAD_SHARING_CONFIG, DEFAULT_PORT, KDF_LOCAL_SHARING, Result, SHARING_FILE_MAGIC, ShareError};
+use crate::{
+    AAD_SHARING_CONFIG, DEFAULT_PORT, KDF_LOCAL_SHARING, Result, SHARING_FILE_MAGIC, ShareError,
+};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
@@ -16,6 +18,8 @@ use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const CONFIG_VERSION: u16 = 1;
+const MAX_SHARES: usize = 100;
+const MAX_LOGIN: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,7 +65,7 @@ pub enum ShareMode {
     DropBox,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareEntry {
     pub id: String,
     /// URL path segment (`https://<host>:<port>/<slug>/`).
@@ -81,6 +85,18 @@ pub struct ShareEntry {
     pub disabled_reason: Option<String>,
 }
 
+/// Without the password, so that it cannot get into a log.
+impl std::fmt::Debug for ShareEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareEntry")
+            .field("id", &self.id)
+            .field("slug", &self.slug)
+            .field("mode", &self.mode)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for ShareEntry {
     fn drop(&mut self) {
         self.password.zeroize();
@@ -91,7 +107,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTls {
     /// Base64-encoded DER X.509 certificate.
     pub cert_der_b64: String,
@@ -104,6 +120,20 @@ pub struct StoredTls {
     pub sans: Vec<String>,
     /// Unix timestamp (seconds) when generated.
     pub created_at: i64,
+    /// Unix timestamp (seconds) of the last moment it is good for.
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+/// Without the private key.
+impl std::fmt::Debug for StoredTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredTls")
+            .field("fingerprint_sha256", &self.fingerprint_sha256)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for StoredTls {
@@ -185,39 +215,60 @@ impl ShareConfig {
         }
         if self.port < 1024 {
             return Err(ShareError::Invalid(
-                "sharing port must be 1024 or higher (unprivileged port)".into(),
+                "The port has to be a number from 1024 to 65535.".into(),
             ));
         }
         if let Some(m) = self.idle_auto_off_minutes
             && m == 0
         {
             return Err(ShareError::Invalid(
-                "idle auto-off minutes must be at least 1, or None for Never".into(),
+                "The time until sharing is switched off has to be at least a minute.".into(),
             ));
         }
         for rule in self.acl.allowlist.iter().chain(&self.acl.blocklist) {
             crate::acl::parse_ip_or_cidr(rule)?;
         }
+        if self.shares.len() > MAX_SHARES {
+            return Err(ShareError::Invalid(format!(
+                "There can be at most {MAX_SHARES} shares."
+            )));
+        }
         let mut seen_slugs = HashSet::new();
         let mut seen_ids = HashSet::new();
         for s in &self.shares {
             if s.id.trim().is_empty() || !seen_ids.insert(s.id.clone()) {
-                return Err(ShareError::Invalid(format!("duplicate or empty share id '{}'", s.id)));
+                return Err(ShareError::Invalid(format!(
+                    "duplicate or empty share id '{}'",
+                    s.id
+                )));
             }
             let slug = validate_slug(&s.slug)?;
             if !seen_slugs.insert(slug) {
-                return Err(ShareError::Invalid(format!("duplicate share slug '{}'", s.slug)));
+                return Err(ShareError::Invalid(format!(
+                    "Two shares cannot have the same name \"{}\".",
+                    s.slug
+                )));
             }
             validate_root_path(&s.root_path)?;
             if s.username.trim().is_empty() || s.username.contains(':') {
                 return Err(ShareError::Invalid(
-                    "share username must be non-empty and cannot contain ':'".into(),
+                    "A share needs a user name, and there cannot be a colon in it.".into(),
                 ));
             }
-            if s.password.len() < 8 {
+            if s.password.chars().count() < 8 {
                 return Err(ShareError::Invalid(
-                    "share password must be at least 8 characters".into(),
+                    "The password of a share needs at least 8 characters.".into(),
                 ));
+            }
+            // A login goes into one line of a request.
+            if [&s.username, &s.password]
+                .iter()
+                .any(|t| t.len() > MAX_LOGIN || t.chars().any(|c| c.is_control()))
+            {
+                return Err(ShareError::Invalid(format!(
+                    "The user name and the password can have at most {MAX_LOGIN} characters, and \
+                     no line breaks."
+                )));
             }
         }
         Ok(())
@@ -226,7 +277,9 @@ impl ShareConfig {
     /// Look up a share by URL slug (case-insensitive).
     pub fn find_share_by_slug(&self, slug: &str) -> Option<&ShareEntry> {
         let low = slug.to_ascii_lowercase();
-        self.shares.iter().find(|s| s.slug.to_ascii_lowercase() == low)
+        self.shares
+            .iter()
+            .find(|s| s.slug.to_ascii_lowercase() == low)
     }
 
     /// Effective enabled state on vault unlock, applying `lock_behavior`.
@@ -242,7 +295,7 @@ pub fn validate_slug(slug: &str) -> Result<String> {
     let s = slug.trim().to_ascii_lowercase();
     if s.is_empty() || s.len() > 48 {
         return Err(ShareError::Invalid(
-            "share URL name must be 1 to 48 characters".into(),
+            "The name of a share needs 1 to 48 characters.".into(),
         ));
     }
     if !s
@@ -250,7 +303,9 @@ pub fn validate_slug(slug: &str) -> Result<String> {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
     {
         return Err(ShareError::Invalid(
-            "share URL name may contain only letters, digits, '-' and '_'".into(),
+            "The name of a share is a part of its address, so it can only have the letters a to \
+             z, digits, \"-\" and \"_\"."
+                .into(),
         ));
     }
     Ok(s)
@@ -304,9 +359,8 @@ pub fn save_encrypted_config(
     cfg: &ShareConfig,
 ) -> Result<()> {
     cfg.validate()?;
-    let pt = Zeroizing::new(
-        serde_json::to_vec(cfg).map_err(|e| ShareError::Invalid(e.to_string()))?,
-    );
+    let pt =
+        Zeroizing::new(serde_json::to_vec(cfg).map_err(|e| ShareError::Invalid(e.to_string()))?);
     let mut nonce_bytes = [0u8; 12];
     getrandom::fill(&mut nonce_bytes).map_err(|e| ShareError::Crypto(e.to_string()))?;
     let cipher = Aes256Gcm::new(key.into());
@@ -331,19 +385,26 @@ pub fn save_encrypted_config(
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("enc.tmp");
+    // One that was left behind could have other permissions.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(&blob)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -366,9 +427,7 @@ pub fn load_encrypted_config(
     }
     let ver = u16::from_be_bytes([blob[4], blob[5]]);
     if ver != CONFIG_VERSION {
-        return Err(ShareError::Crypto(format!(
-            "sharing.enc uses newer version {ver}; update LockTight"
-        )));
+        return Err(ShareError::Newer(ver));
     }
     let nonce_arr: [u8; 12] = blob[6..18]
         .try_into()

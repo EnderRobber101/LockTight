@@ -35,6 +35,8 @@ fn normalize(p: &str) -> String {
         .collect();
     format!("/{}", parts.join("/"))
 }
+mod shared;
+pub use shared::VaultShare;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -62,6 +64,19 @@ pub fn now() -> (i64, u32) {
 /// has open, and the program would think that somebody else had changed it.
 fn file_now() -> (i64, u32) {
     (now().0, 0)
+}
+
+/// The time for contents that another device sends for a file that had the time `old`. macOS shows
+/// what it has read of a file until the file gets another time. So contents that come twice within
+/// a second get different ones, a second apart.
+fn time_after(old: (i64, u32)) -> (i64, u32) {
+    let now = file_now();
+    // A date that is far ahead was wrong, and does not have to stay.
+    let near = now.0..now.0 + 3600;
+    if near.contains(&old.0) {
+        return (old.0 + 1, 0);
+    }
+    now
 }
 
 fn nfs_err(e: &Error) -> nfsstat3 {
@@ -270,6 +285,8 @@ pub struct State {
     differs: HashMap<u64, (u64, i64)>,
     /// An upload that could not be noted when it ended.
     pub unnoted: Option<Unnoted>,
+    /// What clients of Local Sharing were told about staged files.
+    told: shared::Told,
     /// In a step: what it changes, as it was before.
     before: Option<Before>,
 }
@@ -346,6 +363,18 @@ impl Twin {
     }
 }
 
+/// What is staged, in numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Waiting {
+    /// Items that differ from the vault.
+    pub items: usize,
+    /// Files that stay on this Mac, such as those that macOS makes for itself.
+    pub local: usize,
+    /// The number of the newest change of these items (0: there is none). Every later change has a
+    /// higher one. What macOS does for itself has none.
+    pub last_change: u64,
+}
+
 /// An item whose tags (or other extended attributes) on the mount differ from the vault's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagChange {
@@ -355,7 +384,8 @@ pub struct TagChange {
 }
 
 /// What reading companion files and the catalog's attributes found, so that a status poll or a
-/// folder listing does not read them again.
+/// folder listing does not read them again. A status poll does not count what is staged again
+/// either.
 #[derive(Default)]
 struct TagCache {
     /// The catalog's attributes, loaded on first use.
@@ -364,6 +394,24 @@ struct TagCache {
     rows: HashMap<u64, (u64, Option<Attrs>)>,
     /// The differences, for one state of the overlay.
     changes: Option<(u64, Arc<Vec<TagChange>>)>,
+    waiting: Option<(u64, Waiting)>,
+}
+
+/// How the row of a vault item differs from the vault, apart from its contents and its tags.
+pub struct Differs {
+    /// It has another name, or is in another folder.
+    pub moved: bool,
+    /// Its permissions and its date, if they are others.
+    pub mode: Option<u32>,
+    pub mtime: Option<i64>,
+}
+
+pub fn differs(r: &Row, n: &NodeRow) -> Differs {
+    Differs {
+        moved: Some(r.parent as i64) != n.parent_id || r.name != n.name,
+        mode: (r.mode & 0o7777 != n.mode & 0o7777).then_some(r.mode & 0o7777),
+        mtime: (r.mtime.0 != n.mtime).then_some(r.mtime.0),
+    }
 }
 
 /// The item a `._name` companion file belongs to.
@@ -392,6 +440,7 @@ impl State {
             open_in: HashMap::new(),
             differs: HashMap::new(),
             unnoted: None,
+            told: shared::Told::default(),
             before: None,
         }
     }
@@ -665,6 +714,54 @@ impl State {
         c.rows.retain(|k, _| self.ov.get(*k).is_some());
         c.changes = Some((generation, out.clone()));
         out
+    }
+
+    /// The row of a vault item says nothing that the vault does not say as well: the item was moved
+    /// away and back, for example.
+    fn says_the_same(&self, r: &Row) -> bool {
+        r.is_base()
+            && !r.staged
+            && !r.deleted
+            && (self.cat.node(r.key as i64).ok().flatten())
+                .filter(|n| n.deleted_at.is_none())
+                .map(|n| differs(r, &n))
+                .is_some_and(|d| !d.moved && d.mode.is_none() && d.mtime.is_none())
+    }
+
+    /// What is staged, in numbers.
+    pub fn waiting(&self) -> Waiting {
+        let generation = self.ov.generation();
+        if let Some((g, w)) = self.tags.borrow().waiting
+            && g == generation
+        {
+            return w;
+        }
+        let mut w = Waiting::default();
+        let tags = self.tag_changes();
+        // Items with changed tags that nothing else is said of.
+        let mut tags_only: HashSet<u64> = tags.iter().map(|c| c.key).collect();
+        for r in self.ov.rows() {
+            if !r.deleted && self.local_only(r.key) {
+                match self.described_by(r) {
+                    None => w.local += 1,
+                    // What a companion file says counts if the vault says something else.
+                    Some(x) if tags.binary_search_by_key(&x, |c| c.key).is_ok() => {
+                        w.last_change = w.last_change.max(r.version);
+                    }
+                    Some(_) => {}
+                }
+            } else if (r.is_base() || !r.deleted) && !self.says_the_same(r) {
+                w.items += 1;
+                w.last_change = w.last_change.max(r.version);
+                tags_only.remove(&r.key);
+            }
+        }
+        w.items += tags_only.len();
+        if tags.iter().any(|c| self.ov.cleared().contains(&c.key)) {
+            w.last_change = w.last_change.max(self.ov.cleared_no());
+        }
+        self.tags.borrow_mut().waiting = Some((generation, w));
+        w
     }
 
     /// macOS asks for the companion file of an item that has tags in the vault: make it.
@@ -1061,6 +1158,14 @@ impl State {
         std::iter::successors(Some(dir), up).take(LOOP).count()
     }
 
+    /// Whether item `k` is `key`, or somewhere in that folder.
+    fn is_in(&self, k: u64, key: u64) -> bool {
+        let up = |k: &u64| self.view(*k).and_then(|v| v.parent());
+        std::iter::successors(Some(k), up)
+            .take(LOOP)
+            .any(|k| k == key)
+    }
+
     /// True if `key` or one of its parents has a macOS clutter name (never committed).
     pub fn local_only(&self, key: u64) -> bool {
         let mut k = key;
@@ -1159,6 +1264,7 @@ impl State {
         let mut c = self.tags.borrow_mut();
         c.vault = None;
         c.changes = None;
+        c.waiting = None;
         drop(c);
         if changed_remotely {
             self.epoch = now();
@@ -1757,10 +1863,13 @@ pub struct MountFs {
     refused_at: AtomicI64,
     /// Tests pretend this much is free (`u64::MAX`: ask the disk).
     pretend_free: AtomicU64,
+    /// Milliseconds in which a file must not have changed before a scheduled upload takes it.
+    quiet_ms: AtomicU64,
     /// Which files are open for writing, if anything can say.
     writers: Mutex<Option<Probe>>,
-    /// Held by whoever asks that. Taken before every other lock.
-    asking: Mutex<()>,
+    /// Held by whoever asks that. Taken before every other lock. It has the last answer that was
+    /// asked for another device.
+    asking: Mutex<Option<(Instant, Vec<u64>)>>,
     /// Bringing the offline files up to date: the number of the newest call, and who does it now.
     offline_calls: AtomicU64,
     offline: tokio::sync::Mutex<()>,
@@ -1775,7 +1884,7 @@ impl MountFs {
         MountFs {
             data_dir,
             writers: Mutex::new(None),
-            asking: Mutex::new(()),
+            asking: Mutex::new(None),
             writes: RwLock::new(()),
             st: Mutex::new(st),
             store,
@@ -1794,10 +1903,23 @@ impl MountFs {
             newer: NewerList::default(),
             refused_at: AtomicI64::new(0),
             pretend_free: AtomicU64::new(u64::MAX),
+            quiet_ms: AtomicU64::new(crate::commit::QUIET.as_millis() as u64),
             offline_calls: AtomicU64::new(0),
             offline: tokio::sync::Mutex::new(()),
             offline_problem: Mutex::new(None),
         }
+    }
+
+    /// A file that changed less than this ago may still be being saved.
+    pub fn quiet(&self) -> Duration {
+        Duration::from_millis(self.quiet_ms.load(Ordering::Relaxed))
+    }
+
+    /// For tests, which cannot wait that long.
+    #[doc(hidden)]
+    pub fn pretend_quiet_after(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.quiet_ms.store(ms, Ordering::Relaxed);
     }
 
     /// For tests: act as if this many bytes were free on this Mac.
@@ -3251,19 +3373,31 @@ impl MountFs {
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
         let mut st = self.st.lock().unwrap();
         let dir = st.key(dirid)?;
-        Self::check_dir(&st, dir)?;
-        let name = Self::new_name(&st, dir, dirname)?;
+        let k = self.add_dir(&mut st, dir, dirname, mode)?;
+        let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
+        let a = self.attr(&st, &v);
+        Ok((a.fileid, a))
+    }
+
+    /// A new folder in folder `dir`. Tells its key.
+    fn add_dir(
+        &self,
+        st: &mut State,
+        dir: u64,
+        name: &filename3,
+        mode: u32,
+    ) -> std::result::Result<u64, nfsstat3> {
+        Self::check_dir(st, dir)?;
+        let name = Self::new_name(st, dir, name)?;
         if st.lookup(dir, &name).is_some() {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
-        let r = Self::new_row(&mut st, dir, &name, Kind::Dir, mode).map_err(|e| nfs_err(&e))?;
+        let r = Self::new_row(st, dir, &name, Kind::Dir, mode).map_err(|e| nfs_err(&e))?;
         let k = r.key;
         st.put(r).map_err(|e| nfs_err(&e))?;
         self.store.activity.written(&name);
         st.touch_dir(dir);
-        let v = st.view(k).ok_or(nfsstat3::NFS3ERR_IO)?;
-        let a = self.attr(&st, &v);
-        Ok((a.fileid, a))
+        Ok(k)
     }
 
     pub async fn op_symlink(
@@ -3331,8 +3465,21 @@ impl MountFs {
         let mut st = self.st.lock().unwrap();
         let fd = st.key(from_dirid)?;
         let td = st.key(to_dirid)?;
-        Self::check_dir(&st, td)?;
-        let to_name = Self::new_name(&st, td, to)?;
+        self.move_item(&mut st, fd, from, td, to)
+    }
+
+    /// The item `from` in folder `fd` is `to` in folder `td` from now on, in place of what is
+    /// there. A folder can only take the place of an empty one.
+    fn move_item(
+        &self,
+        st: &mut State,
+        fd: u64,
+        from: &str,
+        td: u64,
+        to: &filename3,
+    ) -> std::result::Result<(), nfsstat3> {
+        Self::check_dir(st, td)?;
+        let to_name = Self::new_name(st, td, to)?;
         let src = st.lookup(fd, from).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         let sv = st.view(src).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         if sv.kind() == Kind::Dir && st.is_within(td, src) {
@@ -3351,7 +3498,7 @@ impl MountFs {
                 (false, true) => return Err(nfsstat3::NFS3ERR_ISDIR),
                 _ => {}
             }
-            gone = Some(Self::giving_way(&st, dst)?);
+            gone = Some(Self::giving_way(st, dst)?);
             kept = self.store.pages.pins().into_iter().collect();
             kept.retain(|(p, k)| st.find_kept(p, k) == Some(dst));
         }
@@ -3364,12 +3511,12 @@ impl MountFs {
         r.name = to_name.clone();
         r.local_only = is_macos_clutter(&to_name);
         // All of it was checked above: from here on it happens as a whole, or not at all.
-        self.change_place(&mut st, gone, Some(r))
+        self.change_place(st, gone, Some(r))
             .map_err(|e| nfs_err(&e))?;
         st.touch_dir(fd);
         st.touch_dir(td);
         if !kept.is_empty() {
-            self.keep_instead(&st, src, kept);
+            self.keep_instead(st, src, kept);
         }
         // It is done. What it may replace is looked at again before every upload.
         if let Err(e) = st.check_conflict(src) {
@@ -3392,6 +3539,11 @@ impl MountFs {
 
     fn discard_from(st: &mut State, path: Option<&str>) -> Result<usize> {
         let below = |at: &str, p: &str| p == "/" || at == p || at.starts_with(&format!("{p}/"));
+        // Where an item is, or where it was in the vault if it is deleted.
+        let place = |st: &State, key: u64| {
+            let in_vault = || (key < OVERLAY_BASE).then(|| st.cat.path_of(key as i64).ok());
+            st.path_of(key).or_else(|| in_vault().flatten())
+        };
         let cleared: Vec<u64> = st
             .ov
             .cleared()
@@ -3399,7 +3551,7 @@ impl MountFs {
             .copied()
             .filter(|k| match path {
                 None => true,
-                Some(p) => st.path_of(*k).is_some_and(|at| below(&at, &normalize(p))),
+                Some(p) => place(st, *k).is_some_and(|at| below(&at, &normalize(p))),
             })
             .collect();
         for k in &cleared {
@@ -3412,14 +3564,7 @@ impl MountFs {
                 let p = if p.is_empty() { "/" } else { p };
                 let mut keys = Vec::new();
                 for r in st.ov.rows() {
-                    let at = st
-                        .path_of(r.key)
-                        .or_else(|| {
-                            r.is_base()
-                                .then(|| st.cat.path_of(r.key as i64).ok())
-                                .flatten()
-                        })
-                        .unwrap_or_default();
+                    let at = place(st, r.key).unwrap_or_default();
                     // The tags of an item go with it.
                     let of = st.described_by(r).and_then(|x| st.path_of(x));
                     if below(&at, p) || of.is_some_and(|at| below(&at, p)) {
@@ -3464,7 +3609,9 @@ impl MountFs {
         // Something else may have come to where an item goes back to.
         st.hold_conflicts()?;
         st.bump_epoch();
-        Ok(keys.len() + cleared.len())
+        // A deleted item whose tags had been removed before is one change.
+        let only_tags = cleared.iter().filter(|k| !keys.contains(k)).count();
+        Ok(keys.len() + only_tags)
     }
 
     /// The person looked at a held item and wants it as it is: what is left of an incomplete

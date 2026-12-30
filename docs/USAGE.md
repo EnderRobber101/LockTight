@@ -77,7 +77,10 @@ and can be re-run safely. Opening a file in Finder times out with an error after
   reclaimable wasted space with **Clean Up…**, and last Full Check).
 - **Finder Changes:** Shows the Pre-Flight Diff of local Finder edits and uploads exactly that.
   **Automatic upload** is enabled by default (daily at 12:00 PM; configurable in **Settings →
-  Uploads** for every 15/30 min, 1–12 hours, or 1–14 days). It waits on metered/Low Data Mode
+  Uploads** for every 15/30 min, 1–12 hours, or 1–14 days). Or choose **When: After changes**: it then uploads
+  when nothing has changed for a set time (2 minutes to 4 hours), and every new change starts that time
+  again. New and changed files send at least 256 MB with each upload, so a longer wait uses less data.
+  Automatic upload waits on metered/Low Data Mode
   networks unless allowed, pauses for review if a batch deletes/replaces more than 50 files
   (configurable), and skips files currently open for writing or truncated. **Pause Automatic
   Uploads** holds automatic uploads and scheduled backups for an hour, until morning, or until
@@ -96,12 +99,15 @@ and can be re-run safely. Opening a file in Finder times out with an error after
 - **Offline Files:** Keeps selected files/folders in the encrypted SSD cache across renames, moves,
   and edits. Offline files do not count toward the SSD cache cap, but LockTight leaves at least
   5 GB free on disk.
+- **Local Sharing:** Opens chosen folders on your phone, your tablet, or another computer in the
+  same network or VPN (see [Local Sharing](#local-sharing) below). Off until you turn it on.
 - **Recently Deleted:** Lists soft-deleted items newest first with **Restore** or **Restore into Top
   Folder**, until removed by Clean Up.
 
 #### Health
 - **Check & Repair:** Full Check (with data-use notice, pause, and resume) and Reed–Solomon parity
-  repair.
+  repair. If a repair finds more damage on the way, it leaves that group as it is and lists it. Preview the
+  repair again: it then includes what was found.
 - **Clean Up:** Purges deleted files (`gc` — all, or older than 7/30 days), optionally repacks
   fragmented/unprotected blobs (`defrag`), and clears stray/leftover vault files in `My
   Drive/LockTight` without touching non-LockTight files.
@@ -119,7 +125,7 @@ and can be re-run safely. Opening a file in Finder times out with an error after
 #### Internet Speed & Settings
 - **Internet Speed:** **Slow Internet** (2 downloads / 1 upload, no read-ahead), **Normal** (4 / 2,
   up to 64 MB read-ahead), and **Fast** (16 / 8, up to 256 MB read-ahead).
-- **Settings:** Auto-lock timer, open at login, automatic upload schedule, Touch ID, internet speed,
+- **Settings:** Auto-lock timer, open at login, automatic upload (at set times or after changes), Touch ID, internet speed,
   SSD and RAM cache caps, and a local **Save Problem Report…** (stripped of file, vault, and
   account names).
 
@@ -131,6 +137,99 @@ and can be re-run safely. Opening a file in Finder times out with an error after
   `locktight` access to the `app.locktight.LockTight` Keychain item — click **Always Allow**.
 - **Touch ID:** Requires at least one enrolled fingerprint in **System Settings → Touch ID &
   Password**.
+- **Firewall and Local Network:** Only for Local Sharing. If the firewall of macOS is on, macOS can
+  ask whether LockTight may accept incoming connections. It asks for the Local Network permission
+  only if you turn on Bonjour.
+
+---
+
+## Local Sharing
+
+Open folders of the vault on a phone, a tablet, or another computer. The device has to be in the
+same network as this Mac, or in the same VPN (Tailscale, NetBird). Sharing works only while the vault
+is unlocked, and nothing goes through Google for it. The connection is always encrypted (WebDAV over
+HTTPS, TLS 1.3).
+
+### Share a folder
+
+1. Open **Local Sharing** in the main window and click **Share a Folder…**.
+2. Choose the folder. The whole vault works too, but then devices see every file.
+3. Choose what devices can do:
+   - **Read Only:** open and copy the files.
+   - **Read and Write:** also add, change, move, and delete files. The changes wait under **Finder
+     Changes** like your own, until they are uploaded.
+   - **Drop-Box:** only put new files in. Devices cannot see what is in the folder, and cannot replace
+     anything.
+4. Keep the suggested name, user name, and password, or type your own. Every folder has its own
+   login. Do not use the passphrase of your vault here.
+5. Click **Share Folder**, then turn on the switch at the top of the page.
+
+### Connect a device
+
+**Connect a Device…** next to a folder shows its address, the login, a QR code of the address, and
+the steps for each kind of device:
+
+| Device | What to use |
+|---|---|
+| iPhone, iPad | Scan the code with the camera and open it in Safari, to view and download files. To add files, use an app for WebDAV |
+| Mac | Finder: **Go → Connect to Server** (`⌘K`). For a Drop-Box, use an app such as Cyberduck, because Finder cannot use one |
+| Windows | WinSCP or Cyberduck. The Explorer does not accept a certificate that a Mac made itself |
+| Android, Linux | A file manager or an app that knows WebDAV, or a browser for reading |
+
+The first time, two things happen:
+
+- **The device warns about the certificate.** This Mac made it itself, so no authority has signed it.
+  Compare the fingerprint with the one under **Address and security**. If it is the same, nobody is in
+  between, and you can accept it.
+- **The device is turned away.** It then shows up under **Devices**. Click **Allow** there, and try
+  again on the device. To let in all devices of your home network at once, use **Allow All Devices
+  in…** under **Who may connect**.
+
+### When sharing ends
+
+- Locking the vault, quitting LockTight, and sleep end every connection at once. **Turn Off** in the
+  menu bar does the same.
+- After the next unlock, sharing is off. To change that, choose **Share Again After Unlocking**.
+- **When no device uses it** can turn sharing off after 30 minutes, 1 hour, or 4 hours.
+- A copy or a film on another device counts as use of the vault, so the automatic lock waits for it.
+- **Keep this Mac awake while sharing is on** needs a vault that never locks by itself.
+- If you move, rename, or delete a shared folder, only that folder stops being shared, and the page
+  says why.
+
+### Good to know
+
+- **Address:** The port is 8443, and 8444 for a second vault. You can change it under **Address and
+  security**. Every device then needs the new address.
+- **A new address of this Mac:** If the router gives this Mac another address, sharing goes on with it.
+  The page offers **Update Certificate…**, because the certificate does not name the new address yet.
+  Each device then asks about the certificate once more.
+- **Passwords:** They never change on their own. **Edit…** shows them again. After 5 wrong tries a device
+  has to wait 5 minutes.
+- **Reading only:** If another Mac writes to this vault, or the recovery words are not confirmed yet,
+  devices can only read, and a Drop-Box is off.
+- **Files in use:** A file that a program on this Mac is writing cannot be replaced or deleted from
+  another device at that moment.
+- **Changes from other devices** show up in Finder on this Mac within 2 seconds.
+- **On another Mac:** Finder tags that are set there are not kept. macOS can also lose a change to a part
+  of a file on a WebDAV server, without an error. Saving whole files and copying are fine. For databases
+  and disk images, work on a copy.
+- **Large files:** If a file is too big for the disk of this Mac, Finder and `cp` on another Mac may not
+  say so. Look whether it arrived.
+- **Terminal:** The `curl` of macOS cannot connect, because it has no TLS 1.3.
+- **Settings:** Folders, passwords, and allowed devices are encrypted in `sharing.enc` on this Mac. They
+  are never uploaded, so another Mac with the same vault has its own.
+
+### If a device cannot connect
+
+1. Check that it is in the same network. Guest networks often keep devices apart from each other.
+2. Look under **Devices**. If it is there, click **Allow** and try again.
+3. If it is not there, look at **System Settings → Network → Firewall**. The firewall can keep LockTight
+   from accepting connections. After an update of LockTight, macOS can ask about this again.
+4. On an iPhone or iPad, an app needs the permission **Settings → Privacy & Security → Local Network**.
+5. Look at the page **Local Sharing**. It says if the port is used by another program, or if this Mac is
+   not in a network.
+
+The design, the security rules, and what was tested are in [LOCAL_SHARING.md](LOCAL_SHARING.md).
 
 ---
 
@@ -279,5 +378,7 @@ from Time Machine):
 - `cache/`: encrypted SSD page cache.
 - `stage/`: uncommitted Finder changes (stored unencrypted on disk until uploaded, relying on macOS
   FileVault).
+- `sharing.enc`: settings of Local Sharing for this Mac (folders, passwords, allowed devices, and the
+  certificate), encrypted with the vault's key. Never uploaded.
 - `app/`: Secure Enclave sealed handle for Touch ID quick unlock.
 - Google Drive OAuth refresh token: stored in the macOS Keychain.
