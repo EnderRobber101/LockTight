@@ -114,6 +114,9 @@ pub struct Change {
     pub prevent_idle_sleep: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_bonjour: Option<bool>,
+    /// Also let in programs that have TLS 1.2 and nothing newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_tls12: Option<bool>,
     /// None in the list: all local and private networks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_interfaces: Option<Vec<String>>,
@@ -168,6 +171,7 @@ pub struct SharingState {
     /// macOS does not let it announce itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bonjour_problem: Option<String>,
+    pub allow_tls12: bool,
     pub bind_interfaces: Vec<String>,
     pub acl_mode: AclMode,
     pub allowlist: Vec<String>,
@@ -829,6 +833,7 @@ impl Sharing {
                 }
                 s.prevent_idle_sleep = c.prevent_idle_sleep.unwrap_or(s.prevent_idle_sleep);
                 s.advertise_bonjour = c.advertise_bonjour.unwrap_or(s.advertise_bonjour);
+                s.allow_tls12 = c.allow_tls12.unwrap_or(s.allow_tls12);
                 s.bind_interfaces = c.bind_interfaces.unwrap_or(s.bind_interfaces.clone());
                 s.acl.mode = c.acl_mode.unwrap_or(s.acl.mode);
             }
@@ -1025,6 +1030,7 @@ impl Sharing {
             prevent_idle_sleep: s.prevent_idle_sleep,
             advertise_bonjour: s.advertise_bonjour,
             bonjour_problem: self.announcer.problem(),
+            allow_tls12: s.allow_tls12,
             bind_interfaces: s.bind_interfaces.clone(),
             acl_mode: s.acl.mode,
             allowlist: s.acl.allowlist.clone(),

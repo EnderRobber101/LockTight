@@ -16,6 +16,11 @@ final class SharingModel {
     var problem: String?
     /// What macOS calls the connections of this Mac.
     var names: [String: String] = [:]
+    /// The firewall of macOS turns away every other device.
+    var firewallBlocks = false
+    @ObservationIgnored fileprivate var firewallAsked = Date.distantPast
+    /// What the self-test lets the firewall say. The real one belongs to the person who works on this Mac.
+    @ObservationIgnored var pretendFirewall: Bool?
     /// Goes up with every change. An answer from before a change is not shown after it.
     @ObservationIgnored fileprivate var changes = 0
 
@@ -35,6 +40,8 @@ final class SharingModel {
         devices = ShareDevices()
         query = DeviceQuery()
         problem = nil
+        firewallBlocks = false
+        firewallAsked = .distantPast
     }
 
     /// Devices that were turned away because nobody has allowed them.
@@ -73,9 +80,26 @@ extension AppModel {
             guard before == sharing.changes else { return }
             sharing.take(new)
             if sharing.devices != devices { sharing.devices = devices }
+            await askFirewall()
         } catch {
             if before == sharing.changes, sharing.state == nil { sharing.problem = error.localizedDescription }
         }
+    }
+
+    /// Other devices reach the helper, so the firewall is asked about that program. A connection that it
+    /// stops never gets to LockTight, so nothing else on the page can tell the person about it.
+    private func askFirewall() async {
+        func show(_ blocks: Bool) {
+            if sharing.firewallBlocks != blocks { sharing.firewallBlocks = blocks }
+        }
+        if let p = sharing.pretendFirewall { return show(p && sharing.state?.on == true) }
+        guard let helper = cli?.binary, sharing.state?.reachesOthers == true else {
+            sharing.firewallAsked = .distantPast
+            return show(false)
+        }
+        guard Date().timeIntervalSince(sharing.firewallAsked) > 5 else { return }
+        sharing.firewallAsked = Date()
+        show(await Firewall.blocks(helper) == true)
     }
 
     func showDevices(_ q: DeviceQuery) async {

@@ -403,6 +403,7 @@ enum Snapshot {
             ShareDevice(ip: "192.168.1.44", attemptCount: 3, lastSeen: now - 130, lastOutcome: .notAllowed, allowed: false),
             ShareDevice(ip: "100.70.12.9", network: .vpn, attemptCount: 5, lastSeen: now - 900, lastOutcome: .wrongLogin, allowed: true),
             ShareDevice(ip: "fe80::1c2d:3e4f:5a6b:7c8d", network: .ipv6Local, attemptCount: 1, lastSeen: now - 4000, lastOutcome: .noTls, allowed: true),
+            ShareDevice(ip: "192.168.1.52", attemptCount: 2, lastSeen: now - 4200, lastOutcome: .oldTls, allowed: true),
             ShareDevice(ip: "192.168.1.77", attemptCount: 212, lastSeen: now - 8000, lastOutcome: .blocked, allowed: false, blocked: true),
         ]
         let sum = SharingSummary(on: true, shares: 2, clients: 1, waiting: 1)
@@ -422,6 +423,17 @@ enum Snapshot {
         render(ConnectSheet(share: work, password: "sample", device: .mac).environment(busy), "sharing-connect-mac", dir)
         render(ConnectSheet(share: inbox, password: "sample", device: .mac).environment(busy), "sharing-connect-mac-upload", dir)
         render(ConnectSheet(share: photos, password: "sample").environment(model(on, [], sum)), "sharing-connect-wait", dir)
+        render(ConnectSheet(share: work, password: "sample", device: .linux).environment(busy), "sharing-connect-linux", dir)
+        render(OlderEncryptionInfo(), "sharing-older-info", dir)
+        render(OlderEncryptionInfo().background(Color(nsColor: .windowBackgroundColor)), "sharing-older-info-dark", dir, dark: true)
+        var older = on
+        older.allowTls12 = true
+        render(ConnectSheet(share: work, password: "sample", device: .mac).environment(model(older, devices, sum)), "sharing-connect-finder", dir)
+        render(ConnectSheet(share: inbox, password: "sample", device: .mac).environment(model(older, devices, sum)), "sharing-connect-finder-upload", dir)
+        let walled = model(on, [], sum)
+        walled.sharing.firewallBlocks = true
+        render(MainWindow().environment(walled).frame(width: 900, height: 620), "window-sharing-firewall", dir)
+        render(ConnectSheet(share: photos, password: "sample").environment(walled), "sharing-connect-firewall", dir)
 
         // Off by itself, chosen connections, a new address, and another Mac is the writer.
         var off = on
@@ -434,6 +446,7 @@ enum Snapshot {
         off.advertiseBonjour = true
         off.bonjourProblem = "macOS does not let LockTight announce itself. Allow it in System Settings, under Privacy & Security, Local Network."
         off.certificate?.missing = ["192.168.1.20"]
+        off.allowTls12 = nil // From an earlier helper.
         let limited = model(off, [], SharingSummary(on: false, shares: 2, notice: true))
         limited.status?.thisMacWrites = false
         limited.settings.autoLockMinutes = nil

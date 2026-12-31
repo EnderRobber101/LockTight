@@ -204,7 +204,8 @@ struct ConnectSheet: View {
         case phone = "iPhone, iPad"
         case mac = "Mac"
         case windows = "Windows"
-        case other = "Android, Linux"
+        case linux = "Linux"
+        case other = "Android"
         var id: String { rawValue }
     }
 
@@ -226,6 +227,10 @@ struct ConnectSheet: View {
     private var state: SharingState? { model.sharing.state }
     private var ways: [ShareWay] { state?.ways(to: share) ?? [] }
     private var way: ShareWay? { ways.first { $0.url == chosen } ?? ways.first { !$0.isName } ?? ways.first }
+    /// The file managers of Linux take the address as a whole. Most other programs do not.
+    private var asksForParts: Bool { device != .linux }
+    /// The same address, as the programs of that system want to have it.
+    private func address(_ w: ShareWay) -> String { device == .linux ? w.davs : w.url }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -260,6 +265,11 @@ struct ConnectSheet: View {
                 }
             }
             waiting
+            if state?.on == true, state?.allowTls12 == false, let d = model.sharing.devices.items.first(where: { $0.standing == .oldTls }) {
+                Label("\(d.ip) could not connect, because the program there does not have TLS 1.3. You can allow TLS 1.2 on the page Local Sharing, under Address and security.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Tint.peach.base).fixedSize(horizontal: false, vertical: true)
+            }
             if let f = failed {
                 Label(f, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tint.rose.base)
                     .fixedSize(horizontal: false, vertical: true)
@@ -291,12 +301,18 @@ struct ConnectSheet: View {
             InfoRow(label: "Address") {
                 if let way {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(way.url).font(.callout.monospaced()).textSelection(.enabled)
+                        Text(address(way)).font(.callout.monospaced()).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
-                        CopyButton(text: way.url, label: "Copy Address")
+                        CopyButton(text: address(way), label: "Copy Address")
                     }
                 } else {
                     Text("This Mac is not in a network now.").foregroundStyle(Tint.peach.base)
+                }
+            }
+            if let way, asksForParts {
+                InfoRow(label: "Or in parts") {
+                    Text(verbatim: "Server \(way.host), port \(way.port), path \(way.path)").font(.callout.monospaced())
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
             }
             InfoRow(label: "User name") {
@@ -346,7 +362,9 @@ struct ConnectSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(all.isEmpty ? "A new device is turned away the first time. It then shows up here, and you can allow it." : "These devices were turned away, because you have not allowed them yet:")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if all.isEmpty {
+                if model.sharing.firewallBlocks {
+                    FirewallNotice()
+                } else if all.isEmpty {
                     Text("If it does not show up, check that it is in the same network. The firewall of this Mac can also keep it out: look in System Settings, under Network > Firewall.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -378,7 +396,6 @@ struct ConnectSheet: View {
     }
 
     private var steps: [String] {
-        let app = share.mode == .readOnly ? "To use the files in other apps" : "To add files"
         switch device {
         case .phone where share.mode == .dropBox:
             return ["Open an app for WebDAV and add a server with this address. The code has the address, too.",
@@ -388,20 +405,29 @@ struct ConnectSheet: View {
             return ["Scan the code with the camera, and open the address in Safari.",
                     "Safari warns, because this Mac made its certificate itself. Choose Show Details, and then \"visit this website\".",
                     "Enter the user name and the password. You can open and download the files there.",
-                    "\(app), add the same address as a server in an app for WebDAV."]
-        case .mac where share.mode == .dropBox:
-            return ["Finder can only read a folder like this one, so it cannot put files into it. Use a program for WebDAV, such as Cyberduck, and add a server with this address.",
-                    "The program warns that it does not know the certificate. Compare the fingerprint if you see one, and accept it.",
-                    "Enter the user name and the password. You can upload files there. The folder always looks empty."]
-        case .mac:
+                    "Other apps can use the folder too, such as Infuse for films" + (share.mode == .readWrite ? ", or an app for WebDAV that adds files" : "")
+                        + ". Add a server with the same address there. The protocol is WebDAV with HTTPS."]
+        case .mac where state?.allowTls12 == true && share.mode != .dropBox:
             return ["In Finder choose Go > Connect to Server, and enter the address.",
                     "macOS warns that it does not know the certificate. Choose Show Certificate, compare the fingerprint, and continue.",
                     "Enter the user name and the password. The folder opens like a disk."]
+        case .mac:
+            // docs/LOCAL_SHARING.md, section 10: macOS's own WebDAV client has no TLS 1.3.
+            let finder = share.mode == .dropBox ? "Finder cannot put files into a folder that it cannot read."
+                : "Finder can open the folder only if you allow older encryption (TLS 1.2) on the page Local Sharing, under Address and security."
+            return ["Use a program for WebDAV, such as Cyberduck, and add a server with this address. \(finder)",
+                    "The program warns that it does not know the certificate. Compare the fingerprint if you see one, and accept it.",
+                    "Enter the user name and the password." + (share.mode == .dropBox ? " You can upload files there. The folder always looks empty."
+                        : " If you only want to view and download files, you can open the address in Safari instead.")]
         case .windows:
             return ["Use a program for WebDAV, such as WinSCP or Cyberduck. The Explorer of Windows does not accept a certificate that a Mac made itself.",
                     "Add a server with this address. The protocol is WebDAV with TLS (HTTPS).",
                     "The program warns that it does not know the certificate. Compare the fingerprint if you see one, and accept it.",
                     "Enter the user name and the password." + (share.mode == .dropBox ? " You can upload files there. The folder always looks empty." : "")]
+        case .linux:
+            return ["In Files (GNOME) open Network, or Other Locations in older versions, and enter this address. Dolphin (KDE) needs webdavs:// in the place of davs://.",
+                    "The program warns that it does not know the certificate. Compare the fingerprint if you see one, and continue.",
+                    "Enter the user name and the password." + (share.mode == .dropBox ? " You can put files there. The folder always looks empty." : " The folder opens like a disk.")]
         case .other:
             return ["Add a server with this address in a file manager that knows WebDAV. The protocol is WebDAV with TLS (HTTPS).",
                     "Compare the fingerprint if you see one, accept the certificate, and enter the user name and the password.",

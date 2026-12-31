@@ -15,6 +15,8 @@ final class AppSettings {
     var askedAboutLogin: Bool { didSet { d.set(askedAboutLogin, forKey: "askedAboutLogin") } }
     /// The person wants no notifications.
     var askedAboutNotifications: Bool { didSet { d.set(askedAboutNotifications, forKey: "askedAboutNotifications") } }
+    /// The person knows what older encryption means for sharing, and does not want to read it again.
+    var tls12NoteHidden: Bool { didSet { d.set(tls12NoteHidden, forKey: "tls12NoteHidden") } }
     var onSleep: SleepLock { didSet { d.set(onSleep.rawValue, forKey: "onSleep") } }
     var internetMode: InternetMode { didSet { d.set(internetMode.rawValue, forKey: "internetMode") } }
     var ssdCache: UInt64 { didSet { d.set(Double(ssdCache), forKey: "ssdCache") } }
@@ -98,6 +100,7 @@ final class AppSettings {
         autoLockNotice = d.bool(forKey: "autoLockNotice")
         askedAboutLogin = d.bool(forKey: "askedAboutLogin")
         askedAboutNotifications = d.bool(forKey: "askedAboutNotifications")
+        tls12NoteHidden = d.bool(forKey: "tls12NoteHidden")
         // `lockOnSleep` is the setting before there were three choices.
         onSleep = SleepLock(rawValue: d.string(forKey: "onSleep") ?? "")
             ?? (d.bool(forKey: "lockOnSleep") ? .afterJob : .never)

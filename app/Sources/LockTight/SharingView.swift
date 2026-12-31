@@ -91,6 +91,19 @@ private struct UnreadableSharingCard: View {
     }
 }
 
+/// macOS's firewall turns every device away. Only the person can change that.
+struct FirewallNotice: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "hand.raised.fill").foregroundStyle(Tint.rose.base)
+            Text("The firewall of this Mac turns every other device away. Under Firewall > Options, turn off \"Block all incoming connections\", and set locktight to \"Allow incoming connections\".")
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button("Open Firewall…") { NSWorkspace.shared.open(Firewall.settings) }
+        }
+    }
+}
+
 /// What the person should know before anything else on this page.
 private struct SharingNotices: View {
     @Environment(AppModel.self) private var model
@@ -110,6 +123,10 @@ private struct SharingNotices: View {
                     ? "No device can connect now. The reason is under Address and Security."
                     : "This Mac is not in a network now, so no device can reach it. Sharing works again as soon as there is a connection.",
                    "wifi.exclamationmark", .peach)
+        }
+        if model.sharing.firewallBlocks {
+            FirewallNotice().padding(12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Tint.rose.soft))
         }
         if limited, state.shares.contains(where: { $0.mode != .readOnly }) {
             notice(model.status?.readOnly == true
@@ -326,6 +343,12 @@ struct DeviceRow: View {
                     Text(device.ip).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     Text(about).font(.caption).foregroundStyle(.secondary)
                         .help("Last seen \(Self.exact(device.lastSeen))")
+                    if device.standing == .oldTls {
+                        Text(model.sharing.state?.allowTls12 == true
+                            ? "TLS 1.2 is allowed now, so try again there. A program with an even older encryption cannot connect."
+                            : "The program there does not have TLS 1.3. You can allow TLS 1.2 under Address and security.")
+                            .font(.caption).foregroundStyle(Tint.peach.base).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 8)
                 Pill(text: badge.0, tint: badge.1)
@@ -349,6 +372,7 @@ struct DeviceRow: View {
         case .waiting: return ("Not allowed yet", .butter)
         case .blocked: return ("Blocked", .rose)
         case .wrongLogin: return ("Wrong password", .peach)
+        case .oldTls: return ("Older encryption", .peach)
         case .trouble: return ("No connection", .peach)
         }
     }
@@ -529,6 +553,7 @@ private struct SharingAddressCard: View {
                 .help("A number from 1024 to 65535. It is a part of every address.")
                 Divider()
                 if let c = state.certificate { certificate(c) }
+                OlderEncryptionSwitch(isOn: state.allowTls12)
                 Toggle(isOn: Binding(
                     get: { state.advertiseBonjour },
                     set: { on in set(SharingChange(advertiseBonjour: on)) }
@@ -636,6 +661,80 @@ private struct SharingAddressCard: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .modifier(NewCertificateDialog(shown: $renewing))
+    }
+}
+
+/// Lets in programs that do not have TLS 1.3 (docs/LOCAL_SHARING.md, section 10).
+private struct OlderEncryptionSwitch: View {
+    @Environment(AppModel.self) private var model
+    /// Nil: an earlier version opened this vault, and it cannot do this.
+    let isOn: Bool?
+    @State private var asking = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Toggle("Allow older encryption (TLS 1.2)", isOn: Binding(
+                    get: { isOn == true },
+                    set: { on in
+                        if on, !model.settings.tls12NoteHidden { asking = true } else { set(on) }
+                    }
+                ))
+                .disabled(isOn == nil)
+                InfoButton(label: "About older encryption") { OlderEncryptionInfo() }
+            }
+            Text(isOn == nil
+                ? "An earlier version of LockTight has opened this vault. Lock it and unlock it again to use this."
+                : "Only for programs that cannot connect without it, such as Finder on a Mac. All others keep the newer encryption.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 19)
+        }
+        .confirmationDialog("Allow older encryption (TLS 1.2)?", isPresented: $asking) {
+            Button("Allow TLS 1.2") { set(true) }
+        } message: {
+            Text("\(OlderEncryptionInfo.issue)\n\nThis is only about programs without TLS 1.3, such as Finder on a Mac. All others keep the newer encryption.")
+        }
+        // macOS remembers this only together with the other button. Cancel changes nothing.
+        .dialogSuppressionToggle("Don't show again", isSuppressed: Bindable(model.settings).tls12NoteHidden)
+    }
+
+    private func set(_ on: Bool) { Task { await model.askSharing(.set(SharingChange(allowTls12: on))) } }
+}
+
+/// What the (i) beside the switch says.
+struct OlderEncryptionInfo: View {
+    static let issue = "TLS 1.2 is still regarded as safe today, but it does not protect against quantum computers. Somebody who records a connection now could read it later with one."
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Older encryption (TLS 1.2)").font(.headline)
+            Text("Shared folders use TLS 1.3. A program that only has TLS 1.2 cannot connect. With this switch it can.")
+            part("The issue", [Self.issue + " TLS 1.3 can protect against that, if the program supports it.",
+                               "The name and the addresses of this Mac can be read on the way, too."])
+            part("Turn it on for", [
+                "Finder on a Mac, with Go > Connect to Server. macOS 27.3 still needs it.",
+                "VLC 3 on a Mac.",
+                "Some apps on older devices, such as a TV with Android 9 or earlier.",
+            ])
+            part("Leave it off for", ["Infuse, Safari, the Files app of GNOME (Linux), rclone, Cyberduck and WinSCP. They have TLS 1.3."])
+            Text("When you turn it off, connections with TLS 1.2 end at once.").foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 330, alignment: .leading)
+        .padding(16)
+    }
+
+    private func part(_ title: String, _ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).fontWeight(.semibold)
+            ForEach(lines, id: \.self) { l in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if lines.count > 2 { Text(verbatim: "•").foregroundStyle(.secondary).accessibilityHidden(true) }
+                    Text(l)
+                }
+            }
+        }
     }
 }
 

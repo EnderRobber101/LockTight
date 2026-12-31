@@ -1,5 +1,5 @@
 #!/bin/bash
-# Use the app as a person would: the real windows (off the screen), with every button, field and
+# Use the app as a person would: the real windows (nobody can see them), with every button, field and
 # dialog pressed or filled in by what it says. Throwaway vaults and backups in a temporary folder.
 # Needs no permission, touches no Google account, and shows nothing on the screen.
 #

@@ -138,8 +138,9 @@ and can be re-run safely. Opening a file in Finder times out with an error after
 - **Touch ID:** Requires at least one enrolled fingerprint in **System Settings → Touch ID &
   Password**.
 - **Firewall and Local Network:** Only for Local Sharing. If the firewall of macOS is on, macOS can
-  ask whether LockTight may accept incoming connections. It asks for the Local Network permission
-  only if you turn on Bonjour.
+  ask whether LockTight may accept incoming connections. If it keeps LockTight from accepting them,
+  the page **Local Sharing** says so. macOS asks for the Local Network permission only if you turn on
+  Bonjour.
 
 ---
 
@@ -148,7 +149,7 @@ and can be re-run safely. Opening a file in Finder times out with an error after
 Open folders of the vault on a phone, a tablet, or another computer. The device has to be in the
 same network as this Mac, or in the same VPN (Tailscale, NetBird). Sharing works only while the vault
 is unlocked, and nothing goes through Google for it. The connection is always encrypted (WebDAV over
-HTTPS, TLS 1.3).
+HTTPS, with TLS 1.3 unless you allow [older encryption](#finder-and-other-programs-with-older-encryption)).
 
 ### Share a folder
 
@@ -171,10 +172,14 @@ the steps for each kind of device:
 
 | Device | What to use |
 |---|---|
-| iPhone, iPad | Scan the code with the camera and open it in Safari, to view and download files. To add files, use an app for WebDAV |
-| Mac | Finder: **Go → Connect to Server** (`⌘K`). For a Drop-Box, use an app such as Cyberduck, because Finder cannot use one |
+| iPhone, iPad | Scan the code with the camera and open it in Safari, to view and download files. To play films, use an app such as Infuse. To add files, use an app for WebDAV |
+| Mac | An app for WebDAV, such as Cyberduck, or Safari to view and download files. Finder can connect only after you have allowed older encryption on this Mac (see below) |
 | Windows | WinSCP or Cyberduck. The Explorer does not accept a certificate that a Mac made itself |
-| Android, Linux | A file manager or an app that knows WebDAV, or a browser for reading |
+| Linux | GNOME Files: **Network** (**Other Locations** in older versions), with an address that begins with `davs://`. Dolphin of KDE needs `webdavs://` |
+| Android | A file manager or an app that knows WebDAV, or a browser for reading |
+
+Many apps ask for the parts of the address. The sheet shows them too: server, port, and path. The
+protocol is WebDAV with HTTPS.
 
 The first time, two things happen:
 
@@ -184,6 +189,31 @@ The first time, two things happen:
 - **The device is turned away.** It then shows up under **Devices**. Click **Allow** there, and try
   again on the device. To let in all devices of your home network at once, use **Allow All Devices
   in…** under **Who may connect**.
+
+### Finder and other programs with older encryption
+
+Shared folders use TLS 1.3. Some programs only have the older TLS 1.2, and LockTight turns them away at
+first:
+
+- Finder on a Mac, with **Go → Connect to Server…** (macOS 27.3 still needs TLS 1.2)
+- VLC 3 on a Mac
+- some apps on older devices, such as a TV with Android 9 or earlier
+
+Under **Devices** they are marked **Older encryption**. To let them in, turn on **Allow older encryption
+(TLS 1.2)** under **Address and security**.
+
+**The issue with it:** TLS 1.2 is still regarded as safe today, but it does not protect against quantum
+computers. Somebody who records a connection now could read it later with one: the files that were opened,
+and the login of the folder. So turn it on only if you need it, and only in a network that you trust.
+
+- LockTight says this before it allows TLS 1.2. If you choose **Don't show again** there, it does not ask the
+  next time. This counts only together with **Allow TLS 1.2**, and **Cancel** changes nothing.
+- The **(i)** next to the switch always shows the issue and the examples. Rest the mouse on it, or click it.
+- Infuse, Safari, GNOME Files, rclone, Cyberduck, and WinSCP have TLS 1.3 and do not need the switch. They keep
+  using TLS 1.3 when it is on. TLS 1.3 can protect against quantum computers if the program supports it.
+  In a test GNOME Files did, and Infuse 8.5 did not.
+- When you turn the switch off, connections with TLS 1.2 end at once.
+- Finder cannot use a Drop-Box, because it does not put files into a folder that it cannot read.
 
 ### When sharing ends
 
@@ -215,16 +245,17 @@ The first time, two things happen:
   and disk images, work on a copy.
 - **Large files:** If a file is too big for the disk of this Mac, Finder and `cp` on another Mac may not
   say so. Look whether it arrived.
-- **Terminal:** The `curl` of macOS cannot connect, because it has no TLS 1.3.
 - **Settings:** Folders, passwords, and allowed devices are encrypted in `sharing.enc` on this Mac. They
   are never uploaded, so another Mac with the same vault has its own.
 
 ### If a device cannot connect
 
 1. Check that it is in the same network. Guest networks often keep devices apart from each other.
-2. Look under **Devices**. If it is there, click **Allow** and try again.
-3. If it is not there, look at **System Settings → Network → Firewall**. The firewall can keep LockTight
-   from accepting connections. After an update of LockTight, macOS can ask about this again.
+2. Look under **Devices**. If it is there, click **Allow** and try again. If it says **Older encryption**, use
+   another program or [allow TLS 1.2](#finder-and-other-programs-with-older-encryption).
+3. If it is not there, the firewall of this Mac may keep it out. The page says so if it does, and
+   **Open Firewall…** takes you to **System Settings → Network → Firewall → Options**. Set `locktight` to
+   **Allow incoming connections** there. After an update of LockTight, macOS can ask about this again.
 4. On an iPhone or iPad, an app needs the permission **Settings → Privacy & Security → Local Network**.
 5. Look at the page **Local Sharing**. It says if the port is used by another program, or if this Mac is
    not in a network.

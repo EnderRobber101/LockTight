@@ -71,6 +71,7 @@ extension SelfTest {
         let model = AppModel(settings: AppSettings(defaults: defaults))
         model.settings.autoUploadEnabled = false
         Hands.answerFileDialogs()
+        Hands.hideWindows()
         let t = URL(fileURLWithPath: dir).resolvingSymlinksInPath()
         do {
             switch name {
@@ -96,6 +97,7 @@ extension SelfTest {
             if !(error is Stop) { check(false, "\(error)") }
         }
         await model.lockNow()
+        check(!Hands.seen, "nobody could see a window of this test")
         return failures == 0
     }
 
@@ -131,6 +133,8 @@ extension SelfTest {
     static func updateStory(_ model: AppModel, _ t: URL, _ passphrase: String) async throws {
         struct Sees: Decodable {
             var vaults: [String], edits: [String], deleted: String, offline: String, id: String, count: Int
+            /// The folder that the earlier version shared, if it could do that.
+            var share: String?
         }
         let main = mainWindow(model)
         let said = ProcessInfo.processInfo.environment["LOCKTIGHT_GUITEST_SEES"] ?? ""
@@ -147,7 +151,8 @@ extension SelfTest {
         let unread = [reads(MountStatus.self, "status"), reads(PlanReply.self, "changes"), reads(PinsReply.self, "pins"),
                       reads(StorageReply.self, "storage"), reads(DeletedReply.self, "deleted"), reads(InspectReply.self, "inspect"),
                       reads(ParityReply.self, "parity"), reads(CheckPlanReply.self, "check_plan"),
-                      reads(RepairPlanReply.self, "repair_plan"), reads(ResumePlanReply.self, "resume_plan")].compactMap { $0 }
+                      reads(RepairPlanReply.self, "repair_plan"), reads(ResumePlanReply.self, "resume_plan"),
+                      sees.share.flatMap { _ in reads(SharingState.self, "sharing") }].compactMap { $0 }
         try step(main, "it reads what the earlier helper says\(unread.isEmpty ? "" : ": not \(unread)")", unread.isEmpty)
 
         model.settings.selectedVault = sees.id
@@ -164,7 +169,8 @@ extension SelfTest {
         try await open(main, "Recently Deleted")
         try await see(main, sees.deleted)
         try await open(main, "Local Sharing")
-        try await see(main, "No folder is shared yet")
+        try await see(main, sees.share ?? "No folder is shared yet")
+        try step(main, "sharing is off, and so is older encryption", model.sharing.state?.on == false && model.sharing.state?.allowTls12 == false)
         try await open(main, "Backups")
         try await see(main, "Back Up Now")
         try step(main, "the backup has its versions and its key", model.backups.status?.versions.count == 2 && model.backups.status?.needsKeyCheck == false)
@@ -248,8 +254,14 @@ extension SelfTest {
         try step(uploads, "nothing else was changed by it", model.settings.autoUploadWhen == .changes
                  && model.settings.autoUploadChoice == .init(every: 1, unit: .days) && model.settings.autoUploadStart == 720)
 
+        /// On a busy Mac the window is there before the app knows what waits.
+        func unlocked() async throws {
+            try await unlock(main, passphrase)
+            _ = await wait("what waits") { model.status != nil }
+        }
+
         print("== What waited before the unlock")
-        try await unlock(main, passphrase)
+        try await unlocked()
         /// The upload of `what` has ended, and nothing is left to upload.
         func goesUp(_ what: String, _ version: inout UInt64) async throws {
             _ = await wait(what, timeout: 60) { !model.jobRunning && model.status?.stagedItems == 0 }
@@ -413,7 +425,7 @@ extension SelfTest {
         model.pretendUse = FolderUse(writtenAgo: 61)
         opened(61)
         try await see(main, "LockTight is locked", within: 60)
-        try await unlock(main, passphrase)
+        try await unlocked()
         version += 1
         try step(main, "it went up before the vault locked", model.status?.stagedItems == 0 && model.status?.vaultVersion == version)
         try await model.changeSharing(.turn(true))
@@ -421,7 +433,7 @@ extension SelfTest {
         try step(main, "a change during a pause", await put("list.txt", "six"))
         opened(61)
         try await see(main, "LockTight is locked", within: 60)
-        try await unlock(main, passphrase)
+        try await unlocked()
         try step(main, "that one stays here", model.status?.stagedItems == 1 && model.status?.vaultVersion == version)
         model.pretendUse = nil
         model.resumeAutoUploads()
@@ -585,6 +597,7 @@ extension SelfTest {
         try step(main, "a vault with a folder", made)
         try await unlock(main, passphrase)
         let port = freePort(), other = freePort(besides: port), base = "https://127.0.0.1:\(port)/photos/"
+        let parts = "Server 127.0.0.1, port \(port), path photos"
         var secret = ""
         func ask(_ path: String, put: String? = nil, password: String? = nil) async -> TestDevice.Reply {
             let phone = TestDevice(user: "photos", password: password ?? secret, expect: model.sharing.state?.certificate?.fingerprint)
@@ -615,6 +628,24 @@ extension SelfTest {
         try await see(main, "Sharing is on")
         try await see(main, "1 folder, no device connected")
 
+        print("== A firewall that keeps everybody out")
+        let firewall = "The firewall of this Mac turns every other device away"
+        try step(main, "nothing is said about it before", !main.dump().contains(firewall))
+        model.sharing.pretendFirewall = true
+        try await see(main, firewall)
+        try await see(main, "Open Firewall…")
+        try await press(main, "Connect a Device…")
+        try await press(main, "Linux")
+        try await see(main, base.replacingOccurrences(of: "https://", with: "davs://"))
+        try step(main, "only the whole address is there", !main.dump().contains(parts))
+        try await press(main, "Mac")
+        try await see(main, "Finder can open the folder only if you allow older encryption")
+        try await see(main, parts)
+        try await press(main, "Done")
+        model.sharing.pretendFirewall = false
+        _ = await wait("the warning to go") { !main.dump().contains(firewall) }
+        try step(main, "the warning goes with its reason", !main.dump().contains(firewall))
+
         print("== A device that nobody has allowed")
         let id = model.sharing.state?.shares.first?.id ?? ""
         secret = try await model.sharePassword(id)
@@ -624,6 +655,7 @@ extension SelfTest {
         try await see(menu, "A new device wants to connect")
         try await press(main, "Connect a Device…")
         try await see(main, base)
+        try await see(main, parts)
         try await see(main, "These devices were turned away")
         Clipboard.pretend = nil
         try await press(main, "Copy Password")
@@ -697,6 +729,70 @@ extension SelfTest {
         try step(main, "one folder can be off", r.status == 403)
         try await press(main, "Share photos")
         _ = await wait("the folder to be on") { model.sharing.state?.shares.first?.enabled == true }
+
+        print("== A program with older encryption, such as Finder")
+        let finder = TestDevice(user: "photos", password: secret, expect: model.sharing.state?.certificate?.fingerprint, tls12: true)
+        let more = "Allow older encryption (TLS 1.2)", issue = "could read it later with one"
+        r = await finder.ask("GET", base + "sea.txt")
+        try step(main, "it cannot connect", r.status == 0)
+        try await see(main, "Older encryption")
+        try await see(main, "You can allow TLS 1.2 under Address and security")
+        try await press(main, "Connect a Device…")
+        try await see(main, "127.0.0.1 could not connect")
+        try await press(main, "Mac")
+        try await see(main, "Finder can open the folder only if you allow older encryption")
+        try await press(main, "Done")
+        try step(main, "the switch is off", model.sharing.state?.allowTls12 == false)
+        try step(main, "the mouse comes to the (i)", main.hover("About older encryption", true))
+        try await see(main, "VLC 3 on a Mac")
+        try step(main, "the mouse leaves it", main.hover("About older encryption", false))
+        _ = await wait("the text to go") { !main.dump().contains(issue) }
+        try step(main, "the text goes with it", !main.dump().contains(issue))
+        try await press(main, "About older encryption")
+        try await see(main, issue)
+        try await see(main, "macOS 27.3 still needs it")
+        try step(main, "a click keeps it open", main.hover("About older encryption", true) && main.hover("About older encryption", false))
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        try await see(main, issue, within: 0)
+        try await press(main, "About older encryption")
+        _ = await wait("the text to go") { !main.dump().contains(issue) }
+        try step(main, "until the next one", !main.dump().contains(issue))
+        try await press(main, more)
+        try await see(main, issue)
+        try await press(main, "Don't show again")
+        try await press(main, "Cancel")
+        try step(main, "nothing changed", model.sharing.state?.allowTls12 == false && !model.settings.tls12NoteHidden)
+        try await press(main, more)
+        try await see(main, issue)
+        try await press(main, "Allow TLS 1.2")
+        _ = await wait("TLS 1.2 to be allowed") { model.sharing.state?.allowTls12 == true }
+        r = await finder.ask("GET", base + "sea.txt")
+        try step(main, "now it opens the file", r.status == 200 && r.body == Data("a day at the sea".utf8))
+        r = await ask("sea.txt")
+        try step(main, "and so does a newer one", r.status == 200)
+        try await press(main, "Connect a Device…")
+        try await press(main, "Mac")
+        try await see(main, "In Finder choose Go > Connect to Server")
+        try await press(main, "Done")
+        try await press(main, more)
+        _ = await wait("TLS 1.2 to be off") { model.sharing.state?.allowTls12 == false }
+        try step(main, "off without a question", model.sharing.state?.allowTls12 == false && !main.dump().contains(issue))
+        r = await finder.ask("GET", base + "sea.txt")
+        try step(main, "it is turned away again", r.status == 0)
+        try await press(main, more)
+        try await see(main, issue)
+        try await press(main, "Don't show again")
+        try await press(main, "Allow TLS 1.2")
+        _ = await wait("TLS 1.2 to be allowed") { model.sharing.state?.allowTls12 == true }
+        try await press(main, more)
+        _ = await wait("TLS 1.2 to be off") { model.sharing.state?.allowTls12 == false }
+        try await press(main, more)
+        _ = await wait("TLS 1.2 to be allowed") { model.sharing.state?.allowTls12 == true }
+        try step(main, "the note is not shown again", model.sharing.state?.allowTls12 == true && !main.dump().contains(issue)
+                 && AppSettings(defaults: UserDefaults(suiteName: "locktight-guitest-\(getpid())")!).tls12NoteHidden)
+        try await press(main, more)
+        _ = await wait("TLS 1.2 to be off") { model.sharing.state?.allowTls12 == false }
+        finder.end()
 
         print("== A port that another program uses")
         let busy = Port(other)

@@ -35,9 +35,11 @@ app/.build/debug/LockTight --snapshot /tmp/lt-snap          # render every scree
 
 What each suite verifies is summarized in [ARCHITECTURE.md](ARCHITECTURE.md#tests):
 - `scripts/mount-smoke-test.sh`: end-to-end Finder mount test on a local folder stand-in.
-- `scripts/sharing-mount-test.py`: Local Sharing through macOS's own WebDAV client, on this Mac only.
-- `scripts/upgrade-test.py [OLD.dmg]`: updates a throwaway installation of build 1 to the new version, and compares
-  everything. It needs `build/LockTight-1.0.0-build-1.dmg`, the installer from the GitHub release `v1`. Run it before every release.
+- `scripts/sharing-mount-test.py`: Local Sharing through macOS's own WebDAV client, on this Mac only. A relay takes over
+  the encryption, because this client asks a person about the certificate.
+- `scripts/upgrade-test.py [OLD.dmg]`: updates a throwaway installation of an earlier release to the new version, and compares
+  everything. Without a name it takes `build/LockTight-1.0.0-build-1.dmg`, the installer from the GitHub release `v1`. Run it
+  before every release, once with each released installer.
 - `scripts/feature-tests.sh`: exercises every CLI command and ~20 simulated damage/repair cases.
 - `scripts/live-repair-test.sh vault|backup`: runs live damage/repair tests against a dedicated
   Google test account (`LIVE_TOKEN_FILE`) using a `--features test-tools` build (or `LIVE_TARGET=local:/path` for a local dry run).
@@ -216,8 +218,8 @@ scripts/sharing-mount-test.py
 
 The script shares a folder of a throwaway vault on this Mac only (127.0.0.1) and mounts it with the WebDAV client that
 Finder uses. Then it works with it as people do: copies, folders, Finder tags, saving like Mac apps do, a read-only and
-an upload-only folder, 500 files, and switching sharing off during a copy. After each change it looks into the vault. The
-last line has the number of checks. macOS may ask whether the Terminal may access files on a network volume. Click
+an upload-only folder, 500 files, and switching sharing off during a copy. After each change it looks into the vault. One part
+checks the older encryption TLS 1.2, with the switch for it off and on. The last line has the number of checks. macOS may ask whether the Terminal may access files on a network volume. Click
 **Allow**.
 
 ## 4. The Mac app
@@ -250,11 +252,11 @@ cargo build --release -p locktight-cli --features test-tools
 scripts/gui-test.sh
 ```
 
-This opens the real windows of a debug build outside the visible screen, and uses them by the texts on them: a vault from
+This opens the real windows of a debug build, fully transparent, and uses them by the texts on them: a vault from
 the first start to its deletion, a second Mac, Finder changes that were not uploaded, backups, uploads that
 are paused, stopped or cut off, damage and repair, a forgotten passphrase, places that are missing, changes that are
 held back, vaults whose files are gone, the timer of the automatic lock, and Local Sharing with a second program that
-stands in for a phone. Each of the thirteen parts prints its steps, and the last line is `PASS` with the number of parts and
+stands in for a phone. Each of the fifteen parts prints its steps, and the last line is `PASS` with the number of parts and
 steps.
 
 ### Touch ID (about 3 minutes, needs a person)
@@ -269,12 +271,14 @@ No test can press a finger on the sensor. With at least one fingerprint in Syste
 
 ### Local Sharing with real devices (about 15 minutes, needs a person)
 
-Nobody has done this yet. Use a trial vault as in the next part, so nothing mixes with your real one. You need a phone in the
-same Wi-Fi, and another Mac if you have one.
+Nobody has done these steps yet with Safari on a phone or with a second Mac. GNOME Files on a computer with Linux and the app
+Infuse passed (2026-12-30, [LOCAL_SHARING.md](LOCAL_SHARING.md) section 11). Use a trial vault as in the next part, so nothing
+mixes with your real one. You need a phone in the same Wi-Fi, and another Mac if you have one.
 
 1. Make a folder `Shared` in `~/LockTight` and put some pictures, a PDF and a film into it.
 2. In the window, open **Local Sharing**, click **Share a Folder…**, choose `Shared`, keep **Read Only** and click **Share
    Folder**. Turn on the switch at the top. If macOS asks whether LockTight may accept incoming connections, click **Allow**.
+   If it does not let any device in, the page says so, and **Open Firewall…** takes you to the setting.
 3. Click **Connect a Device…** and scan the code with the camera of the phone. The page does not open yet. The phone shows
    up in the sheet on the Mac. Click **Allow** there, and open the page on the phone again.
 4. Safari warns about the certificate. Compare its fingerprint with the one in the sheet, and go on. Enter the user name and
@@ -284,8 +288,10 @@ same Wi-Fi, and another Mac if you have one.
    the phone has already loaded is over. Click **Allow** again.
 7. Click **Edit…** next to the folder and choose **Read and Write**. Add the address in an app for WebDAV on the phone.
    Upload a photo, rename it and delete it. After each step look into `~/LockTight/Shared` and **Finder Changes**.
-8. On the other Mac, choose **Go → Connect to Server** in Finder and enter the address. Copy a folder there and back, and
-   save a document of TextEdit in it.
+8. On the other Mac, open the address in Finder with **Go → Connect to Server…**. It fails, and LockTight marks that Mac with
+   **Older encryption** under **Devices**. Turn on **Allow older encryption (TLS 1.2)** under **Address and security**, read the note
+   and allow it. Try again in Finder, compare the fingerprint of the certificate, and enter the login. Copy a folder there and back,
+   and change a text file in it. Then turn the switch off. Finder loses the folder at once.
 9. Lock the vault while something is being copied. The copy ends with an error, and no half file is in the vault after the
    next unlock.
 10. Turn on **Announce it in the local network (Bonjour)**. macOS asks once whether LockTight may find devices in the local

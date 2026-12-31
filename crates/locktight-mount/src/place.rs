@@ -8,10 +8,10 @@
 //! The lock files are in the user's private cache folder, not in LockTight's own folder: the
 //! folder is shared by every vault and every `--home`.
 
+use locktight_core::write_gate::try_lock;
 use locktight_core::{Error, Result};
 use sha2::{Digest, Sha256};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// Held while a vault is mounted at a folder.
@@ -39,26 +39,6 @@ fn user_cache_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(
         String::from_utf8_lossy(&buf[..n - 1]).into_owned(),
     ))
-}
-
-fn try_lock(path: &Path) -> Result<Option<std::fs::File>> {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    // SAFETY: flock on a descriptor we own.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(f));
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::EWOULDBLOCK) => Ok(None),
-        _ => Err(Error::Io(e)),
-    }
 }
 
 /// Take the vault in `vault_dir` alone: nothing can mount it while the file is open.
@@ -119,5 +99,20 @@ mod tests {
         drop(other);
         drop(held);
         take(&at, &b).unwrap();
+    }
+
+    /// A program that is just being started has a copy of the locks for a moment. The next mount
+    /// waits for that.
+    #[test]
+    fn a_vault_can_be_mounted_right_after_it_was_unmounted() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().join("Mount");
+        let copy = take(&at, t.path()).unwrap();
+        let program = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(copy);
+        });
+        take(&at, t.path()).unwrap();
+        program.join().unwrap();
     }
 }

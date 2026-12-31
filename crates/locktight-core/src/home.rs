@@ -404,6 +404,12 @@ pub fn keep_out_of_time_machine(path: &Path) {
 /// Give `path` new contents in one step: whoever reads it sees the old ones or the new ones, also
 /// after a power cut and when several processes write it at once.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_and_open(path, data).map(drop)
+}
+
+/// [`write_atomic`], and the new file, open to be read. It stays readable when another program
+/// replaces or removes it.
+pub(crate) fn write_and_open(path: &Path, data: &[u8]) -> Result<File> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -416,11 +422,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = own_temp(&tmp)?;
     std::io::Write::write_all(&mut f, data)?;
     f.sync_all()?;
+    // Nobody else takes it away while it has this name.
+    let open = File::open(&tmp)?;
     std::fs::rename(&tmp, path)?;
     if let Some(d) = path.parent() {
         keep_names(d);
     }
-    Ok(())
+    Ok(open)
 }
 
 /// The empty file `tmp`, for this writer alone. Another one is waited for.

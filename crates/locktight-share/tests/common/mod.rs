@@ -35,13 +35,16 @@ impl ServerCertVerifier for PinnedCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General(
-            "TLS 1.2 must not be negotiated".into(),
-        ))
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -65,12 +68,25 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
+/// A device that has TLS 1.3.
 pub fn tls_connector_for(cert_der_b64: &str) -> TlsConnector {
+    device_with(&[&rustls::version::TLS13], cert_der_b64)
+}
+
+/// One that has TLS 1.2 and nothing newer, like Finder.
+pub fn old_device(cert_der_b64: &str) -> TlsConnector {
+    device_with(&[&rustls::version::TLS12], cert_der_b64)
+}
+
+pub fn device_with(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    cert_der_b64: &str,
+) -> TlsConnector {
     let der = base64::engine::general_purpose::STANDARD
         .decode(cert_der_b64)
         .unwrap();
     let cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(versions)
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier(der)))

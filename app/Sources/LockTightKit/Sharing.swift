@@ -24,7 +24,7 @@ public enum ShareMode: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .readOnly: return "Other devices can open and copy the files. They cannot change anything."
         case .readWrite: return "Other devices can also add, change, move and delete files. The changes wait on this Mac, like your own ones in Finder, until they are uploaded."
-        case .dropBox: return "Other devices can only put new files in. They cannot see what is in the folder, and they cannot replace anything. This works with apps for WebDAV, not with Finder."
+        case .dropBox: return "Other devices can only put new files in. They cannot see what is in the folder, and they cannot replace anything. This works with apps for WebDAV."
         }
     }
 
@@ -146,10 +146,12 @@ public struct SharingChange: Encodable, Equatable, Sendable {
     /// Empty: all local and private networks.
     public var bindInterfaces: [String]?
     public var aclMode: ShareAccess?
+    /// Also let in programs that do not have TLS 1.3.
+    public var allowTls12: Bool?
 
     public init(port: Int? = nil, lockBehavior: ShareLockBehavior? = nil, idleAutoOffMinutes: Int? = nil,
                 preventIdleSleep: Bool? = nil, advertiseBonjour: Bool? = nil, bindInterfaces: [String]? = nil,
-                aclMode: ShareAccess? = nil)
+                aclMode: ShareAccess? = nil, allowTls12: Bool? = nil)
     {
         self.port = port
         self.lockBehavior = lockBehavior
@@ -158,6 +160,7 @@ public struct SharingChange: Encodable, Equatable, Sendable {
         self.advertiseBonjour = advertiseBonjour
         self.bindInterfaces = bindInterfaces
         self.aclMode = aclMode
+        self.allowTls12 = allowTls12
     }
 }
 
@@ -284,6 +287,9 @@ public struct SharingState: Codable, Equatable, Sendable {
     public var aclMode: ShareAccess
     public var allowlist: [String]
     public var blocklist: [String]
+    /// Programs that do not have TLS 1.3 are let in too. Nil: the helper is from a version that always
+    /// turns them away.
+    public var allowTls12: Bool?
     public var shares: [Share]
     /// The name of this Mac in the local network, such as "my-mac.local".
     public var hostName: String?
@@ -301,8 +307,14 @@ public struct SharingState: Codable, Equatable, Sendable {
         aclMode = .allowlist
         allowlist = []
         blocklist = []
+        allowTls12 = false
         self.shares = shares
         self.networks = networks
+    }
+
+    /// Whether a device could come in now, if nothing on this Mac keeps it out.
+    public var reachesOthers: Bool {
+        on && networks.contains { $0.used && $0.works && $0.kind != .thisMac }
     }
 
     /// The ways to one share, the easiest one first: by the Mac's name, then by its addresses.
@@ -391,19 +403,28 @@ public struct ShareNetwork: Codable, Equatable, Identifiable, Sendable {
 /// An address that a person can open on another device.
 public struct ShareWay: Equatable, Identifiable, Sendable {
     public let url: String
+    /// The parts of it. Apps such as Infuse ask for each of them.
+    public let host: String
+    public let port: Int
+    public let path: String
     public let network: ShareNetwork
     /// By the name of this Mac. It stays the same when the address changes, and only devices in the
     /// same local network know it.
     public let isName: Bool
 
     init(host: String, port: Int, slug: String, network: ShareNetwork, isName: Bool) {
-        let host = host.contains(":") ? "[\(host)]" : host
-        url = "https://\(host):\(port)/\(slug)/"
+        url = "https://\(host.contains(":") ? "[\(host)]" : host):\(port)/\(slug)/"
+        self.host = host
+        self.port = port
+        path = slug
         self.network = network
         self.isName = isName
     }
 
     public var id: String { url }
+
+    /// The Files app of GNOME does not take an address that begins with "https".
+    public var davs: String { "davs" + url.dropFirst("https".count) }
 }
 
 public struct ShareCertificate: Codable, Equatable, Sendable {
@@ -436,6 +457,7 @@ public enum ShareOutcome: String, Codable, Sendable {
     case wrongLogin = "auth_failed"
     case tooManyTries = "rate_limited"
     case noTls = "tls_failed"
+    case oldTls = "old_tls"
     case tooMany = "too_many_connections"
     case unknown
 
@@ -453,6 +475,7 @@ public enum ShareOutcome: String, Codable, Sendable {
         case .wrongLogin: return "Wrong user name or password"
         case .tooManyTries: return "Too many wrong tries, waits a few minutes"
         case .noTls: return "No secure connection: the device did not accept the certificate"
+        case .oldTls: return "No secure connection: the encryption of the device is too old"
         case .tooMany: return "Too many connections at once"
         case .unknown: return "Something else"
         }
@@ -522,13 +545,14 @@ public struct ShareDevice: Codable, Equatable, Identifiable, Sendable {
     public var isConnected: Bool { activeConnections > 0 }
 
     /// In a few words, how things stand with it now.
-    public enum Standing: Equatable, Sendable { case connected, allowed, waiting, blocked, wrongLogin, trouble }
+    public enum Standing: Equatable, Sendable { case connected, allowed, waiting, blocked, wrongLogin, oldTls, trouble }
 
     public var standing: Standing {
         if isConnected { return .connected }
         if allowed {
             switch lastOutcome {
             case .wrongLogin, .tooManyTries: return .wrongLogin
+            case .oldTls: return .oldTls
             case .noTls, .tooMany: return .trouble
             default: return .allowed
             }

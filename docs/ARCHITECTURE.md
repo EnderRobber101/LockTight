@@ -39,7 +39,7 @@ encrypted catalog and two small control files.
 | `home` | LockTight's folder on this Mac: small JSON files with a checksum, written whole or not at all, and settings that can be made again from the vaults' own folders |
 | `checked_db` | SQLite files that say what nothing else can (the record of a backup, the list of waiting Finder changes): a checksum of all rows, a second copy, and which of the two is older |
 | `gone` | What this Mac knows of a vault without its keys: enough to tell whether storage still has any of its files |
-| `write_gate` | One writer at a time on this Mac: an exclusive lock per vault |
+| `write_gate` | One writer at a time on this Mac: an exclusive lock per vault. Backups and mounts take their own locks with the same code |
 | `spelling` | One name in several Unicode spellings (`é` as one letter or as two): finds an item by each of them |
 | `passphrase` | The passphrase rule, and a passphrase that is typed in another Unicode spelling |
 | `own_places` | LockTight's own files, open vaults and storage folders, which uploads and backups pass over |
@@ -84,7 +84,7 @@ Local Sharing (`locktight-share`). It knows nothing of the vault, only the trait
 | `server` | One listener per address, TLS, HTTP/1.1 (hyper), new settings while it runs, the idle timer |
 | `gate` | Who may connect, and the list of all connections, behind one lock. Cuts connections |
 | `acl` | Kinds of addresses, Allowlist and Blocklist, the guard against the internet, wrong logins |
-| `tls`, `cert` | TLS 1.3 only, this Mac's own certificate and its fingerprint |
+| `tls`, `cert` | TLS 1.3, and TLS 1.2 if the owner allows it, this Mac's own certificate and its fingerprint |
 | `webdav` | Every request of RFC 4918 that clients need, and which answer it gets |
 | `fs` | `ScopedFs`: keeps a request inside its share, and to what the share allows. Uploads through a temporary file |
 | `clutter` | The small files that macOS makes for itself, held in memory for a while |
@@ -767,7 +767,7 @@ in [LOCAL_SHARING.md](LOCAL_SHARING.md), the reasons are in DESIGN.md §14. The 
 because that process has the open vault.
 
 ```
-another device ──TLS 1.3──► gate (address) ──► login of the share ──► ScopedFs ──► VaultShare ──► the mount's own view
+another device ───HTTPS───► gate (address) ──► login of the share ──► ScopedFs ──► VaultShare ──► the mount's own view
                             before anything     by constant time       inside the    one step      (staging, caches)
                             is read                                    share only    or nothing
 ```
@@ -775,7 +775,7 @@ another device ──TLS 1.3──► gate (address) ──► login of the shar
 **Settings.** `sharing.enc` = `"LTSH" ‖ version u16 ‖ nonce [12] ‖ AES-256-GCM(JSON)`, with
 `"locktight/local-sharing-config/v1" ‖ vault_id` as associated data. The key comes from the master key, so nothing can read
 the file while the vault is locked. It has the shares with their passwords, the port, the networks, the allowed and
-blocked addresses, and the certificate with its key. It is written to a file of its own first (mode 0600) and is never
+blocked addresses, whether TLS 1.2 is allowed, and the certificate with its key. It is written to a file of its own first (mode 0600) and is never
 uploaded. A file from a newer version is left as it is.
 
 **When it runs** (`settle`). There is one place that makes what runs match the settings: after each change, every 3 seconds
@@ -792,7 +792,9 @@ hand. `100.64.0.0/10` is private on a VPN connection only. Before it listens, it
 **The way in.**
 1. `Gate::enter` checks the address before TLS begins. The rules and the list of connections have one lock, so a
    change of the rules always finds everyone it concerns.
-2. TLS 1.3 with `aws-lc-rs`, by X25519MLKEM768 if the device knows it. The handshake has 10 seconds.
+2. TLS 1.3 with `aws-lc-rs`, by X25519MLKEM768 if the device knows it. The handshake has 10 seconds. A device with nothing newer
+   than TLS 1.2 is turned away (`old_tls`), unless `allow_tls12` is set. The gate knows which connections use TLS 1.2, so
+   they end when the setting is taken back. LOCAL_SHARING.md §10 has what TLS 1.2 lacks.
 3. HTTP Basic with the login of the share, compared in constant time. A name that is no share gets the same `401` after
    the same work. Too many wrong logins give `429`.
 4. `ScopedFs` puts the path together from its parts. `..`, NUL, encoded slashes and links are refused, and the
@@ -829,7 +831,8 @@ never dropped. It is in memory only, and no name of a file is in it.
 **The control socket** has one request for all of it, `{"cmd": "sharing", "ask": {"do": …}}`: `state`, `turn`, `set`, `share`,
 `share_on`, `remove_share`, `password`, `devices`, `clear_devices`, `allow`, `allow_network`, `block`, `remove_rule`,
 `new_certificate`, `start_over`, `sleep` and `awake`. `status` has a short part `sharing`. A password is only in the
-answer to `password`.
+answer to `password`. The app can also meet a process of version 1.1.0, for example one that Terminal started. Its `state` has no
+`allow_tls12`, and then the app shows that switch as not available.
 
 **Bonjour** (`bonjour.rs`) uses macOS's own service (`dns_sd`). It is off by default, and it ends with the process.
 
@@ -1165,12 +1168,12 @@ counts as due.
 | `scripts/scale-test.py` | A vault with 100,000 files: how long each command takes and how much memory it needs |
 | `gone` (10), `gone_for_good` (CLI, 17), `leave` (mount, 8) | A vault whose files are gone: what is said, what is asked, what is saved, and that nothing in storage changes. A deletion is cut off after every request and finished later, on a disk and on the fake Drive. A removal is killed at 40 moments and leaves the whole vault or nothing. In random vaults, the files that are found are exactly those that Finder can read without the storage |
 | `scripts/gui-test.sh` | The app's real windows, used by the texts on them: 15 stories |
-| `scripts/upgrade-test.py` | The released build 1 makes a vault with everything that can be left behind, and the new version takes its place: 55 checks. It needs the installer of build 1 in `build/`, and the Network Volumes permission for the terminal app that runs it |
+| `scripts/upgrade-test.py` | A released version makes a vault with everything that can be left behind, and the new version takes its place: 58 checks from build 1, and 61 from build 2, which has shared folders. It needs the installer of that release in `build/` (build 1, if no other is named), and the Network Volumes permission for the terminal app that runs it |
 | `last_change` (mount, 6) | The number of the newest change (see "Automatic upload"): which changes count, during an upload, after a restart, and what is as the vault has it again |
-| `certificate` (4), `engine` (32), `local_sharing` (6) in `locktight-share` | The sharing server over real TLS on 127.0.0.1. The certificate is judged by macOS, OpenSSL and `rustls`. Ranges, uploads that are cut off or stop moving, a full disk, Drop-box, locks, moves and copies, guessing passwords, limits for all that a client sends, the post-quantum key exchange, long lists in pieces, and every way in which a connection has to end at once |
-| `sharing` (mount, 19) | The settings of sharing are encrypted and only on this Mac. What happens at lock, sleep, damaged settings, a port that is taken, networks that come and go, a folder that is moved, a disk without room, and a Mac that does not write |
+| `certificate` (4), `engine` (36), `local_sharing` (6), `settings` (2) in `locktight-share` | The sharing server over real TLS on 127.0.0.1. The certificate is judged by macOS, OpenSSL and `rustls`. The settings that version 1.1.0 wrote are kept as they were. Ranges, uploads that are cut off or stop moving, a full disk, Drop-box, locks, moves and copies, guessing passwords, limits for all that a client sends, the post-quantum key exchange, TLS 1.2 without and with the setting, long lists in pieces, and every way in which a connection has to end at once |
+| `sharing` (mount, 20) | The settings of sharing are encrypted and only on this Mac. What happens at lock, sleep, damaged settings, a port that is taken, networks that come and go, a folder that is moved, a disk without room, and a Mac that does not write |
 | `sharing_vault` (mount, 13) | What other devices change waits like Finder changes, whole or not at all: with a client that vanishes, a full disk, programs that write the same files, an upload to storage in between, tags, offline files and names in other spellings |
-| `scripts/sharing-mount-test.py` | macOS's own WebDAV client, the one that Finder uses, on a share of a throwaway vault: 49 checks. Needs the Network Volumes permission for the terminal app that runs it |
+| `scripts/sharing-mount-test.py` | macOS's own WebDAV client on a share of a throwaway vault: 57 checks. A relay takes over the encryption, because that client has no TLS 1.3 and asks a person about the certificate. A part of it uses TLS 1.2. Needs the Network Volumes permission for the terminal app that runs it |
 | `activity` (mount, 3), `offline_files` (12) | When the folder counts as used, and that what was asked for offline is remembered before it is downloaded, also when the vault locks or the connection is lost in between |
 | `problems` (CLI, 4) | The log of problems has only fixed words and numbers, stays small, and does not repeat itself |
 | `format_v1` (3) and `FormatTests` (Swift, 3) | A vault, a backup and a key file kept from version 1 of the format open with every later build. Apple's CryptoKit, a separate implementation, opens the same settings, file list and backup index. |
@@ -1267,10 +1270,11 @@ Measured on the development Mac (M5 Pro, release build, local backend):
 * A backup of the home folder leaves out LockTight's own files, open vaults and storage folders. Finder changes that were
   not uploaded are among them.
 * Two Macs: after a crash another Mac waits up to 15 minutes before it can take over.
-* Local Sharing was tested on one Mac: with macOS's WebDAV client, the engine of Safari and the app's windows. An iPhone, Finder's
-  Connect to Server, Tailscale, NetBird, Bonjour and the question of macOS's firewall have not been tried.
-* Local Sharing: Finder cannot use a Drop-box share, the Explorer of Windows does not accept the certificate, and macOS's
-  WebDAV client can lose a change of a part of a file (LOCAL_SHARING.md §10).
+* Local Sharing was tested on one Mac: with macOS's WebDAV client behind a relay, the engine of Safari and the app's windows.
+  In a real network, GNOME Files on another computer and the app Infuse were tried. A window of Finder, Safari on an iPhone,
+  Tailscale, NetBird, Bonjour and the question of macOS's firewall have not been tried.
+* Local Sharing: Finder and VLC 3 on another Mac need TLS 1.2, which is off by default and does not protect against quantum
+  computers. The Explorer of Windows does not accept the certificate (LOCAL_SHARING.md §10).
 * Mount: dates are whole seconds between 1970 and 2106, which is what NFS version 3 has. A folder's date is never earlier
   than the moment of mounting. A file marked as read-only can still be changed.
 * Mount: names in old zip files that are not Unicode show in DOS letters.

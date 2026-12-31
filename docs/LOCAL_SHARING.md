@@ -1,10 +1,12 @@
 # Local Network Sharing (WebDAV over HTTPS)
 
-> **Status: Built, not tried with other devices yet.** The engine (`crates/locktight-share`), its
+> **Status: Built, and tried with two other devices.** The engine (`crates/locktight-share`), its
 > connection to the unlocked vault (`crates/locktight-mount`) and the **Local Sharing** page of the
-> Mac app are there. They were tested on one Mac: with macOS's own WebDAV client, the engine of
-> Safari, and the app's real windows. An iPhone, Finder's **Connect to Server** (`⌘K`), Tailscale,
-> NetBird and Bonjour still have to be tried (section 11).
+> Mac app are there. They were tested on one Mac: with macOS's own WebDAV client behind a relay, the
+> engine of Safari, and the app's real windows. Then GNOME Files on a computer with Linux and the app
+> Infuse were tried in a real network. **Finder on another Mac needs a switch,** because macOS has no
+> TLS 1.3 for WebDAV (section 10). A share in a window of Finder, Safari on an iPhone, Tailscale, NetBird
+> and Bonjour still have to be tried (section 11).
 >
 > Sections 1 to 9 are the design as it was decided. Section 10 has what was built in another way, and
 > why. How to use it is in [USAGE.md](USAGE.md#local-sharing).
@@ -243,7 +245,8 @@ written into `problems.log`) and is queried paginated over `m.sock`:
 | Certificate made with the crate `rcgen` | LockTight writes it itself with `aws-lc-rs` (`cert.rs`): ECDSA P-256, valid for 820 days, for a server only | `aws-lc-rs` is in the app anyway, and one kind of certificate is all that is needed. Apple's systems accept [at most 825 days](https://support.apple.com/en-us/103769). macOS, OpenSSL and `rustls` check it in the tests |
 | `/` and unknown names return `401`/`404` | `/` returns `404`. A name that is no share returns `401`, exactly like a real share before the login | Nobody can find out which names exist |
 | Drop-box denies `PROPFIND` | It answers for the folder itself, and never with what is in it | Apps for WebDAV ask for the folder first when they connect |
-| Finder can use every share | Finder can use Read-Only and Read/Write shares. A Drop-box needs another app | macOS opens a share for writing only if it offers locks. It then also reads, renames and deletes what it writes, which a Drop-box does not allow |
+| TLS 1.3 is mandatory | TLS 1.3, and TLS 1.2 after the owner has turned on **Allow older encryption (TLS 1.2)** | Finder on another Mac and VLC 3 for Mac have no TLS 1.3. This was found on 2026-12-30, and the owner decided for the switch. It is off by default (see below). Plain HTTP is still never served |
+| Finder can use every share | Finder can use Read-Only and Read/Write shares, after that switch is on | A Drop-box needs another app: macOS opens a share for writing only if it offers locks. It then also reads, renames and deletes what it writes, which a Drop-box does not allow |
 | Clutter of macOS is handled safely | On Read/Write shares, `._name`, `.DS_Store` and the like are held in memory only, until nobody has used them for 10 minutes. They are not listed and never reach the vault | macOS sometimes reads such a file again right after it made it. If it is gone by then, the whole copy ends with an error |
 | Each `PUT` is checked when it arrives | What LockTight would refuse, it refuses already when the client asks for a lock | macOS does not tell a program about an upload that failed. It does tell it about a lock that was refused |
 | Not in the design | A file that a program on this Mac is writing cannot be replaced or deleted from another device (`423`), also not together with its folder | One of the two would lose its changes |
@@ -258,6 +261,7 @@ written into `problems.log`) and is queried paginated over `m.sock`:
 | Keep-awake with `power.rs` | The app keeps the Mac awake | It knows whether the vault locks by itself |
 | **Instant kill switch** | From that moment nothing more is read from the vault. What macOS has already taken over, at most some megabytes of the same file, can still arrive for a quarter of a second | The device has to hear that this is the end. If a connection is broken off without this, almost half of the devices that load a file at full speed do not notice it, and then they wait for minutes |
 | QR code per share | The code has the address only and never the password. A browser gets a plain list of the folder | The camera of a phone opens a code in the browser. The list has no scripts, and no file can run any |
+| Not in the design | The page says if the firewall of macOS turns every device away | The device only hears that the connection is refused, and LockTight hears nothing. The firewall can be asked without a password. Only its "blocked" counts, because it also says "permitted" about programs that it does not know |
 | Not in the design | Other devices are not told how much is in the whole vault | A share is only one folder of it |
 
 ### Limits
@@ -280,10 +284,44 @@ Every client is a stranger until it has signed in, so nothing that one sends can
 
 A long list of files is sent in pieces, so it is never in memory as a whole.
 
+### TLS 1.2, if the owner allows it
+
+**What is worse with it.** TLS 1.2 has no key exchange that withstands a quantum computer, and it will not get one
+([RFC 9851](https://www.rfc-editor.org/rfc/rfc9851)). Somebody who records a connection now could read it later, with the
+files and the login of the share. The certificate is not encrypted on the way either, and it names this Mac and its
+addresses. Apart from that, TLS 1.2 is still regarded as safe with the ciphers below.
+
+**What stays as it is.**
+
+- The list of allowed devices, the logins, the limits and the certificate. Plain HTTP is never served.
+- A device that has TLS 1.3 uses it, also while the switch is on. Nobody in between can bring it down to TLS 1.2, because the
+  server marks such an answer and the device notices it
+  ([RFC 8446, section 4.1.3](https://www.rfc-editor.org/rfc/rfc8446#section-4.1.3)).
+- TLS 1.2 is only spoken with ECDHE and with AES-GCM or ChaCha20-Poly1305. So whoever steals the key of the certificate cannot
+  open older recordings with it. TLS 1.1 and older are never accepted.
+
+**How the owner learns about it.**
+
+- A note names the issue before TLS 1.2 is allowed. It can be switched off with **Don't show again**.
+- The (i) next to the switch shows the issue and for which programs the switch is, when the mouse rests on it or when it is clicked.
+  It stays when the note does not come any more.
+- A device that was turned away because of this is listed under **Devices** with the reason. The steps for a Mac say
+  what the switch makes possible, and name Finder first when it is on.
+
+**When it is turned off,** all connections with TLS 1.2 end at once, and the others go on. A handshake that has already begun
+leads nowhere.
+
+**In the settings** it is `allow_tls12`. The settings of version 1.1.0 do not have it, which counts as off. Version 1.1.0 ignores
+it and accepts TLS 1.3 only.
+
 ### What clients do
 
 These things were found with the real programs. LockTight cannot change them.
 
+- **Some programs have no TLS 1.3.** macOS's own WebDAV client, which Finder uses, is one of them, and VLC 3 for Mac is another
+  (both tried on macOS 27.3). They are turned away until the owner allows TLS 1.2. Then both get as far as their question about the
+  certificate, which only a person can answer. The next three points are about macOS's client too. They were
+  found through a relay that takes over the encryption.
 - **macOS can lose a change of a part of a file.** This happens if a program has read a file on the share by memory mapping
   (as `cmp` does) and then changes only a part of it. Apple's own Apache server on this Mac has the same problem, so
   it is a mistake in macOS. Saving a whole file, copying and replacing always arrive. For databases
@@ -291,27 +329,43 @@ These things were found with the real programs. LockTight cannot change them.
 - **macOS does not say that an upload failed,** unless the program asks (`fsync`). So `cp` ends without an error when a file
   is too big for the disk of this Mac. Most other reasons are told when the lock is refused.
 - **`df` shows no free space.** macOS never asks a WebDAV server about it.
-- **The `curl` of macOS cannot connect.** It has no TLS 1.3, and LockTight speaks nothing older.
+- **GNOME Files wants `davs://`** in the place of `https://`, and Dolphin of KDE wants `webdavs://`. The sheet of the
+  app shows the address for GNOME under **Linux**.
+- **Many apps ask for the parts of the address,** such as Infuse. The sheet of the app shows the server, the port and the
+  path. The protocol has to be WebDAV with HTTPS. The path is needed, because `/` opens nothing.
+- **Not every app has the post-quantum key exchange.** GNOME Files used X25519MLKEM768, and Infuse 8.5 used `secp384r1`. Both
+  spoke TLS 1.3. LockTight takes the best one that the device offers.
 - **Windows Explorer does not accept a certificate that a Mac made itself**
   ([Microsoft](https://techcommunity.microsoft.com/t5/microsoft-sharepoint-blog/troubleshooting-explorer-view-and-mapped-drives-to-sharepoint/ba-p/1185909)).
   [WinSCP](https://winscp.net/eng/docs/tls) and [Cyberduck](https://docs.cyberduck.io/protocols/webdav/) can, by
-  their own documentation. Neither was tried.
+  their own documentation. Both also name TLS 1.3 there. Neither was tried.
 
 ## 11. Tests, and what still has to be tried
 
 | Suite | What it proves |
 |---|---|
+| `crates/locktight-share/tests/settings.rs` | An update from version 1.1.0 keeps the folders, the passwords, the allowed devices and the certificate. It opens settings that the released version wrote |
 | `crates/locktight-share/tests/certificate.rs` | macOS, OpenSSL and `rustls` accept the certificate for its names and its time, and for nothing else |
-| `crates/locktight-share/tests/engine.rs`, `local_sharing.rs` | Every request over real TLS on 127.0.0.1: ranges, uploads that are cut off, a full disk, Drop-box, locks, moves, guessing passwords, limits, the key exchange, and that every connection ends when it should and every device hears of it |
+| `crates/locktight-share/tests/engine.rs`, `local_sharing.rs` | Every request over real TLS on 127.0.0.1: ranges, uploads that are cut off, a full disk, Drop-box, locks, moves, guessing passwords, limits, the key exchange, TLS 1.2 without and with the switch, and that every connection ends when it should and every device hears of it |
 | `crates/locktight-mount/tests/sharing.rs` | The settings are encrypted and only on this Mac. Lock, sleep, networks that come and go, a port that is taken, a folder that is moved, damaged settings |
 | `crates/locktight-mount/tests/sharing_vault.rs` | What other devices change waits as Finder changes, in one step or not at all, also with a full disk and with programs on this Mac that use the same files |
-| `scripts/sharing-mount-test.py` | macOS's own WebDAV client, the one that Finder uses: copies, folders, tags, saving as Mac apps do, 500 files, and switching sharing off during a copy |
+| `scripts/sharing-mount-test.py` | macOS's own WebDAV client behind a relay that takes over the encryption: copies, folders, tags, saving as Mac apps do, 500 files, and switching sharing off during a copy. One part uses TLS 1.2, with the switch off and on. The relay is there because macOS asks a person about the certificate |
 | `SharingTests.swift` and the story `sharing` of `scripts/gui-test.sh` | The app's page, its sheets and the menu bar, with a stand-in for a device |
+
+**Tried with real devices (2026-12-30),** in the same network and on one throwaway vault:
+
+| Device | What worked |
+|---|---|
+| A computer with Linux, GNOME Files (gvfs 1.62) | Opening folders, playing a sound and jumping in it, and saving a change to a text file. A file of 300 MB in both directions, the same to the last byte. Renaming and deleting. A Read-Only share refused to save. A Drop-box took a new folder, and showed nothing of what is in it |
+| Infuse 8.5 on another device | The list of the films, and playing one |
+
+The firewall of the Mac had kept out the first device, and nothing in LockTight said so. Since then the page does.
 
 **Still to try, by a person:**
 
-1. An iPhone or iPad: scan the code, accept the certificate in Safari, and open a film. Then the same with an app for WebDAV.
-2. Finder: **Go > Connect to Server**, with macOS's question about the certificate.
+1. An iPhone or iPad: scan the code, accept the certificate in Safari, and open a film. Then an app for WebDAV that adds files.
+2. Another Mac: Finder, with TLS 1.2 allowed on this Mac. macOS asks about the certificate there. Then Cyberduck and Safari.
 3. A device in Tailscale or NetBird.
 4. **Announce it in the local network (Bonjour)**. macOS asks once for the Local Network permission.
-5. The firewall of macOS, if it is on. It can ask whether LockTight may accept connections.
+5. The question of macOS's firewall whether LockTight may accept connections, answered with **Allow**.
+6. On Linux: a folder with files in it.

@@ -21,7 +21,7 @@ use crate::crypto::{KdfParams, RecoverySeed, SecretKey32, VaultKeys, random_arra
 use crate::error::{Error, Result};
 use crate::format::{Geometry, decrypt_frames};
 use crate::gone::any_left;
-use crate::home::{Home, load, save, write_atomic};
+use crate::home::{Home, load, save, write_and_open};
 use crate::lease::Lease;
 use crate::lease::LockCodec;
 use crate::local_blob::LocalBlob;
@@ -2442,15 +2442,15 @@ impl Vault {
     }
 
     fn store_tail_cache(&mut self, blob_id: &[u8; 16], pt: &[u8]) -> Result<Arc<LocalBlob>> {
-        let path = self.dir.join("tail.bin");
-        write_atomic(&path, pt)?;
+        // Another program may remove it again before this one has read any of it.
+        let file = write_and_open(&self.dir.join("tail.bin"), pt)?;
         self.state.tail = Some(TailState {
             blob_id: hex::encode(blob_id),
             len: pt.len() as u64,
             sha512: hex::encode(sha512(pt)),
         });
         self.save_state()?;
-        let data = Arc::new(LocalBlob::written(&path, pt)?);
+        let data = Arc::new(LocalBlob::written(file, pt));
         self.tail_cache = Some((hex::encode(blob_id), data.clone()));
         Ok(data)
     }
