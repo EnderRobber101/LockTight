@@ -10,9 +10,9 @@ from pathlib import Path
 import markdown
 
 REPO_URL = "https://github.com/EnderRobber101/LockTight"
-RELEASE_TAG = "v1.1.0"
-DMG_FILENAME = "LockTight-1.0.0-build-2.dmg"
-DMG_SHA256 = "2cf3dfc30447ea9d04e4e21b8bfd24980e12743ce62f5fa2a7675d8e7d8d13ef"
+RELEASE_TAG = "v1.1.1"
+DMG_FILENAME = "LockTight-1.1.1-build-3.dmg"
+DMG_SHA256 = "bd82458304a92e4ba762cee19b800363769b970d41160b30441a00beadad3c53"
 
 # Ordered list of docs: (filename, slug, sidebar title, short description)
 DOCS = [
