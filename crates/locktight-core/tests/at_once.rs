@@ -361,6 +361,65 @@ const LOOKS: &[(&str, Look)] = &[
 ];
 
 /// Every file and folder below `dir`, with a sign of its contents.
+/// Clean Up removes this Mac's copy of the Active Tail when nothing in it is needed any more. A
+/// command that has stored the copy in the same moment goes on with what it has.
+#[test]
+fn a_copy_of_the_tail_that_another_program_removes_is_not_missed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let text = "in the tail ".repeat(5000);
+    std::fs::write(root.join("a.txt"), &text).unwrap();
+    let id = new_vault_id();
+    let home = Home::new(root.join("home")).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let copy = rt.block_on(async {
+        let (mut v, words) = Vault::create(
+            &home,
+            BackendSpec::Local {
+                path: root.join("drive"),
+            },
+            storage(&root),
+            id,
+            b"pw",
+            Geometry::new(1024 * 1024).unwrap(),
+            KdfParams::INSECURE_FAST,
+            settings(),
+        )
+        .await
+        .unwrap();
+        v.confirm_recovery_kit(&words.to_words()).await.unwrap();
+        let p = v.plan_put(&[root.join("a.txt")], "/").unwrap();
+        v.execute_put(p).await.unwrap();
+        v.dir().join("tail.bin")
+    });
+    assert!(copy.exists());
+    let stop = Arc::new(AtomicBool::new(false));
+    let other = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(&copy);
+            }
+        }
+    });
+    let mut wrong = Vec::new();
+    rt.block_on(async {
+        for i in 0..30 {
+            let got = root.join(format!("got{i}"));
+            let mut v = Vault::unlock(&home, id, storage(&root), b"pw", settings())
+                .await
+                .unwrap();
+            match v.get("/a.txt", &got, false).await {
+                Ok(_) => assert_eq!(std::fs::read_to_string(&got).unwrap(), text),
+                Err(e) => wrong.push(format!("{e:?}")),
+            }
+        }
+    });
+    stop.store(true, Ordering::SeqCst);
+    other.join().unwrap();
+    assert!(wrong.is_empty(), "{} of 30: {wrong:?}", wrong.len());
+}
+
 fn walkdir(dir: &Path) -> impl Iterator<Item = (PathBuf, String)> + use<'_> {
     let mut open = vec![dir.to_path_buf()];
     std::iter::from_fn(move || {

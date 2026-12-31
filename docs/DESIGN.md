@@ -2291,7 +2291,7 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 784 passed. 9 are skipped by default: two with very large files, a benchmark, five helpers for other tests, and one that would make macOS's firewall ask |
+| Rust tests (`cargo test --workspace`) | 785 passed. 9 are skipped by default: two with very large files, a benchmark, five helpers for other tests, and one that would make macOS's firewall ask |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
 | Swift tests (`swift test`) | 99 passed and 1 skipped, including the integration tests |
 | `scripts/upgrade-test.py` (the update from a released version, and the way back) | 58 of 58 from build 1, and 61 of 61 from build 2 |
@@ -2316,7 +2316,7 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 | `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before both reviews; 58 of 58 against the stand-in for Google after them |
 | `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before both reviews; 26 of 26 against the stand-in for Google after them |
 | `scripts/live-repair-selftest.sh` (the safety of those two) | 22 of 22 |
-| `scripts/at-once-test.py` (many commands at once) | passed with 14 different seeds. One of them showed a mistake of a change made the same day (§19) |
+| `scripts/at-once-test.py` (many commands at once) | passed with 14 different seeds until 2026-12-26, and with 9 more on 2026-12-30. One of the first showed a mistake of a change made the same day, and one of the others a mistake that every version had (§19) |
 | `scripts/scale-test.py` (100,000 files) | passed. Times and memory are in §19 |
 | Files of more than 4 GiB (`large.rs` of the mount) | passed |
 
@@ -3431,6 +3431,13 @@ is backing up right now". A program that is just being started has a copy of eve
 lock for changes to a vault already waited for that, up to 0.1 seconds. The locks for backups and for mounting now use the same
 code. In the app each backup is a process of its own, so only a test on a very busy Mac met it. **Tests:**
 `a_backup_can_start_right_after_another_one` (core) and `a_vault_can_be_mounted_right_after_it_was_unmounted` (mount).
+
+**A download could stop with "No such file or directory".** Every version since the first one has this mistake. A command that
+reads files keeps a copy of the newest blob on this Mac. It wrote that file and then opened it by its name. If another command
+cleaned up in that moment and removed the file, the download stopped with this error. A second try worked, and nothing in the vault
+was wrong. The same code runs when a vault is opened and when the folder follows a change. Now the file is opened before it gets
+its name, so it stays readable when somebody removes it. `scripts/at-once-test.py` met it with a random order that it had not tried
+before. **Test:** `a_copy_of_the_tail_that_another_program_removes_is_not_missed` (core). Without the fix, all 30 of its downloads fail.
 
 **The test of the app's windows showed them on the screen.** It opened them beside the screen, but macOS moves such a window
 back when it opens, and its dialogs with it. So whoever sat at the Mac could see them while the test ran. Now they are fully

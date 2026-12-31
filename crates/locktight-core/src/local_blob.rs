@@ -62,13 +62,13 @@ impl LocalBlob {
         (hex::encode(whole.finalize()) == sha512_hex).then(|| Self::file(file, len, sums))
     }
 
-    /// The file at `path`, which was just written with `data`.
-    pub fn written(path: &Path, data: &[u8]) -> Result<LocalBlob> {
+    /// The open `file`, which was just written with `data`.
+    pub fn written(file: File, data: &[u8]) -> LocalBlob {
         let sums = data
             .chunks(PART)
             .map(|p| Sha256::digest(p).into())
             .collect();
-        Ok(Self::file(File::open(path)?, data.len() as u64, sums))
+        Self::file(file, data.len() as u64, sums)
     }
 
     /// The encrypted blob in the file at `path`, after its header and every frame were checked.
@@ -222,7 +222,7 @@ mod tests {
         let m = PART as u64;
         for b in [
             LocalBlob::open(&p, n, &sha).unwrap(),
-            LocalBlob::written(&p, &data).unwrap(),
+            LocalBlob::written(File::open(&p).unwrap(), &data),
             LocalBlob::Memory(data.clone().into()),
         ] {
             assert_eq!(b.read_all(5 * PART).unwrap(), data);
@@ -255,7 +255,7 @@ mod tests {
         assert!(b.read(0, 100).is_ok() && !b.is_damaged());
         assert!(b.read(m, m + 1).is_err() && b.is_damaged());
         // Cut short.
-        let b = LocalBlob::written(&p, &data).unwrap();
+        let b = LocalBlob::written(File::open(&p).unwrap(), &data);
         w.set_len(m).unwrap();
         assert!(b.read(2 * m, n).is_err() && b.is_damaged());
     }
