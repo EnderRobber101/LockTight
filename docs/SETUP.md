@@ -144,6 +144,12 @@ simpler to upload all changes before you update.
 
 ## Questions
 
+- **What are the daily Google Drive upload and download limits?** Under normal use (default `40+2`
+  parity), you can upload about **700 GB/day** and download about **1 TiB/day** of uncached data.
+  The upload and download daily caps are separate, and Google's API rate limit (325,000 quota
+  units/min) leaves plenty of headroom even at gigabit speeds. See [LIMITS.md](LIMITS.md) for the
+  full breakdown, why one large file makes hundreds of API requests, and how frequent small uploads
+  affect your daily budget.
 - **Google signed LockTight out.** Click **Sign In with Google** in the app. Nothing is lost, and what
   waited continues.
 - **"One step is left".** Google Drive is not turned on for your project yet. Do step 2.3, wait a

@@ -100,6 +100,7 @@ Requires **macOS 14 or later on Apple silicon** (M1+).
 | [docs/SETUP.md](docs/SETUP.md) | First-time install, Google Drive setup, creating a vault, adding a second Mac, updating, and FAQ |
 | [docs/USAGE.md](docs/USAGE.md) | Building from source, Mac app guide, full CLI & Finder mount reference, backups, and local storage layout |
 | [docs/GOOGLE_OAUTH_SETUP.md](docs/GOOGLE_OAUTH_SETUP.md) | Manual Google Cloud OAuth setup and troubleshooting |
+| [docs/LIMITS.md](docs/LIMITS.md) | Real-world Google Drive daily upload/download limits, API quota units, and LockTight overhead |
 | [docs/TESTING.md](docs/TESTING.md) | Rust/Swift test suites, chaos/scale tests, Finder mount smoke tests, and live Google Drive tests |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, module breakdown, and what the tests cover |
 | [docs/DESIGN.md](docs/DESIGN.md) | Threat model, cryptography spec, file formats, review findings, and known limitations |

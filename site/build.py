@@ -19,6 +19,7 @@ DOCS = [
     ("SETUP.md", "setup", "Setup Guide", "First-time install, Google Drive connection, creating a vault, adding another Mac, updating, and FAQ."),
     ("USAGE.md", "usage", "Usage & CLI Reference", "Building from source, Mac app walkthrough, full CLI & Finder mount reference, backups, and local storage."),
     ("GOOGLE_OAUTH_SETUP.md", "google-oauth-setup", "Google OAuth Setup", "Manual step-by-step Google Cloud Desktop OAuth client setup and troubleshooting."),
+    ("LIMITS.md", "limits", "Google Drive & App Limits", "Real-world daily upload/download limits, Google Drive API quota units, and LockTight overhead."),
     ("TESTING.md", "testing", "Testing", "Automated Rust/Swift suites, chaos and scale runs, Finder mount smoke tests, and live Drive scripts."),
     ("ARCHITECTURE.md", "architecture", "Architecture", "System architecture, crate and app module breakdown, and what each test suite verifies."),
     ("DESIGN.md", "design", "Design & Threat Model", "Threat model, cryptographic design, file formats, review findings, and known limitations."),
