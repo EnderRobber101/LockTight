@@ -1,6 +1,5 @@
 mod common;
 
-use base64::Engine as _;
 use common::*;
 use locktight_share::acl::{CompiledAcl, NetworkClass, classify_ip, verify_credentials};
 use locktight_share::config::{
@@ -11,15 +10,12 @@ use locktight_share::fs::{MemoryShareFs, TransferKind};
 use locktight_share::server::ShareServer;
 use locktight_share::tls::{generate_self_signed, missing_ips};
 use locktight_share::tracker::{AttemptOutcome, ConnectionTracker, IpFilter, IpLogQuery, IpSort};
-use rustls::ClientConfig;
-use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::ServerName;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
 #[test]
 fn encrypted_config_roundtrip_tamper_and_v1_compat() {
@@ -766,18 +762,9 @@ async fn tls12_is_rejected_and_active_client_disconnects_on_block() {
     .unwrap();
     cfg = started;
     let addr = handle.listen_addr().unwrap();
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(&cfg.tls.as_ref().unwrap().cert_der_b64)
-        .unwrap();
 
-    // 1. TLS 1.2-only client must be rejected by our TLS 1.3-only server.
-    let tls12_cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier(der)))
-        .with_no_client_auth();
-    let tls12_conn = TlsConnector::from(Arc::new(tls12_cfg));
+    // 1. A client that only has TLS 1.2 is refused, unless the person allows it (`engine.rs`).
+    let tls12_conn = old_device(&cfg.tls.as_ref().unwrap().cert_der_b64);
     let tcp = TcpStream::connect(addr).await.unwrap();
     let sni = ServerName::try_from("127.0.0.1").unwrap();
     assert!(

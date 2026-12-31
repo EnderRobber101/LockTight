@@ -61,8 +61,9 @@ please treat this as an experimental project. You can read the full details in
   or sleep, offline pinned files, Recently Deleted restore, Clean Up (`gc`/`defrag`), a "What
   Google Sees" view, and local-only Problem Reports stripped of file and account names.
 - [x] **Local Sharing (optional, off by default):** Opens chosen folders of the unlocked vault on your
-  phone, tablet, or another computer in the same network or VPN, through WebDAV over HTTPS (TLS 1.3)
-  with a separate login per folder and a list of allowed devices. Not tried with other devices yet.
+  phone, tablet, or another computer in the same network or VPN, through WebDAV over HTTPS (TLS 1.3, and
+  TLS 1.2 for Finder only if you allow it) with a separate login per folder and a list of allowed devices.
+  Tried with GNOME Files and Infuse so far.
 
 Requires **macOS 14 or later on Apple silicon** (M1+).
 
@@ -132,8 +133,7 @@ docs/                   Setup, usage, testing, architecture, design, and crypto 
 - [ ] Finish live Google Drive testing for the remaining edge cases (multiple Macs on one vault,
   full 40+2 parity groups, live damage/repair on a dedicated test account, real Touch ID testing,
   and long sleep/outage runs).
-- [ ] Try Local Sharing with real devices: an iPhone, Finder on another Mac, Tailscale/NetBird, and
-  Bonjour.
+- [ ] Try Local Sharing with real devices: an iPhone, another Mac, Tailscale/NetBird, and Bonjour.
 - [ ] Publish signed Build 2+ DMG installers built cleanly from tagged commits (and optional Intel
   `x86_64` universal builds if there's interest).
 

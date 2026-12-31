@@ -46,7 +46,7 @@ impl WriteGate {
 ///
 /// A program that starts another one shares its open files with it for a moment, so a lock can
 /// outlast its holder by a little. That is waited for.
-pub(crate) fn try_lock(path: &Path) -> Result<Option<std::fs::File>> {
+pub fn try_lock(path: &Path) -> Result<Option<std::fs::File>> {
     for _ in 0..5 {
         if let Some(f) = lock_now(path)? {
             return Ok(Some(f));

@@ -11,6 +11,8 @@ final class SharingTests: XCTestCase {
                        #"{"ask":{"change":{"bind_interfaces":[],"idle_auto_off_minutes":0},"do":"set"},"cmd":"sharing"}"#)
         XCTAssertEqual(try s(.set(SharingChange(lockBehavior: .stayOn, aclMode: .blocklist))),
                        #"{"ask":{"change":{"acl_mode":"blocklist","lock_behavior":"stay_on_when_unlocked"},"do":"set"},"cmd":"sharing"}"#)
+        XCTAssertEqual(try s(.set(SharingChange(allowTls12: true))),
+                       #"{"ask":{"change":{"allow_tls12":true},"do":"set"},"cmd":"sharing"}"#)
         // Without a password a share keeps the one that it has.
         XCTAssertEqual(try s(.share(ShareDraft(id: "7", slug: "a", rootPath: "/A", mode: .dropBox, username: "u"))),
                        #"{"ask":{"do":"share","share":{"id":"7","mode":"drop_box","root_path":"\/A","slug":"a","username":"u"}},"cmd":"sharing"}"#)
@@ -19,6 +21,19 @@ final class SharingTests: XCTestCase {
         XCTAssertEqual(try s(.devices(DeviceQuery(page: 2, sort: .address, filter: .blocked, expandIp: "::1"))),
                        #"{"ask":{"do":"devices","query":{"expand_ip":"::1","filter":"blocked","page":2,"page_size":50,"sort":"ip_asc"}},"cmd":"sharing"}"#)
         XCTAssertEqual(try s(.sleep), #"{"ask":{"do":"sleep"},"cmd":"sharing"}"#)
+    }
+
+    /// A vault that was opened by an earlier version, or in Terminal with one, is shown as well.
+    func testAnEarlierHelperKnowsNothingOfTls12() throws {
+        let of110 = #"""
+            {"on":true,"port":8443,"lock_behavior":"reset_off","idle_auto_off_minutes":60,"prevent_idle_sleep":false,"advertise_bonjour":false,
+             "bind_interfaces":[],"acl_mode":"allowlist","allowlist":[],"blocklist":[],"shares":[],"networks":[]}
+            """#
+        XCTAssertNil(try LT.decoder.decode(SharingState.self, from: Data(of110.utf8)).allowTls12)
+        for on in [true, false] {
+            let now = of110.replacingOccurrences(of: "{\"on\":true", with: "{\"allow_tls12\":\(on),\"on\":true")
+            XCTAssertEqual(try LT.decoder.decode(SharingState.self, from: Data(now.utf8)).allowTls12, on)
+        }
     }
 
     func testWaysToAShare() {
@@ -33,14 +48,56 @@ final class SharingTests: XCTestCase {
         s.port = 8444
         // The addresses that work, and none of a network that sharing does not use.
         XCTAssertEqual(s.ways(to: photos).map(\.url), ["https://192.168.1.20:8444/photos/", "https://[fd12::20]:8444/photos/"])
+        // The same ones for the Files app of GNOME.
+        XCTAssertEqual(s.ways(to: photos).map(\.davs), ["davs://192.168.1.20:8444/photos/", "davs://[fd12::20]:8444/photos/"])
+        // In parts, for apps that ask for each of them. An address has no brackets then.
+        XCTAssertEqual(s.ways(to: photos).map(\.host), ["192.168.1.20", "fd12::20"])
+        XCTAssertEqual(s.ways(to: photos).map { "\($0.port) \($0.path)" }, ["8444 photos", "8444 photos"])
         s.hostName = "my-mac.local"
         XCTAssertEqual(s.ways(to: photos).map(\.url).first, "https://my-mac.local:8444/photos/")
+        XCTAssertEqual(s.ways(to: photos).first?.host, "my-mac.local")
         XCTAssertEqual(s.ways(to: photos).map(\.isName), [true, false, false])
         // Devices in a VPN do not know the name of this Mac.
         s.networks = [ShareNetwork(interface: "utun4", kind: .tailscale, addresses: [.init(ip: "100.70.12.5", network: "100.64.0.0/10")])]
         XCTAssertEqual(s.ways(to: photos).map(\.url), ["https://100.70.12.5:8444/photos/"])
         s.networks = []
         XCTAssertEqual(s.ways(to: photos), [])
+    }
+
+    /// What the firewall of macOS 26 says, word for word.
+    func testFirewall() async {
+        let on = "Firewall is enabled. (State = 1) \n", off = "Firewall is disabled. (State = 0)\n"
+        let all = "Firewall is blocking all non-essential incoming connections. (State = 2)\n"
+        let some = "Firewall has block all state set to disabled.\n", none = "Firewall has block all state set to enabled.\n"
+        let path = "/Applications/LockTight.app/Contents/Helpers/locktight"
+        let no = "Incoming connection to \(path) is blocked. \n", yes = "Incoming connection to \(path) is permitted. \n"
+        XCTAssertEqual(Firewall.blocks(state: on, all: some, rule: no), true)
+        XCTAssertEqual(Firewall.blocks(state: on, all: some, rule: yes), false)
+        XCTAssertEqual(Firewall.blocks(state: on, all: none, rule: yes), true)
+        XCTAssertEqual(Firewall.blocks(state: all, all: none, rule: yes), true)
+        // The rule stays in its list while it is off.
+        XCTAssertEqual(Firewall.blocks(state: off, all: none, rule: no), false)
+        // The name of a folder is not an answer.
+        XCTAssertEqual(Firewall.blocks(state: on, all: some, rule: "Incoming connection to /is blocked/locktight is permitted. \n"), false)
+        // Nobody is warned because of an answer that LockTight does not know.
+        XCTAssertNil(Firewall.blocks(state: on, all: some, rule: "The application is not part of the firewall \n"))
+        XCTAssertNil(Firewall.blocks(state: "", all: "", rule: no))
+        // This Mac's own firewall answers, whatever it says.
+        let real = await Firewall.blocks(URL(fileURLWithPath: "/usr/bin/true"))
+        XCTAssertNotNil(real)
+    }
+
+    func testWhoCanComeIn() {
+        let lan = ShareNetwork(interface: "en0", kind: .lan, addresses: [.init(ip: "192.168.1.20", network: "192.168.1.0/24")])
+        let here = ShareNetwork(interface: "lo0", kind: .thisMac, addresses: [.init(ip: "127.0.0.1", network: "127.0.0.0/8")])
+        XCTAssertTrue(SharingState(on: true, networks: [here, lan]).reachesOthers)
+        XCTAssertFalse(SharingState(on: false, networks: [here, lan]).reachesOthers)
+        XCTAssertFalse(SharingState(on: true, networks: [here]).reachesOthers)
+        var unused = lan, taken = lan
+        unused.used = false
+        taken.addresses[0].error = "The port is used by another program."
+        XCTAssertFalse(SharingState(on: true, networks: [here, unused]).reachesOthers)
+        XCTAssertFalse(SharingState(on: true, networks: [here, taken]).reachesOthers)
     }
 
     func testSuggestedNames() {
@@ -97,6 +154,9 @@ final class SharingTests: XCTestCase {
         XCTAssertEqual(d(.wrongLogin, allowed: true), .wrongLogin)
         XCTAssertEqual(d(.tooManyTries, allowed: true), .wrongLogin)
         XCTAssertEqual(d(.noTls, allowed: true), .trouble)
+        XCTAssertEqual(d(.oldTls, allowed: true), .oldTls)
+        XCTAssertEqual(d(.oldTls, allowed: true, open: 1), .connected)
+        XCTAssertEqual(d(.oldTls, allowed: false), .waiting)
         XCTAssertEqual(d(.allowed, allowed: true, open: 1), .connected)
         XCTAssertEqual(d(.blocked, allowed: false, blocked: true), .blocked)
         // The rule that counts is the one of now, and not how the last attempt ended.
@@ -228,6 +288,25 @@ extension IntegrationTests {
         sum = try await status()
         XCTAssertEqual(sum?.clients, 1)
         XCTAssertEqual(sum?.waiting, 0)
+
+        // A device that only has TLS 1.2 comes in while the person allows it, and not a moment longer.
+        XCTAssertEqual(s.allowTls12, false)
+        let old = TestDevice(user: "sam", password: secret, expect: print, tls12: true)
+        let refusedOld = await old.ask("GET", url + "sea.txt")
+        XCTAssertTrue(refusedOld.failed)
+        devices = try await ctl.send(.sharing(.devices(DeviceQuery(expandIp: "127.0.0.1"))), as: ShareDevices.self)
+        XCTAssertEqual(devices.items[0].events?.first?.outcome, .oldTls)
+        s = try await ask(.set(SharingChange(allowTls12: true)))
+        XCTAssertEqual(s.allowTls12, true)
+        let letIn = await old.ask("GET", url + "sea.txt")
+        XCTAssertEqual(letIn.text, "a day at the sea")
+        XCTAssertEqual(old.fingerprint, print)
+        s = try await ask(.set(SharingChange(allowTls12: false)))
+        let outAgain = await old.ask("GET", url + "sea.txt")
+        XCTAssertTrue(outAgain.failed)
+        old.end()
+        let newer = await sam.ask("GET", url + "sea.txt")
+        XCTAssertEqual(newer.status, 200)
 
         // With writing allowed, a file from there is one more change that waits for its upload.
         s = try await ask(.share(ShareDraft(id: share.id, slug: "photos", rootPath: "/Photos", mode: .readWrite, username: "sam")))

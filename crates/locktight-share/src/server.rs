@@ -1,5 +1,6 @@
-//! Live TLS 1.3 WebDAV HTTPS server with pre-TLS IP ACL enforcement, instant connection
-//! abort on block/stop/lock, live config hot-reload, and idle auto-off watchdog.
+//! Live WebDAV HTTPS server (TLS 1.3, and TLS 1.2 if the person allows it) with pre-TLS IP ACL
+//! enforcement, instant connection abort on block/stop/lock, live config hot-reload, and idle
+//! auto-off watchdog.
 
 use crate::acl::{AclDecision, CompiledAcl};
 use crate::config::{ShareConfig, ShareEntry};
@@ -23,6 +24,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
 /// About how long the first line and the headers of a request can be.
 const MAX_HEAD: usize = 64 * 1024;
@@ -149,7 +151,7 @@ impl ShareServer {
         })
     }
 
-    /// Start the TLS 1.3 WebDAV server bound to `bind_addr` (e.g. `127.0.0.1:0` in tests).
+    /// Start the WebDAV server bound to `bind_addr` (e.g. `127.0.0.1:0` in tests).
     /// Generates a self-signed certificate if `config.tls` is `None`.
     pub async fn start(
         bind_addr: SocketAddr,
@@ -176,7 +178,8 @@ impl ShareServer {
 
 fn acceptor_for(config: &ShareConfig) -> Result<TlsAcceptor> {
     let tls = config.tls.as_ref();
-    build_tls_acceptor(tls.ok_or_else(|| ShareError::Tls("missing TLS certificate".into()))?)
+    let tls = tls.ok_or_else(|| ShareError::Tls("missing TLS certificate".into()))?;
+    build_tls_acceptor(tls, config.allow_tls12)
 }
 
 /// A folder of its own for uploads that are still coming in. Nobody else can look into it, and
@@ -264,11 +267,14 @@ async fn serve(state: Arc<WebDavState>, acceptor: TlsAcceptor, stream: TcpStream
     let timing = state.timing;
     let work = async move {
         let tls = match tokio::time::timeout(timing.handshake, acceptor.accept(stream)).await {
-            Ok(Ok(tls)) => tls,
-            _ => {
-                let failed = AttemptOutcome::TlsFailed;
-                return state.tracker.record(peer.ip, failed, None, None);
-            }
+            Ok(Ok(tls)) if may_stay(&state, peer, &tls) => Ok(tls),
+            Ok(Ok(_)) => Err(AttemptOutcome::OldTls),
+            Ok(Err(e)) => Err(why_no_tls(&e)),
+            Err(_) => Err(AttemptOutcome::TlsFailed),
+        };
+        let tls = match tls {
+            Ok(tls) => tls,
+            Err(why) => return state.tracker.record(peer.ip, why, None, None),
         };
         let service = service_fn(move |req| {
             let state = state.clone();
@@ -295,6 +301,27 @@ async fn serve(state: Arc<WebDavState>, acceptor: TlsAcceptor, stream: TcpStream
     // as the list is empty.
     if cut && let Some(socket) = socket {
         crate::cut::end(socket).await;
+    }
+}
+
+/// Whether a new connection can go on with its version of TLS. TLS 1.2 may have been switched off
+/// since it began. From here on it is cut when that happens, see [`ShareHandle::update_config`].
+fn may_stay(state: &WebDavState, peer: Peer, tls: &TlsStream<TcpStream>) -> bool {
+    if tls.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
+        return true;
+    }
+    let config = state.config.read().unwrap();
+    if config.allow_tls12 {
+        state.gate.uses_tls12(peer.conn);
+    }
+    config.allow_tls12
+}
+
+fn why_no_tls(e: &std::io::Error) -> AttemptOutcome {
+    match e.get_ref().and_then(|e| e.downcast_ref()) {
+        // Nothing that the device can do is good enough for this server.
+        Some(rustls::Error::PeerIncompatible(_)) => AttemptOutcome::OldTls,
+        _ => AttemptOutcome::TlsFailed,
     }
 }
 
@@ -377,15 +404,18 @@ impl ShareHandle {
         !self.state().gate.is_stopped()
     }
 
-    /// Hot-reload shares and ACL rules (immediately disconnecting any newly blocked IPs, and
-    /// everyone who uses a share that was changed or switched off). A new port or other addresses
-    /// need [`Self::listen_on`] too.
+    /// Hot-reload shares and ACL rules (immediately disconnecting any newly blocked IPs, everyone
+    /// who uses a share that was changed or switched off, and everyone with TLS 1.2 if that is not
+    /// allowed any more). A new port or other addresses need [`Self::listen_on`] too.
     pub fn update_config(&self, new: ShareConfig) -> Result<()> {
         new.validate()?;
         let acl = CompiledAcl::compile(&new.acl)?;
         let state = self.state();
-        let new_cert = state.config.read().unwrap().tls != new.tls;
-        let acceptor = match new_cert {
+        let (new_cert, new_versions) = {
+            let old = state.config.read().unwrap();
+            (old.tls != new.tls, old.allow_tls12 != new.allow_tls12)
+        };
+        let acceptor = match new_cert || new_versions {
             true => Some(acceptor_for(&new)?),
             false => None,
         };
@@ -397,10 +427,16 @@ impl ShareHandle {
             let changed = old.shares.iter().filter(|o| differs(o, &config));
             let changed: Vec<String> = changed.map(|o| o.id.clone()).collect();
             state.gate.change(acl, &changed);
+            // A handshake that is still going on ends in `may_stay`, which waits for this lock.
+            if !config.allow_tls12 {
+                state.gate.cut_tls12();
+            }
             changed
         };
         if let Some(a) = acceptor {
             *self.inner.shared.acceptor.write().unwrap() = a;
+        }
+        if new_cert {
             state.gate.cut_all();
         }
         for id in &changed {

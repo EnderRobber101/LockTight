@@ -697,19 +697,11 @@ fn save_state(dir: &Path, s: &BackupState) -> Result<()> {
 
 /// Only one process at a time makes, moves or deletes a backup.
 fn run_lock(dir: &Path) -> Result<std::fs::File> {
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("run.lock"))?;
-    use std::os::fd::AsRawFd;
-    // SAFETY: flock on a valid descriptor we own.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Refused(
+    crate::write_gate::try_lock(&dir.join("run.lock"))?.ok_or_else(|| {
+        Error::Refused(
             "this Mac is backing up right now. Wait until it is done, or stop it first".into(),
-        ));
-    }
-    Ok(f)
+        )
+    })
 }
 
 fn new_record() -> String {
@@ -2926,6 +2918,22 @@ impl Backup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that is just being started has a copy of the lock for a moment. The next backup
+    /// waits for that.
+    #[test]
+    fn a_backup_can_start_right_after_another_one() {
+        let d = tempfile::tempdir().unwrap();
+        let copy = run_lock(d.path()).unwrap();
+        let program = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(copy);
+        });
+        let _next = run_lock(d.path()).unwrap();
+        program.join().unwrap();
+        // Two at the same time are still refused.
+        assert!(matches!(run_lock(d.path()), Err(Error::Refused(_))));
+    }
 
     #[test]
     fn blobs_are_emptied_only_if_fewer_are_left() {

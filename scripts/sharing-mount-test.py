@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Sharing with macOS's own WebDAV client, the one that Finder uses.
+"""Local Sharing with macOS's own WebDAV client.
 
     scripts/sharing-mount-test.py              LT=/path/to/locktight tests another build
 
@@ -9,8 +9,10 @@ with it as people do: copies, names in other scripts, folders, files with Finder
 Mac apps do, a read-only and an upload-only share, a folder with many files, and switching sharing
 off during a copy. After each change it looks into the vault's own folder.
 
-A Mac makes its certificate itself, and `mount_webdav` would ask a person about it. So a small relay
-on 127.0.0.1 adds the encryption, with macOS's own `openssl`, after it has compared the fingerprint.
+macOS's client has no TLS 1.3, so Finder needs the switch for older encryption (docs/LOCAL_SHARING.md,
+section 10). It also asks a person about the certificate, and no test can answer that. So a small relay
+on 127.0.0.1 adds the encryption, with macOS's own `openssl`, after it has compared the fingerprint:
+TLS 1.2 for a short part, and TLS 1.3 for the rest.
 
 Touches nothing else: no Google Drive, no ~/LockTight, no existing vault, no other network. All of it
 is removed at the end. The first run from a terminal app may make macOS ask whether that app may
@@ -129,6 +131,7 @@ class Relay:
 
     slow = False
     on = True  # off: takes no more connections, like LockTight when sharing is off
+    tls = "-tls1_3"
 
     def __init__(self, port):
         self.to = f"127.0.0.1:{port}"
@@ -150,7 +153,7 @@ class Relay:
         self.listener.close()
 
     def one(self, c):
-        p = subprocess.Popen([OPENSSL, "s_client", "-quiet", "-tls1_3", "-connect", self.to], bufsize=0,
+        p = subprocess.Popen([OPENSSL, "s_client", "-quiet", self.tls, "-connect", self.to], bufsize=0,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         def back():
@@ -200,6 +203,38 @@ def mount(url, where, user, password):
     code = os.waitpid(pid, 0)[1]
     os.close(fd)
     return None if code == 0 else f"mount_webdav: {code}"
+
+
+def curl(url, password, *more):
+    """What macOS's own `curl` gets: the number of the answer, or 000 without a connection."""
+    r = subprocess.run(["/usr/bin/curl", "-skK", "-", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", *more, url],
+                       input=f'user = "sam:{password}"\n', capture_output=True, text=True)
+    return r.stdout
+
+
+def older_encryption(v, relay, w, port, password):
+    """Finder has TLS 1.2 and nothing newer. It gets in while the person allows that."""
+    section("Programs with TLS 1.2 and nothing newer, such as Finder")
+    url, old = f"https://127.0.0.1:{port}/ro/Sub/hello.txt", ("--tls-max", "1.2")
+    check("TLS 1.3 works without the switch", curl(url, password) == "200")
+    check("TLS 1.2 does not", curl(url, password, *old) == "000")
+    outcomes = [d["last_outcome"] for d in v.ask(do="devices", query={})["items"]]
+    check("the app can say why", outcomes == ["old_tls"], outcomes)
+    v.ask(do="set", change={"allow_tls12": True})
+    check("with the switch it does", curl(url, password, *old) == "200")
+    relay.tls, where = "-tls1_2", f"{w}/old"
+    why = mount(f"http://127.0.0.1:{relay.port}/rw/", where, "sam", password)
+    try:
+        if check("macOS mounts a share with it", why is None and is_mounted(where), why):
+            write(f"{where}/with TLS 1.2.txt", b"x" * 300_000)
+            check("a file goes into the vault", arrives(f"{v.mnt}/Work/with TLS 1.2.txt", b"x" * 300_000))
+            check("and one comes out", read(f"{where}/Sub/hello.txt") == b"hello\n")
+    finally:
+        unmount(where)
+        relay.tls = "-tls1_3"
+    os.unlink(f"{v.mnt}/Work/with TLS 1.2.txt")
+    v.ask(do="set", change={"allow_tls12": False})
+    check("without the switch it does not again", curl(url, password, *old) == "000" and curl(url, password) == "200")
 
 
 def mounts():
@@ -355,6 +390,8 @@ def run(w):
         if not check("the certificate is the one that the app shows",
                      relay.fingerprint() == state["certificate"]["fingerprint"]):
             return
+        older_encryption(v, relay, w, port, password)
+        section("macOS's client with TLS 1.3")
         for slug, where in points.items():
             why = mount(f"http://127.0.0.1:{relay.port}/{slug}/", where, "sam", password)
             if not check(f"macOS mounts the share {slug}", why is None and is_mounted(where), why):

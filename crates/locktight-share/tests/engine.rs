@@ -187,6 +187,24 @@ impl Site {
         self.ask(method, path, headers, body).await.status
     }
 
+    fn certificate(&self) -> &str {
+        &self.config.tls.as_ref().unwrap().cert_der_b64
+    }
+
+    fn old_device(&self) -> TlsConnector {
+        old_device(self.certificate())
+    }
+
+    fn allow_tls12(&mut self, on: bool) {
+        self.config.allow_tls12 = on;
+        self.handle.update_config(self.config.clone()).unwrap();
+    }
+
+    /// What came of the last attempt.
+    fn last_outcome(&self) -> AttemptOutcome {
+        self.handle.query_ips(&IpLogQuery::default()).items[0].last_outcome
+    }
+
     fn incoming(&self) -> Vec<String> {
         let all = std::fs::read_dir(self.temp.path().join("incoming")).unwrap();
         all.map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -287,11 +305,13 @@ async fn a_file_that_changes_while_it_is_sent_ends_the_download() {
     assert!(!got.contains(&2));
 }
 
+const TLS12_OFF: &str = "TLS 1.2 not allowed any more";
+
 /// Turning off, blocking and changing a share end what is running, at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_download_is_cut_by_everything_that_should_cut_it() {
     type Change = fn(&mut ShareConfig);
-    let cases: [(&str, Option<Change>); 9] = [
+    let cases: [(&str, Option<Change>); 10] = [
         ("stop", None),
         ("block", Some(|c| c.acl.blocklist.push("127.0.0.1".into()))),
         ("not allowed any more", Some(|c| c.acl.allowlist.clear())),
@@ -310,11 +330,16 @@ async fn a_running_download_is_cut_by_everything_that_should_cut_it() {
             "other certificate",
             Some(|c| c.tls = Some(generate_self_signed(&[], &[]).unwrap().stored)),
         ),
+        (TLS12_OFF, Some(|c| c.allow_tls12 = false)),
     ];
     for (what, change) in cases {
-        let s = site(&[("a", RO), ("b", RO)]).await;
+        let mut s = site(&[("a", RO), ("b", RO)]).await;
         s.fs.inner.add_file("/a/film", &vec![7u8; 60_000_000]);
         s.fs.slow.store(5, Ordering::Relaxed);
+        if what == TLS12_OFF {
+            s.allow_tls12(true);
+            s.conn = s.old_device();
+        }
         let mut c = s.client().await;
         let auth = login("a");
         let auth = [("Authorization", auth.as_str())];
@@ -1365,8 +1390,7 @@ async fn a_new_certificate_is_used_at_once() {
     // A client that knows the old one does not accept it, and that is written down.
     assert!(Client::connect(s.addr, &s.conn).await.is_err());
     until("it is in the list", || {
-        let all = s.handle.query_ips(&IpLogQuery::default());
-        all.items[0].last_outcome == AttemptOutcome::TlsFailed
+        s.last_outcome() == AttemptOutcome::TlsFailed
     })
     .await;
     let conn = tls_connector_for(&new.tls.as_ref().unwrap().cert_der_b64);
@@ -1395,6 +1419,182 @@ async fn the_key_exchange_is_post_quantum() {
     );
     let group = tls.negotiated_key_exchange_group().unwrap().name();
     assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+}
+
+/// TLS 1.2 is for the devices that the person lets in by it. The others notice nothing.
+#[tokio::test]
+async fn tls_1_2_gets_in_only_while_the_person_allows_it() {
+    let mut s = site(&[("a", RO)]).await;
+    s.fs.inner.add_file("/a/x", b"x");
+    let (auth, wrong) = (login("a"), basic_auth("a", "a-passwort"));
+    let auth = [("Authorization", auth.as_str())];
+    let old = s.old_device();
+    let mut new = s.client().await;
+    assert!(!s.config.allow_tls12);
+    assert!(Client::connect(s.addr, &old).await.is_err());
+    // The person learns that it has nothing to do with the certificate.
+    until("it is in the list", || {
+        s.last_outcome() == AttemptOutcome::OldTls
+    })
+    .await;
+
+    s.allow_tls12(true);
+    let mut c = Client::connect(s.addr, &old).await.unwrap();
+    let r = c.ask("GET", "/a/x", &auth, b"").await.unwrap();
+    assert_eq!((r.status, r.text().as_str()), (200, "x"));
+    let (_, tls) = c.tls.get_ref();
+    assert_eq!(
+        tls.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
+    assert_eq!(
+        tls.negotiated_cipher_suite().unwrap().suite(),
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    );
+    // It needs the same login as every other device.
+    let wrong = [("Authorization", wrong.as_str())];
+    let r = c.ask("GET", "/a/x", &wrong, b"").await.unwrap();
+    assert_eq!(r.status, 401);
+
+    // Whoever has both gets the better one, with the exchange that is post-quantum.
+    let both = [&rustls::version::TLS12, &rustls::version::TLS13];
+    let both = device_with(&both, s.certificate());
+    let d = Client::connect(s.addr, &both).await.unwrap();
+    let (_, tls) = d.tls.get_ref();
+    assert_eq!(
+        tls.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    let group = tls.negotiated_key_exchange_group().unwrap().name();
+    assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+
+    s.allow_tls12(false);
+    assert!(c.ask("GET", "/a/x", &auth, b"").await.is_err());
+    assert!(Client::connect(s.addr, &old).await.is_err());
+    // This one was there all the time.
+    let r = new.ask("GET", "/a/x", &auth, b"").await.unwrap();
+    assert_eq!(r.status, 200);
+}
+
+/// The device has the right keys then, and gets nothing by them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handshake_that_began_before_tls_1_2_was_switched_off_leads_nowhere() {
+    use std::io::{Read, Write};
+    let mut s = site(&[("a", RO)]).await;
+    s.fs.inner.add_file("/a/x", b"x");
+    let request = format!(
+        "GET /a/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: {}\r\n\r\n",
+        login("a")
+    );
+    for off in [false, true] {
+        s.allow_tls12(true);
+        let mut tcp = std::net::TcpStream::connect(s.addr).unwrap();
+        let name = "127.0.0.1".try_into().unwrap();
+        let config = s.old_device().config().clone();
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        tls.write_tls(&mut tcp).unwrap();
+        while !tls.wants_write() {
+            assert!(tls.read_tls(&mut tcp).unwrap() > 0);
+            tls.process_new_packets().unwrap();
+        }
+        assert!(tls.is_handshaking());
+        s.allow_tls12(!off);
+        let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+        let sent = stream.write_all(request.as_bytes());
+        let mut got = Vec::new();
+        let end = stream.read_to_end(&mut got);
+        let got = String::from_utf8_lossy(&got);
+        if off {
+            assert!(sent.is_err() || end.is_err(), "{got}");
+            assert_eq!(got, "");
+            until("it is in the list", || {
+                s.last_outcome() == AttemptOutcome::OldTls
+            })
+            .await;
+        } else {
+            assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
+        }
+    }
+}
+
+/// The first message of a device that has this version, and none that is newer.
+fn hello(version: u16, ciphers: &[u16]) -> Vec<u8> {
+    fn with_length(bytes: usize, content: &[u8]) -> Vec<u8> {
+        let length = (content.len() as u32).to_be_bytes();
+        [&length[4 - bytes..], content].concat()
+    }
+    let numbers = |all: &[u16]| {
+        all.iter()
+            .flat_map(|n| n.to_be_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let extension =
+        |kind: u16, content: &[u8]| [&kind.to_be_bytes()[..], &with_length(2, content)].concat();
+    let extensions = [
+        // X25519 and P-256.
+        extension(10, &with_length(2, &numbers(&[0x001d, 0x0017]))),
+        extension(11, &[1, 0]),
+        // ECDSA with P-256 and SHA-256.
+        extension(13, &with_length(2, &numbers(&[0x0403]))),
+    ]
+    .concat();
+    let body = [
+        &version.to_be_bytes()[..],
+        &[7; 32],
+        &[0],
+        &with_length(2, &numbers(ciphers)),
+        &[1, 0],
+        &with_length(2, &extensions),
+    ]
+    .concat();
+    let message = [&[1][..], &with_length(3, &body)].concat();
+    [&[22, 3, 1][..], &with_length(2, &message)].concat()
+}
+
+/// The switch is for TLS 1.2 as it is safe today. Nothing older comes in by it.
+#[tokio::test]
+async fn nothing_that_is_broken_gets_in_by_the_switch() {
+    let mut s = site(&[("a", RO)]).await;
+    /// The first bytes of the answer.
+    async fn answer(s: &Site, version: u16, ciphers: &[u16]) -> Vec<u8> {
+        let mut tcp = TcpStream::connect(s.addr).await.unwrap();
+        tcp.write_all(&hello(version, ciphers)).await.unwrap();
+        let mut got = vec![0; 4096];
+        let n = tcp.read(&mut got).await.unwrap();
+        got.truncate(n);
+        got
+    }
+    // An alert that ends the connection, with its number.
+    let refused = |got: &[u8]| (got[0] == 21 && got[5] == 2).then(|| got[6]);
+    const PROTOCOL_VERSION: Option<u8> = Some(70);
+    const HANDSHAKE_FAILURE: Option<u8> = Some(40);
+    const GOOD: [u16; 2] = [0xc02c, 0xc02b];
+
+    let got = answer(&s, 0x0303, &GOOD).await;
+    assert_eq!(refused(&got), PROTOCOL_VERSION);
+    s.allow_tls12(true);
+    for (what, version) in [("SSL 3", 0x0300), ("TLS 1.0", 0x0301), ("TLS 1.1", 0x0302)] {
+        let got = answer(&s, version, &GOOD).await;
+        assert_eq!(refused(&got), PROTOCOL_VERSION, "{what}");
+    }
+    for (what, cipher) in [
+        ("RSA for the keys", 0x009c),
+        ("CBC", 0xc009),
+        ("CBC with SHA-256", 0xc023),
+        ("3DES", 0xc008),
+        ("RC4", 0xc007),
+        ("no encryption", 0xc006),
+    ] {
+        let got = answer(&s, 0x0303, &[cipher]).await;
+        assert_eq!(refused(&got), HANDSHAKE_FAILURE, "{what}");
+    }
+    assert_eq!(s.last_outcome(), AttemptOutcome::OldTls);
+
+    // A record of the handshake with a server hello in it. The end of its random number tells a
+    // device with TLS 1.3 that somebody in between made it use TLS 1.2 (RFC 8446, section 4.1.3).
+    let got = answer(&s, 0x0303, &GOOD).await;
+    assert_eq!((got[0], got[5], &got[9..11]), (22, 2, &[3, 3][..]));
+    assert_eq!(&got[35..43], b"DOWNGRD\x01");
 }
 
 #[tokio::test]

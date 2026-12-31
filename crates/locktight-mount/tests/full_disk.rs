@@ -20,6 +20,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use small_disk::SmallDisk;
 use std::collections::BTreeMap;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -663,7 +664,18 @@ async fn one_file_that_cannot_be_written_does_not_stop_the_others() {
     for key in &bad {
         let at = fx.disk.path().join(format!("data/{key}"));
         let f = std::fs::OpenOptions::new().write(true).open(at).unwrap();
-        f.set_len(60_000).unwrap_err();
+        // macOS gives some room back a moment after a disk was filled. And it only fails for good
+        // with contents that are not on the disk by then.
+        let refused = (0..50).any(|_| {
+            fx.disk.top_up(0);
+            let _ = f.write_all_at(&text("f", 2315), 0);
+            let r = f.set_len(60_000);
+            if r.is_ok() {
+                f.set_len(2315).unwrap();
+            }
+            r.is_err()
+        });
+        assert!(refused, "the disk never stays full");
     }
     fx.disk.make_room();
     let mut good = Vec::new();

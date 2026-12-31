@@ -78,16 +78,17 @@ owner's other Drive files are never touched; Google itself enforces that.
 | Tests | Power cuts, sleep, the app's windows, damaged files, full and missing disks, several programs and Macs at once. They found about 150 more problems, all changed but one (§19) | 2026-12-24 to 26 |
 | Local Sharing | Folders of the open vault for a phone or another computer in the same network or VPN, by WebDAV over HTTPS (§14) | 2026-12-29 |
 | Uploads after changes | Automatic uploads some time after the last change (§14), and a test of the update from build 1 (§17) | 2026-12-30 |
+| Other devices | Local Sharing tried with GNOME Files and Infuse, a word about macOS's firewall, and TLS 1.2 by a switch for Finder (§14). Version 1.1.1 | 2026-12-30 |
 
 ### Size of the code
 
 | Part | Language | Lines |
 |---|---|---|
-| `crates/locktight-core` (engine, with its tests) | Rust | about 60,200 |
-| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 32,300 |
-| `crates/locktight-share` (Local Sharing, with its tests) | Rust | about 9,400 |
-| `crates/locktight-cli` (command-line tool) | Rust | about 7,200 |
-| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 20,800 |
+| `crates/locktight-core` (engine, with its tests) | Rust | about 60,600 |
+| `crates/locktight-mount` (Finder mount, with its tests) | Rust | about 33,000 |
+| `crates/locktight-share` (Local Sharing, with its tests) | Rust | about 10,000 |
+| `crates/locktight-cli` (command-line tool) | Rust | about 7,300 |
+| `app/` (Mac app and LockTightKit, with its tests) | Swift | about 22,200 |
 | `vendor/nfsserve` (patched NFS server library) | Rust | about 5,200 |
 
 ---
@@ -149,7 +150,7 @@ Added by the owner during the project:
 | Someone who changes files on Drive | Write access to the folder | Every 64 KiB frame is authenticated, the catalog is signed, rollbacks are detected |
 | Another user account on the same Mac | Access to 127.0.0.1 | A 0700 mount folder, a secret per-session export path, HMAC-protected file handles, limits on connections and message sizes |
 | Someone who finds the backup USB stick | The backup key file | Optional passphrase on the key file; the Google account is not written in the file |
-| Someone in the same network, while Local Sharing is on | Can reach one port of the Mac | TLS 1.3, a list of allowed devices that is checked before anything is read, a login for each folder, a limit for wrong passwords and for everything that a client sends |
+| Someone in the same network, while Local Sharing is on | Can reach one port of the Mac | TLS 1.3 (TLS 1.2 only if the owner allows it), a list of allowed devices that is checked before anything is read, a login for each folder, a limit for wrong passwords and for everything that a client sends |
 
 ### What is protected
 
@@ -214,7 +215,7 @@ replaces goes to the Drive trash, so it is still there for manual recovery.
  ┌──────────── locktight mount (Rust process, started by the app) ─────────────┐
  │  NFS server (vendor/nfsserve)  →  MountFs: catalog view + staging overlay     │
  │  control socket (JSON lines)   ←  the app and the CLI                         │
- │  Local Sharing, if it is on    ←  phones and computers, WebDAV over TLS 1.3   │
+ │  Local Sharing, if it is on    ←  phones and computers, WebDAV over HTTPS     │
  │  VaultActor  →  locktight-core: crypto, packer, catalog, parity, check …      │
  └──────────────────────────────────────┬──────────────────────────────────────┘
                                         │  HTTPS, Google Drive API v3, scope drive.file
@@ -1855,7 +1856,8 @@ when nothing has changed.
 - **Which source it is.** The app contains the commit it was built from, and shows it when the pointer is
   over the version in Settings. The script also writes the SHA-256 of the disk image.
 - **Versions and builds (2026-12-26).** The version says which release it is: `v1` in git is version 1.0.0.
-  The build number says which installer of that version it is, and goes up with every new one. Both are in
+  The build number says which installer it is, and goes up with every new one. The app of the release v1.1.0 still says
+  1.0.0, build 2. Since 1.1.1 (build 3) the app and the release have the same version. Both numbers are in
   `Cargo.toml`. Settings shows them, and the installer has them in its name. The script does not replace
   an installer that is already there, so a saved one stays exactly as it was.
 - **Licenses.** `scripts/make-notices.py` collects the license texts of all libraries inside the app. The
@@ -1899,7 +1901,7 @@ when nothing has changed.
 - **What was built.** A server for WebDAV over HTTPS. The owner chooses folders. Each one gets an address, a login and a mode:
   Read Only, Read and Write, or Drop-Box (only upload). It is off until the owner turns it on, and off again after each
   lock unless the owner wants it otherwise.
-- **Why WebDAV.** It needs one port and no administrator rights. Finder and many apps for phones know it. It can send any
+- **Why WebDAV.** It needs one port and no administrator rights. Linux and many apps for phones know it. It can send any
   part of a file, so a film can be watched without copying it first. SMB needs a port that macOS uses itself, and NFS has
   no encryption and no real logins.
 - **Why inside the process of the mount.** That process has the keys of the open vault. Another one would need them as well,
@@ -1922,8 +1924,37 @@ when nothing has changed.
 - **What it costs.** There is one more way into an open vault. An allowed device with the login of a folder can open that
   folder. This is why it is off by default, why every folder has its own login, and why the list of allowed devices
   comes first.
+- **Why the page asks the firewall** (2026-12-30). In the first test with a real computer, macOS's firewall turned it away. The
+  computer said "connection refused", and LockTight could not know about it. So the page now asks the firewall and says it.
 - **The page of the app** says in words what is on, who is connected, who was turned away and what keeps a device from
   connecting. A sheet for each kind of device has the steps, with a QR code of the address. The code never has the password.
+
+### Decision: TLS 1.2 only by a switch (2026-12-30)
+
+- **The problem.** The design asks for TLS 1.3. Finder on another Mac has only TLS 1.2 for WebDAV, also in macOS 27.3, and so
+  has VLC 3 for Mac. Neither of them could connect. A test with macOS's client had passed all the time and did not show it,
+  because a relay adds the encryption there.
+- **What was built (owner's decision).** The switch **Allow older encryption (TLS 1.2)** on the page Local Sharing. The details are in
+  LOCAL_SHARING.md §10.
+- **Why it is off by default.** TLS 1.2 does not protect against quantum computers, and protection from them is what LockTight was
+  made for. So it is the owner who gives that up, and only for the programs that need it.
+- **Why not leave Finder out.** It is the first thing that people try on a Mac, and every Mac has it. Other programs have to be
+  installed there first.
+- **Why a note and an (i).** The note comes when TLS 1.2 is about to be allowed, and says in a few sentences what the issue is. Whoever
+  knows it can switch the note off. The (i) next to the switch is always there, with the issue and with examples of
+  programs that need the switch and programs that do not.
+- **Why "Don't show again" needs "Allow TLS 1.2".** macOS keeps the tick in a note only if its action is confirmed. LockTight leaves it that
+  way. **Cancel** changes nothing at all.
+- **Why the (i) is an AppKit button.** The popover of SwiftUI closes at the first click on its own button. If the mouse had already
+  opened the text, a click would have taken it away. Now the text opens when the mouse rests on the (i), a click keeps
+  it open, and it works with VoiceOver and the keyboard.
+- **Why one switch for all folders.** The encryption begins before the device says which folder it wants.
+- **Why the reason is named.** The program on the other device only shows some error. LockTight had listed such a device as one that
+  did not accept the certificate, and that was wrong. Now it says that the encryption is too old, and where the switch is.
+- **An earlier version may have opened the vault,** for example in Terminal. It does not know the switch. The app then shows
+  the switch as not available, and says that locking and unlocking helps.
+- **What it costs.** While it is on, somebody who records a connection of such a program could read it later with a quantum
+  computer.
 
 ---
 
@@ -2247,9 +2278,10 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 - **By taking the power away.** `scripts/power-loss-test.py` copies a disk image at random moments, with only what
   has reached the disk, and opens every copy.
 - **Like a person.** `scripts/gui-test.sh` uses the app's real windows by the texts on them.
-- **As an update.** `scripts/upgrade-test.py` takes the released installer of build 1, checks its SHA-256, and lets that app make
-  what people have: a vault with parity, changes that wait, tags, offline and deleted files, a backup, the app's settings, and
-  an upload that was cut off. Then the new version takes its place and has to go on with all of it.
+- **As an update.** `scripts/upgrade-test.py` takes a released installer, checks its SHA-256, and lets that app make
+  what people have: a vault with parity, changes that wait, tags, offline and deleted files, a backup, the app's settings, a
+  shared folder if that version can share, and an upload that was cut off. Then the new version takes its place and has to
+  go on with all of it.
 - **By looking.** `LockTight --snapshot` renders every screen. The running app is clicked through
   on throwaway folders.
 - **On the real Google Drive.** Throwaway vaults, asked for each time, always removed afterwards to
@@ -2259,15 +2291,15 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 
 | Suite | Result |
 |---|---|
-| Rust tests (`cargo test --workspace`) | 776 passed. 9 are skipped by default: two with very large files, a benchmark, five helpers for other tests, and one that would make macOS's firewall ask |
+| Rust tests (`cargo test --workspace`) | 784 passed. 9 are skipped by default: two with very large files, a benchmark, five helpers for other tests, and one that would make macOS's firewall ask |
 | Code checker (`cargo clippy`, also with test tools) | no warnings |
-| Swift tests (`swift test`) | 96 passed and 1 skipped, including the integration tests |
-| `scripts/upgrade-test.py` (the update from the released build 1, and the way back) | 55 of 55 |
+| Swift tests (`swift test`) | 99 passed and 1 skipped, including the integration tests |
+| `scripts/upgrade-test.py` (the update from a released version, and the way back) | 58 of 58 from build 1, and 61 of 61 from build 2 |
 | Random histories | 800 of the vault, 1,000 of backups and 400 of the Finder folder, with 60 to 120 steps each. About half of the first two ran over a stand-in for Google that loses answers, breaks off uploads and is late with its lists. Three failed, each time because of the test itself (§19), and pass since it is corrected. With the changes of 2026-12-26: 1,040 more of the vault, 480 of backups and 220 of the Finder folder, and none failed. The suite itself runs only a few |
 | Old and new versions of LockTight take turns on one vault, with two Macs (not a part of the project) | 66 random histories with two older versions. None failed since a mistake of the script is corrected |
 | `scripts/power-loss-test.py` (disk images at random moments) | passed, 6 stories. The repair story passed 32 more times since it really runs its check (§19) |
-| `scripts/gui-test.sh` (the app's real windows) | 15 stories, 1,288 steps |
-| `scripts/sharing-mount-test.py` (macOS's own WebDAV client) | 49 of 49, six times on 2026-12-29, and three times on 2026-12-30 with the changed way in which a connection ends (§19) |
+| `scripts/gui-test.sh` (the app's real windows) | 15 stories, 1,361 steps |
+| `scripts/sharing-mount-test.py` (macOS's own WebDAV client behind a relay) | 57 of 57 on 2026-12-30, with a part for TLS 1.2. The 49 checks without it passed nine times before |
 | All 511 quick Rust tests ten times each, ten at once, on a busy Mac | 5,110 runs, none failed. With the changes of 2026-12-26, 392 of them five times each: 1,960 runs, none failed. Tests that fail now and then can hide a real problem (§19) |
 | The reviewer's own checks of 2026-12-24 for backups | passed |
 | `scripts/live-sleep-test.py` (a Mac that sleeps during an upload and a download on real Drive) | 12 of 12 on 2026-12-26. The owner put the Mac to sleep, and it slept for 6 minutes |
@@ -2276,11 +2308,11 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 | `scripts/app-plumbing-test.sh` (the app's side of the bridge, and memory limits) | 128 of 128 |
 | `scripts/build-dmg.sh` (the installer checks itself) | passed; the app installed from it opens its setup window on the first start |
 | `scripts/app-selftest.sh` (the built app) | passed, including the internet modes, a break in automatic uploads, a second vault recovered next to the first, sleep with a vault that Terminal opened (also one that hangs), and the recovery words of an older vault |
-| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review, with its fixes, and again with the fixes of the third review. Passed on 2026-12-26 with everything since then, after it had shown a mistake (§19) |
-| `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 on 2026-12-21, on 2026-12-26 with build 1, and on 2026-12-30 with this version |
+| `scripts/mount-smoke-test.sh` (real NFS client) | passed, run by the owner on 2026-12-23, before the second review, with its fixes, and again with the fixes of the third review. Passed on 2026-12-26 with everything since then, after it had shown a mistake (§19), and on 2026-12-30 with the changes of version 1.1.1 |
+| `scripts/live-pause-test.py` (pause, stop and Finder tags on real Drive) | 24 of 24 on 2026-12-21, on 2026-12-26 with build 1, and on 2026-12-30 with version 1.1.0 |
 | `scripts/live-bigfile-test.py` (a 600 MB file in 256 MiB blobs on real Drive) | 9 of 9, run by the owner on 2026-12-22, and again on 2026-12-26 with build 1 |
-| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, on 2026-12-23 with the audited build, on 2026-12-26 with build 1, and on 2026-12-30 with this version |
-| `scripts/live-changes-test.py` (an upload some time after the last change on real Drive) | 10 of 10 on 2026-12-30. The upload began 122 seconds after the last change, with a wait of 2 minutes |
+| `scripts/live-outage-test.py` (dropped connection, crash, Clean Up and automatic upload on real Drive) | 23 of 23, run by the owner on 2026-12-22, on 2026-12-23 with the audited build, on 2026-12-26 with build 1, and on 2026-12-30 with version 1.1.0 |
+| `scripts/live-changes-test.py` (an upload some time after the last change on real Drive) | 10 of 10 on 2026-12-30 with version 1.1.0. The upload began 122 seconds after the last change, with a wait of 2 minutes |
 | `scripts/live-repair-test.sh vault` (parity on real Drive) | 58 of 58 before both reviews; 58 of 58 against the stand-in for Google after them |
 | `scripts/live-repair-test.sh backup` (backups on real Drive) | 26 of 26 before both reviews; 26 of 26 against the stand-in for Google after them |
 | `scripts/live-repair-selftest.sh` (the safety of those two) | 22 of 22 |
@@ -2288,8 +2320,8 @@ For a vault whose files are gone for good (§19 has the reasons for each step).
 | `scripts/scale-test.py` (100,000 files) | passed. Times and memory are in §19 |
 | Files of more than 4 GiB (`large.rs` of the mount) | passed |
 
-The sleep and big-file tests ran on the real Google Drive with build 1 of 2026-12-26, and not with this version. The changes
-since then (§19) change nothing in how files are uploaded. The two repair tests did not run there with build 1,
+The sleep and big-file tests ran on the real Google Drive with build 1 of 2026-12-26, and the other three with version 1.1.0. The
+changes since then (§19) change nothing in how files are uploaded. The two repair tests did not run there with build 1,
 because they need a second Google account. Against the stand-in for Google they passed with it: repair 58 of 58, backup 26 of 26.
 
 ### What each suite covers
@@ -2329,11 +2361,11 @@ because they need a second Google account. Against the stand-in for Google they 
 | `vault_name` | Named, renamed and unnamed; the name reaches a second Mac; Google cannot see it |
 | `edge_cases` | Finder tags kept and restored; a file that changes while it is read; one that never holds still; unreadable files left out and named; names that differ only in case or accents; a vault from a newer version; an upload and a backup paused, continued and stopped; stopping while the connection is down |
 | `awake` | macOS is asked to stay awake only while data moves (checked with `pmset`) |
-| `certificate`, `engine`, `local_sharing` (`locktight-share`) | The sharing server over real TLS: who gets in, what each kind of share allows, uploads that are cut off or stop moving, ranges, locks, guessing, limits, the certificate as macOS, OpenSSL and `rustls` see it, and each way in which connections have to end at once |
+| `certificate`, `engine`, `local_sharing`, `settings` (`locktight-share`) | Settings that version 1.1.0 wrote. The sharing server over real TLS: who gets in, what each kind of share allows, uploads that are cut off or stop moving, ranges, locks, guessing, limits, the certificate as macOS, OpenSSL and `rustls` see it, and each way in which connections have to end at once |
 | `sharing`, `sharing_vault` (mount) | Sharing of a real vault: settings, lock, sleep, networks that come and go, a port that is taken; and what other devices change, whole or not at all, also with a full disk and with programs here that use the same files |
 | `scripts/sharing-mount-test.py` | macOS's own WebDAV client on a share of a throwaway vault |
 | `last_change` (mount) | The number of the newest change: which changes count, that it goes on after a restart, and that something that is again as the vault has it does not wait |
-| `scripts/upgrade-test.py` | An update from build 1 with everything that it can leave behind, another Mac that still has build 1, and the way back |
+| `scripts/upgrade-test.py` | An update from a released version with everything that it can leave behind, another Mac that still has the old version, and the way back |
 | `tags` (mount) | Tags set in Finder are saved with their items, follow changes from another Mac unless changed here, and can be removed; a stopped upload keeps the changes staged |
 | `throughput` | A simulated connection with a fixed speed and delay per request: one large file downloads at least 4 times faster over 16 connections, and 8 blobs upload at least 2.5 times faster 8 at a time; one at a time stays one at a time |
 | Swift tests | Every reply decodes, 64-bit tokens, secrets cannot inject lines, auto-lock rules, recovery words, QR code, Touch ID store, the upload schedule and uploads after changes (19 tests), the helper's environment and trust check, the write-safety replies |
@@ -2363,7 +2395,7 @@ because they need a second Google account. Against the stand-in for Google they 
 | Pause, continue and stop a backup | yes | not yet |
 | Finder tags | yes, also through macOS's NFS client (owner's run) | yes, read back on a "new Mac" |
 | Finder mount through macOS's NFS client | yes (owner's run) | (local) |
-| Local Sharing | yes, on one Mac: macOS's WebDAV client, Safari's engine, the app's windows. No iPhone, no Finder window, no VPN yet | (local) |
+| Local Sharing | yes: on one Mac macOS's WebDAV client behind a relay, Safari's engine and the app's windows, and in a real network GNOME Files and Infuse. No window of Finder, no Safari on an iPhone and no VPN yet | (local) |
 | Several real Macs | simulated only | not yet |
 | Touch ID with a real fingerprint | logic only | (no fingerprint on the development Mac) |
 | Full 40-blob groups of 256 MiB blobs | small blobs only | largest live upload 327 MB |
@@ -2537,6 +2569,9 @@ The ones from before:
 - **Uploads after changes, and the update from build 1 (2026-12-30).** The owner asked for automatic uploads that start some time
   after the last change (§14), and for a test that the next version works as an update of build 1, which people have from
   GitHub. No migration is needed. The tests on the way found six more problems (§19).
+- **Version 1.1.1 (2026-12-30).** The owner opened a shared folder with GNOME Files and Infuse, and asked that Local Sharing works
+  with programs for WebDAV in general. Finder and VLC on a Mac did not get in, so the owner decided for a switch that allows
+  TLS 1.2 (§14, §19).
 
 ### Changes from the original plan
 
@@ -2897,7 +2932,7 @@ restart of the Mac. Found and changed:
 - In a folder on a disk, two writes of the lock at the same moment could get in each other's way, and the job ended
   with an error. Google Drive was not affected.
 
-**The app's own windows** (`scripts/gui-test.sh`). The test opens the real windows off the screen, finds every button,
+**The app's own windows** (`scripts/gui-test.sh`). The test opens the real windows, which nobody can see, finds every button,
 field and dialog by its text, and uses them. Found and changed:
 
 - When the vault's process ended by itself during an upload, the app only said that the vault is locked.
@@ -3377,6 +3412,37 @@ unrepaired for longer, because nobody was told.
 `scripts/gui-test.sh`, "Locking at once" in `scripts/app-plumbing-test.sh`, with a macOS that seems to need 4 seconds for the folder, and
 `a_copy_that_goes_away_is_not_a_damaged_one` (core).
 
+### The first tests with other devices (2026-12-30)
+
+GNOME Files on a computer with Linux and the app Infuse used a throwaway vault in a real network
+([LOCAL_SHARING.md](LOCAL_SHARING.md) section 11). The server needed no change. The app now says so when macOS's firewall turns
+other devices away. It has the steps for Linux, and it shows the server, the port and the path one by one.
+
+**What did not work.** While the steps for each program were checked, Finder turned out to be unable to connect: macOS has no
+TLS 1.3 for WebDAV. Version 1.1.0 names Finder in its steps for a Mac, and that is wrong. The owner decided for a switch that allows
+TLS 1.2 (§14). With it, macOS's own client and VLC 3 get as far as their question about the certificate, which only a person can
+answer. Through a relay that has checked the certificate and speaks TLS 1.2, macOS's client opened the share, and read and wrote files.
+**Tests:** `tls_1_2_gets_in_only_while_the_person_allows_it`, `a_handshake_that_began_before_tls_1_2_was_switched_off_leads_nowhere` and
+`nothing_that_is_broken_gets_in_by_the_switch` (share), `tls_1_2_is_off_until_the_person_allows_it` (mount), `SharingTests` and the story
+`sharing` (app), and a part each of `scripts/sharing-mount-test.py` and `scripts/upgrade-test.py`.
+
+**A lock was refused for a moment too long.** A backup that began right after another one had ended could be refused with "this Mac
+is backing up right now". A program that is just being started has a copy of every open file for a moment, so of the lock too. The
+lock for changes to a vault already waited for that, up to 0.1 seconds. The locks for backups and for mounting now use the same
+code. In the app each backup is a process of its own, so only a test on a very busy Mac met it. **Tests:**
+`a_backup_can_start_right_after_another_one` (core) and `a_vault_can_be_mounted_right_after_it_was_unmounted` (mount).
+
+**The test of the app's windows showed them on the screen.** It opened them beside the screen, but macOS moves such a window
+back when it opens, and its dialogs with it. So whoever sat at the Mac could see them while the test ran. Now they are fully
+transparent, clicks go through them, and each story checks all the time that nobody could see one.
+
+**Two tests and a helper of the tests were wrong,** and only a very busy Mac showed it:
+
+- A test of uploads on a full disk forgot that a refused upload may have put the whole new file there already.
+- A test expected that a disk stays full. macOS gives some room back a moment later.
+- The helper that makes small disks for the tests could leave a disk image attached after its folder was gone. Now it asks macOS
+  whether the image is really let go.
+
 ### What changed for the owner
 
 - A Mac set up from the recovery kit can read the vault but cannot write until it is made the
@@ -3414,6 +3480,8 @@ unrepaired for longer, because nobody was told.
 - LockTight asks once whether it should open at login.
 - **Settings → General → Save Problem Report…** makes a file for whoever looks for the cause of a problem.
 - The page **Local Sharing** opens folders of the vault for a phone or another computer. It is off until it is turned on.
+- Finder on another Mac can open a shared folder only after the owner has allowed TLS 1.2. The app says before that what the
+  issue is.
 - Automatic uploads can start some time after the last change, instead of at set times. The daily upload stays until the owner
   chooses that.
 - If a repair could not rebuild everything, **Check & Repair** lists what is left.
@@ -3522,9 +3590,10 @@ memory.
 - Full parity groups of 40 production-size blobs (the largest live test had two full blobs and two
   parity files).
 - Touch ID with a real fingerprint (none is set up on the development Mac).
-- Local Sharing with another device: an iPhone, Finder's window on another Mac, WinSCP and Cyberduck, a device in Tailscale or
-  NetBird, Bonjour with macOS's question for the Local Network permission, and the question of macOS's firewall. All tests
-  ran on one Mac, over 127.0.0.1.
+- Local Sharing with these devices: Safari on an iPhone, another Mac with Finder and Safari, WinSCP and Cyberduck, a device in
+  Tailscale or NetBird, Bonjour with macOS's question for the Local Network permission, and the question of macOS's firewall.
+  The automatic tests run on one Mac, over 127.0.0.1. GNOME Files on a real computer and the app Infuse passed
+  (LOCAL_SHARING.md §11).
 - A real change of the Mac's clock or time zone while LockTight runs. The tests give LockTight files with wrong dates.
 - An update from build 1 with Touch ID. Its code is as in build 1. The Google sign-in that an earlier version had saved in the
   Keychain could be read by the new one, after macOS had asked (2026-12-30).
@@ -3605,6 +3674,9 @@ named pipe; the app killed during an upload; two uploads at once; a full disk du
   after it show as conflicts, and deleted ones come back. Nothing is lost.
 - **A vault whose files are there cannot be removed from one Mac alone.** Delete Vault removes it for every Mac. Whoever has
   neither the passphrase nor the 24 words has to move its files to the trash by hand, and can remove it then.
+- **Finder on another Mac and VLC 3 for Mac need TLS 1.2,** which is off until the owner allows it. While it is on, somebody who
+  records a connection of such a program could read it later with a quantum computer. TLS 1.3 prevents that only for
+  programs that have the post-quantum key exchange, and Infuse 8.5 did not (LOCAL_SHARING.md §10).
 - **Local Sharing opens one more way into an unlocked vault.** It is off by default. An allowed device with the login of a folder
   can open that folder, whoever holds the device.
 - **Finder cannot use a Drop-Box folder,** and the Explorer of Windows does not accept a certificate that a Mac made.

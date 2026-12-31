@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Which disk of a random history is a small one that another program fills now and then.
 #[derive(Clone, Copy, PartialEq)]
@@ -39,13 +39,14 @@ fn reserve(f: &File, len: u64) -> bool {
     unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut want) == 0 }
 }
 
-fn hdiutil(args: &[&str]) -> bool {
+/// If it fails: what it says.
+fn hdiutil(args: &[&str]) -> Result<String, String> {
     let out = Command::new("hdiutil").args(args).output().unwrap();
-    let ok = out.status.success();
-    if !ok && args[0] != "detach" {
-        eprintln!("hdiutil {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    ok
+    let why = String::from_utf8_lossy(&out.stderr);
+    Err(format!("hdiutil {args:?}: {why}"))
 }
 
 impl SmallDisk {
@@ -56,16 +57,20 @@ impl SmallDisk {
             .tempdir_in("/private/tmp")
             .unwrap();
         let d = SmallDisk {
-            image: dir.join(format!("{name}.sparseimage")),
+            image: dir
+                .canonicalize()
+                .unwrap()
+                .join(format!("{name}.sparseimage")),
             at: place.path().join(name),
             _place: place,
         };
         std::fs::create_dir(&d.at).unwrap();
         let (size, image) = (format!("{mib}m"), d.image.to_str().unwrap());
-        assert!(hdiutil(&[
+        hdiutil(&[
             "create", "-size", &size, "-fs", "APFS", "-volname", "LT test", "-type", "SPARSE",
-            "-layout", "NONE", "-quiet", image,
-        ]));
+            "-layout", "NONE", image,
+        ])
+        .unwrap();
         d.plug();
         d
     }
@@ -83,35 +88,56 @@ impl SmallDisk {
         let (image, at) = (self.image.to_str().unwrap(), self.at.to_str().unwrap());
         // It can still be busy with letting go of it.
         for _ in 0..50 {
-            if self.plugged()
-                || hdiutil(&[
-                    "attach",
-                    image,
-                    "-nobrowse",
-                    "-noautoopen",
-                    "-quiet",
-                    "-mountpoint",
-                    at,
-                ])
-            {
+            if self.plugged() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let how = [
+                "attach",
+                image,
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+                at,
+            ];
+            if let Err(e) = hdiutil(&how) {
+                eprintln!("{e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
         panic!("the test disk cannot be connected");
     }
 
     /// Pull it out, whatever uses it.
     pub fn unplug(&self) {
-        for _ in 0..50 {
-            if !self.plugged() {
-                return;
-            }
-            if !hdiutil(&["detach", self.at.to_str().unwrap(), "-force", "-quiet"]) {
+        let mut r = Ok(String::new());
+        if self.plugged() {
+            r = hdiutil(&["detach", self.at.to_str().unwrap(), "-force"]);
+        }
+        // On a busy Mac the folder can be gone while macOS still holds the image.
+        let since = Instant::now();
+        while let Some(disk) = self.device() {
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "the test disk stays: {r:?}"
+            );
+            r = hdiutil(&["detach", &disk, "-force"]);
+            if r.is_err() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        panic!("the test disk cannot be disconnected");
+    }
+
+    /// The disk that macOS has made of the image, mounted or not.
+    fn device(&self) -> Option<String> {
+        let mut mine = false;
+        for line in hdiutil(&["info"]).unwrap().lines() {
+            if let Some(image) = line.strip_prefix("image-path") {
+                mine = Path::new(image.trim_start_matches([' ', ':']).trim_end()) == self.image;
+            } else if mine && line.starts_with("/dev/disk") {
+                return line.split_whitespace().next().map(str::to_owned);
+            }
+        }
+        None
     }
 
     fn fillers(&self) -> [PathBuf; 2] {
@@ -133,7 +159,14 @@ impl SmallDisk {
                 piece /= 2;
             }
         }
-        let mut f = File::create(rest).unwrap();
+        File::create(rest).unwrap();
+        self.top_up(left);
+    }
+
+    /// Fill what a full disk has given back since then. macOS does that a moment later.
+    pub fn top_up(&self, left: u64) {
+        let [_, rest] = self.fillers();
+        let mut f = File::options().append(true).open(rest).unwrap();
         let data = vec![0x55; 1 << 20];
         let mut piece = data.len();
         while piece >= 4096 {

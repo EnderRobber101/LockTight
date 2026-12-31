@@ -6,9 +6,9 @@ import SwiftUI
 /// The windows of the app, used by the self-test as a person would use them: it finds buttons and
 /// fields by what they say, presses them, types, and reads what is shown afterwards.
 ///
-/// The windows are real but stay off the screen. They are read through the interface that
-/// VoiceOver uses. For its own windows an app needs no permission for that, and other apps cannot
-/// be reached with it.
+/// The windows are real, and nobody sees them (`hideWindows`). They are read through the interface
+/// that VoiceOver uses. For its own windows an app needs no permission for that, and other apps
+/// cannot be reached with it.
 @MainActor
 final class Hands {
     let window: NSWindow
@@ -16,11 +16,12 @@ final class Hands {
 
     init<V: View>(_ name: String, _ view: V, size: NSSize) {
         self.name = name
-        window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
+        window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = name
         window.contentView = NSHostingView(rootView: view)
+        Hands.hide(window)
         window.orderFrontRegardless()
     }
 
@@ -34,6 +35,7 @@ final class Hands {
     /// Everything that is shown, from top to bottom: in the front sheet or dialog, else in the
     /// window. On the main thread: for the app's own windows macOS calls straight into them.
     func things() -> [Thing] {
+            Hands.seen = Hands.seen || NSApp.windows.contains { $0.isVisible && $0.alphaValue > 0 }
             func get(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
                 var v: CFTypeRef?
                 return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
@@ -143,6 +145,46 @@ final class Hands {
             try? await Task.sleep(nanoseconds: 100_000_000)
         } while Date() < end
         return false
+    }
+
+    /// The mouse comes to the (i) with this name, or it leaves it.
+    func hover(_ label: String, _ isThere: Bool) -> Bool {
+        func icons(_ v: NSView) -> [InfoIcon] { (v as? InfoIcon).map { [$0] } ?? v.subviews.flatMap(icons) }
+        guard let icon = window.contentView.map(icons)?.first(where: { $0.accessibilityLabel() == label }),
+              let e = NSEvent.enterExitEvent(with: isThere ? .mouseEntered : .mouseExited, location: .zero, modifierFlags: [],
+                                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                             context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)
+        else { return false }
+        if isThere { icon.mouseEntered(with: e) } else { icon.mouseExited(with: e) }
+        return true
+    }
+
+    /// Was there a moment in which somebody could have seen a window of this test?
+    private(set) static var seen = false
+
+    /// Keep every window of this process out of sight, and let clicks go through it. A place beside the
+    /// screen is not enough: macOS moves a window back when it opens, and its dialogs with it.
+    static func hideWindows() {
+        let alpha = #selector(setter: NSWindow.alphaValue), order = #selector(NSWindow.order(_:relativeTo:))
+        guard let setAlpha = class_getInstanceMethod(NSWindow.self, alpha),
+              let open = class_getInstanceMethod(NSWindow.self, order) else { return }
+        typealias SetAlpha = @convention(c) (NSWindow, Selector, CGFloat) -> Void
+        typealias Open = @convention(c) (NSWindow, Selector, Int, Int) -> Void
+        let realSetAlpha = unsafeBitCast(method_getImplementation(setAlpha), to: SetAlpha.self)
+        let realOpen = unsafeBitCast(method_getImplementation(open), to: Open.self)
+        // Sheets and dialogs fade in, so it has to stay that way.
+        let clear: @convention(block) (NSWindow, CGFloat) -> Void = { w, _ in realSetAlpha(w, alpha, 0) }
+        let unseen: @convention(block) (NSWindow, Int, Int) -> Void = { w, how, other in
+            MainActor.assumeIsolated { hide(w) }
+            realOpen(w, order, how, other)
+        }
+        method_setImplementation(setAlpha, imp_implementationWithBlock(clear))
+        method_setImplementation(open, imp_implementationWithBlock(unseen))
+    }
+
+    private static func hide(_ w: NSWindow) {
+        w.alphaValue = 0
+        w.ignoresMouseEvents = true
     }
 
     /// Choose the row of the list at the side that says `label`.

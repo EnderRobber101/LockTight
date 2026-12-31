@@ -19,9 +19,11 @@ pub enum AttemptOutcome {
     BlockedPublicIp,
     AuthFailed,
     RateLimited,
-    /// It was let in, but there was no encrypted connection: the device did not accept the
-    /// certificate, or it does not speak TLS 1.3.
+    /// It was let in, but there was no encrypted connection. Most often the device did not accept
+    /// the certificate.
     TlsFailed,
+    /// The same, because all that the device has is an encryption that is too old for this server.
+    OldTls,
     /// It had too many connections open at once.
     TooManyConnections,
 }

@@ -1,8 +1,9 @@
 //! Optional WebDAV-over-HTTPS local and VPN (Tailscale/NetBird) sharing engine for LockTight.
 //!
 //! Designed as a platform-independent Rust crate that wraps a virtual filesystem ([`ShareFs`])
-//! behind mandatory TLS 1.3, IP Allowlist/Blocklist access control, per-share scoped confinement
-//! ([`ScopedFs`]), brute-force rate limiting, and a paginated per-IP connection monitor.
+//! behind mandatory TLS (1.3, and 1.2 only if the person allows it), IP Allowlist/Blocklist access
+//! control, per-share scoped confinement ([`ScopedFs`]), brute-force rate limiting, and a paginated
+//! per-IP connection monitor.
 
 pub mod acl;
 mod body;

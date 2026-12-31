@@ -1,4 +1,5 @@
-//! The server's side of TLS: this Mac's own certificate, its fingerprint, and TLS 1.3 only.
+//! The server's side of TLS: this Mac's own certificate, its fingerprint, and which versions of TLS
+//! a device can use.
 
 use crate::acl::normalize_ip;
 use crate::cert::{is_host_name, self_signed};
@@ -68,8 +69,10 @@ pub fn generate_self_signed(hostnames: &[String], ips: &[IpAddr]) -> Result<Gene
     })
 }
 
-/// Build a **TLS 1.3-only** `TlsAcceptor` from a stored self-signed certificate.
-pub fn build_tls_acceptor(stored: &StoredTls) -> Result<TlsAcceptor> {
+/// Build a `TlsAcceptor` from a stored self-signed certificate. It takes **TLS 1.3 only**, unless the
+/// person allows TLS 1.2 too. rustls has nothing older, and of TLS 1.2 only the ciphers that are safe
+/// today. A device that has both always gets TLS 1.3, whose key exchange is post-quantum.
+pub fn build_tls_acceptor(stored: &StoredTls, allow_tls12: bool) -> Result<TlsAcceptor> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let cert_der = b64
         .decode(&stored.cert_der_b64)
@@ -88,9 +91,13 @@ pub fn build_tls_acceptor(stored: &StoredTls) -> Result<TlsAcceptor> {
     let certs = vec![CertificateDer::from(cert_der)];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
+    let versions: &[&rustls::SupportedProtocolVersion] = match allow_tls12 {
+        true => &[&rustls::version::TLS13, &rustls::version::TLS12],
+        false => &[&rustls::version::TLS13],
+    };
     let provider = Arc::new(aws_lc_rs::default_provider());
     let server_cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(versions)
         .map_err(|e| ShareError::Tls(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(certs, key)

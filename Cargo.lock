@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "locktight-cli"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "locktight-core"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "locktight-mount"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "locktight-share"
-version = "1.0.0"
+version = "1.1.1"
 dependencies = [
  "aes-gcm",
  "async-trait",

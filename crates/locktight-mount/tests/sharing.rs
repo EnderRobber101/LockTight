@@ -7,7 +7,7 @@
 #[path = "../../locktight-share/tests/common/mod.rs"]
 mod common;
 
-use common::{Client, basic_auth, tls_connector_for};
+use common::{Client, basic_auth, old_device, tls_connector_for};
 use locktight_core::backend::local::LocalBackend;
 use locktight_core::backend::{BackendSpec, DynBackend, RetryPolicy};
 use locktight_core::crypto::{KdfParams, SecretKey32};
@@ -222,6 +222,12 @@ impl Fx {
     async fn client(&self) -> std::io::Result<Client> {
         let tls = self.saved().tls.as_ref().unwrap().cert_der_b64.clone();
         Client::connect(self.addr(), &tls_connector_for(&tls)).await
+    }
+
+    /// One that has TLS 1.2 and nothing newer.
+    async fn old_client(&self) -> std::io::Result<Client> {
+        let tls = self.saved().tls.as_ref().unwrap().cert_der_b64.clone();
+        Client::connect(self.addr(), &old_device(&tls)).await
     }
 
     /// The answer to one request on a connection of its own: its number and the text.
@@ -781,6 +787,46 @@ async fn one_share_can_be_changed_while_others_are_used() {
     assert!(!f.state().await.on && f.is_closed().await);
 }
 
+/// Finder on another Mac needs this. It is a setting like the others, and it works at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_1_2_is_off_until_the_person_allows_it() {
+    let mut f = Fx::shared().await;
+    let auth = basic_auth("me", PASSWORD);
+    let auth = [("Authorization", auth.as_str())];
+    let set = |on: bool| json!({"do": "set", "change": {"allow_tls12": on}});
+    assert!(!f.state().await.allow_tls12);
+    assert!(f.old_client().await.is_err());
+    // The app can say why, and that it is not the certificate.
+    soon("it is in the list", async || {
+        f.devices(json!({})).await.items[0].seen.last_outcome == AttemptOutcome::OldTls
+    })
+    .await;
+
+    let mut new = f.client().await.unwrap();
+    assert_eq!(f.ok(set(true)).await["allow_tls12"], json!(true));
+    let mut old = f.old_client().await.unwrap();
+    for c in [&mut old, &mut new] {
+        let r = c.ask("GET", "/media/film.txt", &auth, b"").await.unwrap();
+        assert!(is(&(r.status, r.text()), FILM));
+    }
+    // Another change leaves it alone, and it is still there after a restart.
+    let other = json!({"do": "set", "change": {"idle_auto_off_minutes": 30}});
+    f.ok(other).await;
+    assert!(f.state().await.allow_tls12 && f.saved().allow_tls12);
+    f.restart().await;
+    assert!(f.state().await.allow_tls12);
+    f.ok(json!({"do": "turn", "on": true})).await;
+
+    let mut old = f.old_client().await.unwrap();
+    let mut new = f.client().await.unwrap();
+    assert_eq!(f.ok(set(false)).await["allow_tls12"], json!(false));
+    let r = old.ask("GET", "/media/film.txt", &auth, b"").await;
+    assert!(r.is_err() && f.old_client().await.is_err());
+    let r = new.ask("GET", "/media/film.txt", &auth, b"").await.unwrap();
+    assert!(is(&(r.status, r.text()), FILM));
+    assert!(!f.saved().allow_tls12);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_port_that_is_taken_is_not_used() {
     let mut f = Fx::shared().await;
@@ -1142,6 +1188,7 @@ async fn settings_without_newer_fields_get_the_defaults() {
     let s = f.state().await;
     assert_eq!((s.port, s.idle_auto_off_minutes, s.on), (8443, 60, false));
     assert!(s.shares[0].enabled && !s.advertise_bonjour && !s.prevent_idle_sleep);
+    assert!(!s.allow_tls12);
     assert_eq!(
         serde_json::to_value(s.acl_mode).unwrap(),
         json!("allowlist")

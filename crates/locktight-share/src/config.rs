@@ -163,6 +163,10 @@ pub struct ShareConfig {
     /// Advertise `_webdavs._tcp` via Bonjour/mDNS on local LAN (Off by default).
     #[serde(default)]
     pub advertise_bonjour: bool,
+    /// Also let in programs that have TLS 1.2 and nothing newer (Off by default). Version 1.1.0 does
+    /// not know this setting and takes TLS 1.3 only, whatever is here.
+    #[serde(default)]
+    pub allow_tls12: bool,
     /// Empty = listen on all local & VPN interfaces; non-empty = bind only these interface names.
     #[serde(default)]
     pub bind_interfaces: Vec<String>,
@@ -196,6 +200,7 @@ impl Default for ShareConfig {
             idle_auto_off_minutes: Some(60),
             prevent_idle_sleep: false,
             advertise_bonjour: false,
+            allow_tls12: false,
             bind_interfaces: Vec::new(),
             acl: AclConfig::default(),
             shares: Vec::new(),

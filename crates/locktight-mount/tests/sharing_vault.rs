@@ -771,11 +771,14 @@ impl Fx {
         self.fs.settle_all().unwrap();
     }
 
+    /// Where the first changes, the uploads, go.
+    const UPLOADS: [&str; 3] = ["/docs/new.txt", "/docs/a.txt", "/docs/staged.txt"];
+
     /// `arrived`: what an upload has brought.
     async fn change(&self, what: usize, arrived: &Path) -> Result<(), ShareError> {
         match what {
             0..3 => {
-                let to = ["/docs/new.txt", "/docs/a.txt", "/docs/staged.txt"][what];
+                let to = Self::UPLOADS[what];
                 let put = self.share.write_from_temp(to, arrived, 14, true).await;
                 put.map(drop)
             }
@@ -808,7 +811,11 @@ impl Fx {
         assert!(self.fs.st.lock().unwrap().ov.incomplete().is_empty());
         let after = self.tree().await;
         let Err(e) = r else {
-            assert!(before != after, "{what}");
+            // An upload can be there already, from a try that was refused.
+            match Self::UPLOADS.get(what) {
+                Some(to) => assert_eq!(after[*to], b"from the phone", "{what}"),
+                None => assert!(before != after, "{what}"),
+            }
             return true;
         };
         assert!(

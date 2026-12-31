@@ -22,9 +22,10 @@ user data across upgrades:
    (`crates/locktight-core/tests/fixtures/v1`), `third_review.rs` (`fixtures/dc6ac3c`), and
    `FormatTests.swift` before every release. Never regenerate or overwrite an existing fixture
    directory—add a new fixture directory alongside older ones when introducing a new format version.
-4. **The update itself is tested.** Run `scripts/upgrade-test.py` with the app that will be released. It installs the
-   released build 1 from its installer, lets it make a vault with everything that can be left behind, replaces it with the
-   new app, and lets a Mac with build 1 read the result. Every released installer stays available for this.
+4. **The update itself is tested.** Run `scripts/upgrade-test.py` with the app that will be released, once for each
+   released installer. It installs the old version (build 1, if no other is named), lets it make a vault with everything
+   that can be left behind, replaces it with the new app, and lets a Mac with the old version read the result. Every
+   released installer stays available for this.
 5. **Document any user-visible upgrade steps.** If an upgrade triggers any one-time user action
    (such as re-confirming recovery words or reviewing held-back edits), document it under
    **Updating** in [SETUP.md](SETUP.md) and in the GitHub Release notes before publishing.
@@ -42,11 +43,15 @@ user data across upgrades:
 - **Tests in unusual situations (2026-12-24 to 26):** about 130 more problems were found and changed (DESIGN.md §19). They
   touch nearly every part of the program, and no reviewer has seen these changes yet. No format on Google Drive, of a
   backup or of a key file has changed.
-- **Local Sharing (2026-12-29):** built, and tested on one Mac with macOS's own WebDAV client (DESIGN.md §19). It is a new
+- **Local Sharing (2026-12-29):** built, and tested on one Mac with macOS's own WebDAV client behind a relay. GNOME Files and
+  Infuse on other devices passed on 2026-12-30 (DESIGN.md §19). It is a new
   way into an open vault, and nobody else has reviewed it yet. It is off by default. The installer of build 1 does
   not have it. Its settings are in a new file on this Mac (`sharing.enc`), which older builds ignore. Build 1 and the new version were
   tried in turns on one vault, with Finder changes, tags and offline files. Nothing was lost. No format on Google
   Drive has changed.
+- **Local Sharing and Finder on another Mac (2026-12-30):** macOS has no TLS 1.3 for WebDAV, so Finder needs TLS 1.2. The owner
+  decided for a switch that allows it. It is off by default, because TLS 1.2 does not protect against quantum computers. Version
+  1.1.0 has no such switch, and its steps for a Mac are wrong. Nobody has opened a share in a window of Finder yet.
 - **Uploads after changes, and the update from build 1 (2026-12-30):** built and tested. `scripts/upgrade-test.py` passes, and
   uploads after changes also ran on the real Google Drive (`scripts/live-changes-test.py`). No migration is needed, and the
   way back to build 1 works. Six problems that build 1 has too are changed (DESIGN.md §19).
@@ -102,16 +107,17 @@ user data across upgrades:
    once with a real Google account, because they have only been checked against Google's help pages.
 5. **Third-party notices: done (2026-12-23).** `scripts/make-notices.py` collects them, and the app shows
    them under **Settings → General**.
-6. **Local Sharing with real devices** (owner). The steps are in [TESTING.md](TESTING.md): an iPhone, another Mac with
-   Finder, Tailscale or NetBird, Bonjour, and what macOS's firewall asks. The outside review should also cover
+6. **Local Sharing with real devices** (owner). The steps are in [TESTING.md](TESTING.md): an iPhone, another Mac,
+   Tailscale or NetBird, Bonjour, and what macOS's firewall asks. The outside review should also cover
    `crates/locktight-share`.
 7. **The installer on another Mac** (owner). Download it there with a browser and follow
    [SETUP.md](SETUP.md). The first start of a downloaded copy cannot be tested on the Mac that built it
    without going through macOS's own prompts.
 8. **Version numbers: done for v1 (2026-12-26).** The version (`1.0.0`) and the build number (`1`) are in
    `Cargo.toml`. They go into the app's `Info.plist`, Settings and the name of the installer, and the git tag
-   `v1` marks the source. Raise the build number for every new installer, and the version for each release. For the
-   next installer it is already raised to `2` (2026-12-27).
+   `v1` marks the source. Raise the build number for every new installer, and the version for each release. The app of the
+   release v1.1.0 still says 1.0.0, build 2. Since version 1.1.1 (build 3, 2026-12-30) the app and the release have the
+   same number.
 
 ## Still to verify on the real Google Drive
 
@@ -130,13 +136,14 @@ real Google Drive yet (DESIGN.md §20 keeps the full list):
 - full parity groups of 40 production-size blobs;
 - Touch ID with a real fingerprint.
 
-The mount smoke test passed on 2026-12-26 with the current build, after it had shown a mistake that is fixed now
-(DESIGN.md §19). The dropped-connection, pause and big-file tests on the real Google Drive passed on the same day
-with the same build. So did the sleep test, in which the Mac slept for 6 minutes during an upload and a download.
+The mount smoke test passed on 2026-12-26 with build 1, after it had shown a mistake that is fixed now (DESIGN.md §19),
+and on 2026-12-30 with the changes of version 1.1.1. The dropped-connection, pause and big-file tests on the real Google
+Drive passed on 2026-12-26 with build 1. So did the sleep test, in which the Mac slept for 6 minutes during an upload and a
+download.
 
-On 2026-12-30 the dropped-connection and pause tests and the new one of uploads after changes passed there with the next
-version (1.0.0, build 2). Google's own 7-day sign-out came on the same day. LockTight said so and created nothing, and
-after a new sign-in everything went on.
+On 2026-12-30 the dropped-connection and pause tests and the new one of uploads after changes passed there with version
+1.1.0. Google's own 7-day sign-out came on the same day. LockTight said so and created nothing, and after a new sign-in
+everything went on. Version 1.1.1 changes nothing in how files go to Google Drive, so these tests were not repeated with it.
 
 ## Edge cases
 

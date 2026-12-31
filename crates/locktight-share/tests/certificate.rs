@@ -92,14 +92,14 @@ fn every_certificate_is_a_new_one_and_only_its_own_key_works() {
     let (b, _) = made(&["a.local"], &[]);
     assert_ne!(a.fingerprint_sha256, b.fingerprint_sha256);
     assert_ne!(a.key_der_b64, b.key_der_b64);
-    build_tls_acceptor(&a).unwrap();
+    build_tls_acceptor(&a, false).unwrap();
     let mut mixed = a.clone();
     mixed.key_der_b64 = b.key_der_b64.clone();
-    assert!(build_tls_acceptor(&mixed).is_err());
+    assert!(build_tls_acceptor(&mixed, false).is_err());
     // A certificate that was swapped for another does not fit the fingerprint that was shown.
     let mut swapped = a.clone();
     swapped.cert_der_b64 = b.cert_der_b64.clone();
-    assert!(build_tls_acceptor(&swapped).is_err());
+    assert!(build_tls_acceptor(&swapped, false).is_err());
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn many_addresses_fit_too() {
         let ips: Vec<String> = (1..=n).map(|i| format!("10.0.0.{i}")).collect();
         let ips: Vec<&str> = ips.iter().map(|s| s.as_str()).collect();
         let (stored, der) = made(&["mac.local"], &ips);
-        build_tls_acceptor(&stored).unwrap();
+        build_tls_acceptor(&stored, false).unwrap();
         judged(&der, &format!("10.0.0.{n}"), stored.created_at).unwrap();
         assert!(judged(&der, "10.0.0.251", stored.created_at).is_err());
     }

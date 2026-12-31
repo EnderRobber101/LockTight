@@ -4,15 +4,16 @@ its place, and nothing may be lost or need a migration.
 
     scripts/upgrade-test.py [OLD.dmg]          LT=/path/to/locktight tests another build
 
-OLD.dmg is a released installer. Without one it is build 1, build/LockTight-1.0.0-build-1.dmg: it is
-in the project's releases on GitHub, and its checksum is below. The new version is the helper of
+OLD.dmg is a released installer. Without one it is build 1, build/LockTight-1.0.0-build-1.dmg. The
+releases are on GitHub, and their checksums are below. The new version is the helper of
 build/LockTight.app.
 
 1. The old app makes a vault with parity, offline files and deleted files, edits in the folder that
-   are not uploaded, and a backup with two versions. A second vault is left as after a crash: its
-   process died just after a file was saved, and an upload was cut off.
+   are not uploaded, a shared folder if it has Local Sharing, and a backup with two versions. A
+   second vault is left as after a crash: its process died just after a file was saved, and an upload
+   was cut off.
 2. The new app takes its place. Everything has to be there: the vaults, the files, the edits, the
-   offline files without the storage, the backup, and the settings of the app.
+   offline files without the storage, the shared folder, the backup, and the settings of the app.
 3. The new app goes on: it uploads the edits, finishes the upload, repairs damage with the old
    parity, and adds to the backup.
 4. Another Mac still has the old version. It has to open what the new one wrote, and the other way
@@ -24,11 +25,12 @@ it is removed at the end. The first run from a terminal app may make macOS ask w
 access files on a network volume; allow it (System Settings > Privacy & Security > Files & Folders).
 Takes about a minute and a half.
 """
-import hashlib, json, os, shutil, signal, socket, subprocess, sys, tempfile, time, unicodedata
+import hashlib, json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, time, unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RELEASED = {"44688f9978d00b2eb2256996e346cd092e36674757c8a96b36619fd0a374f250": "1.0.0 build 1"}
+RELEASED = {"44688f9978d00b2eb2256996e346cd092e36674757c8a96b36619fd0a374f250": "1.0.0 build 1",
+            "2cf3dfc30447ea9d04e4e21b8bfd24980e12743ce62f5fa2a7675d8e7d8d13ef": "1.0.0 build 2, released as v1.1.0"}
 OLD_DMG = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "build/LockTight-1.0.0-build-1.dmg")
 NEW_APP = ROOT / "build/LockTight.app"
 HELPER = "Contents/Helpers/locktight"
@@ -227,6 +229,34 @@ def edit(home):
     tool("/usr/bin/xattr", "-wx", TAGS, RED, home / "photos/1.bin")
 
 
+def share_a_folder(m):
+    """Shares /Home on this Mac only, as the page Local Sharing does it. Returns how things are then."""
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    m.ask("sharing", ask={"do": "set", "change": {"port": port, "bind_interfaces": ["lo0"]}})
+    m.ask("sharing", ask={"do": "share", "share": {"slug": "home", "root_path": "/Home", "mode": "read_only",
+                                                   "username": "home", "password": "device-password-1"}})
+    m.ask("sharing", ask={"do": "allow", "address": "127.0.0.1"})
+    return m.ask("sharing", ask={"do": "turn", "on": True})
+
+
+def shared(state):
+    """What the devices of a person know about the sharing, and what stays when it is off."""
+    keep = ("port", "bind_interfaces", "acl_mode", "allowlist", "blocklist", "shares", "certificate")
+    return {k: state.get(k) for k in keep}
+
+
+def lets_in_tls12(state):
+    """Whether a program comes in that has TLS 1.2 and nothing newer, as Finder does."""
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    c.check_hostname, c.verify_mode, c.maximum_version = False, ssl.CERT_NONE, ssl.TLSVersion.TLSv1_2
+    try:
+        with socket.create_connection(("127.0.0.1", state["port"]), 5) as s, c.wrap_socket(s) as t:
+            return t.version() == "TLSv1.2"
+    except OSError:
+        return False
+
+
 def killed_upload(mac, vault, folder, storage):
     """An upload whose process dies in the middle."""
     before = len(os.listdir(storage))
@@ -241,7 +271,7 @@ def killed_upload(mac, vault, folder, storage):
 
 
 def in_the_app(mac, lt, sees):
-    """The first start of the new app, with its real windows (off the screen)."""
+    """The first start of the new app, with its real windows, which nobody sees."""
     if not shutil.which("swift"):
         return print("  (no Swift here: the windows of the app are not tested)")
     build = subprocess.run(["swift", "build", "--product", "LockTight"], cwd=ROOT / "app", capture_output=True, text=True)
@@ -307,6 +337,14 @@ def main():
     changes, status = m.ask("changes"), m.ask("status")
     for cmd in ("status", "changes", "pins", "storage", "deleted", "inspect", "parity", "check_plan", "repair_plan", "resume_plan"):
         (mac.dir / f"{cmd}.json").write_text(json.dumps(m.ask(cmd)))
+    try:
+        m.ask("sharing", ask={"do": "state"})
+        before = share_a_folder(m)
+        (mac.dir / "sharing.json").write_text(json.dumps(before))
+    except SystemExit:
+        before = None  # Local Sharing came with build 2.
+    if before:
+        check("a folder is shared", before["on"] and before["shares"][0]["enabled"])
     check(f"{status['staged_items']} edits wait", status["staged_items"] > 5)
     check("the folder shows them", tree(m.mnt / "Home") == tree(want / "Home"))
     check("it locks", m.lock())
@@ -341,7 +379,8 @@ def main():
     got = mac.files(vault)
     check("the uploaded files are as they were", tree(got / "Home") == uploaded, differ(tree(got / "Home"), uploaded))
     in_the_app(mac, new, {"vaults": ["Family photos", "Work"], "edits": ["new before the update.txt", "december.bin"],
-                          "deleted": "9.bin", "offline": "/Home/offline", "id": vault, "count": status["staged_items"]})
+                          "deleted": "9.bin", "offline": "/Home/offline", "id": vault, "count": status["staged_items"],
+                          "share": "/Home" if before else None})
 
     m = mac.mount(vault)
     (W / "drive").rename(W / "unplugged")
@@ -360,15 +399,16 @@ def main():
     check("with the tag", tag(m.mnt / "Home/photos/1.bin") == RED)
     check("nothing is kept back or has a note", not now["notes"] and not now["incomplete_items"], now["notes"])
     state = m.ask("sharing", ask={"do": "state"})
-    check("Local Sharing is off, with nothing shared", not state["on"] and not state["shares"] and not state.get("problem"), state)
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        port = s.getsockname()[1]
-    m.ask("sharing", ask={"do": "set", "change": {"port": port, "bind_interfaces": ["lo0"]}})
-    m.ask("sharing", ask={"do": "share", "share": {"slug": "home", "root_path": "/Home", "mode": "read_only",
-                                                   "username": "home", "password": "device-password-1"}})
-    state = m.ask("sharing", ask={"do": "turn", "on": True})
-    with socket.create_connection(("127.0.0.1", port), 5):
-        check("it can be used in this vault", state["on"] and len(state["shares"]) == 1)
+    if before:
+        check("the shared folder, the allowed device and the certificate are the same", shared(state) == shared(before), state)
+        state = m.ask("sharing", ask={"do": "turn", "on": True})
+    else:
+        check("Local Sharing is off, with nothing shared", not state["on"] and not state["shares"], state)
+        state = share_a_folder(m)
+    check("Local Sharing works, with TLS 1.3 only as before", state["on"] and len(state["shares"]) == 1
+          and not state["allow_tls12"] and not lets_in_tls12(state), state)
+    now_shared = m.ask("sharing", ask={"do": "set", "change": {"allow_tls12": True}})
+    check("and TLS 1.2 comes in when the person allows it", lets_in_tls12(now_shared))
     m.ask("sharing", ask={"do": "turn", "on": False})
 
     section("It goes on where the old one stopped")
@@ -444,6 +484,11 @@ def main():
     mac.lt = old
     m = mac.mount(vault)
     check("it shows the edits of the new one", tree(m.mnt / "Home") == tree(want / "Home"), differ(tree(m.mnt / "Home"), tree(want / "Home")))
+    if before:
+        state = m.ask("sharing", ask={"do": "turn", "on": True})
+        check("it shares the same folder, with the same certificate", state["on"] and shared(state) == shared(now_shared), state)
+        check("and with TLS 1.3 only, as that version always does", not lets_in_tls12(state))
+        m.ask("sharing", ask={"do": "turn", "on": False})
     mac.lt = new
     listed = mac.run("changes").stdout
     check("the new tool works with a folder that the old version has open", "not uploaded yet.txt" in listed, listed)

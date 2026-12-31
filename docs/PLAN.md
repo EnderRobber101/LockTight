@@ -759,3 +759,6 @@ restored. CLI: `locktight backup restore --key-file <path> --version latest|prev
 - **2026-12-30:** automatic uploads can start some time after the last change, asked for by the owner (DESIGN.md §14). The update from
   build 1 is tested with the installer that people have, and needs no migration (DESIGN.md §19). The new version passed three live
   tests on the real Google Drive.
+- **2026-12-30, after the release of version 1.1.0:** GNOME Files and Infuse opened a shared folder in a real network. Finder on
+  another Mac cannot without TLS 1.2, so the owner decided for a switch that allows it. It is off by default (DESIGN.md §14).
+  This is version 1.1.1, build 3.

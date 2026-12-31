@@ -42,6 +42,7 @@ struct Open {
     through: SocketAddr,
     /// The shares it has asked for.
     shares: Vec<String>,
+    tls12: bool,
     cut: watch::Sender<bool>,
 }
 
@@ -103,6 +104,7 @@ impl Gate {
                 ip,
                 through,
                 shares: Vec::new(),
+                tls12: false,
                 cut,
             },
         );
@@ -122,6 +124,14 @@ impl Gate {
             && !o.shares.iter().any(|s| s == share_id)
         {
             o.shares.push(share_id.to_string());
+        }
+    }
+
+    /// Connection `id` has TLS 1.2. It will be cut when that is not allowed any more.
+    pub fn uses_tls12(&self, id: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(o) = g.open.get_mut(&id) {
+            o.tls12 = true;
         }
     }
 
@@ -146,6 +156,10 @@ impl Gate {
 
     pub fn cut_through(&self, through: SocketAddr) {
         self.cut_where(|o| o.through == through);
+    }
+
+    pub fn cut_tls12(&self) {
+        self.cut_where(|o| o.tls12);
     }
 
     pub fn cut_all(&self) {

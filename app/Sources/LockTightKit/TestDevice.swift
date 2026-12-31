@@ -4,8 +4,8 @@ import Foundation
 import Security
 
 /// Another device for the tests of local sharing. It uses the network code of macOS, which iPhones
-/// and Finder use too, and it accepts only the certificate with the fingerprint that the app shows.
-/// (macOS's own `curl` does not know TLS 1.3.) It is not a part of the finished app.
+/// use too, and it accepts only the certificate with the fingerprint that the app shows. It is not a
+/// part of the finished app.
 public final class TestDevice: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     public struct Reply: Sendable {
         /// 0 without an answer.
@@ -24,19 +24,23 @@ public final class TestDevice: NSObject, URLSessionTaskDelegate, @unchecked Send
     /// Of the certificate that it was shown the last time.
     public private(set) var fingerprint: String?
     private let expected: String?
+    /// It has TLS 1.2 and nothing newer, like Finder.
+    private let tls12: Bool
     private lazy var session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 15
         c.connectionProxyDictionary = [:]
-        c.tlsMinimumSupportedProtocolVersion = .TLSv13
+        c.tlsMinimumSupportedProtocolVersion = tls12 ? .TLSv12 : .TLSv13
+        c.tlsMaximumSupportedProtocolVersion = c.tlsMinimumSupportedProtocolVersion
         return URLSession(configuration: c, delegate: self, delegateQueue: nil)
     }()
 
     /// `expect`: the only fingerprint that it accepts.
-    public init(user: String, password: String, expect: String? = nil, isSlow: Bool = false) {
+    public init(user: String, password: String, expect: String? = nil, isSlow: Bool = false, tls12: Bool = false) {
         self.user = user
         self.password = password
         self.isSlow = isSlow
+        self.tls12 = tls12
         expected = expect
     }
 

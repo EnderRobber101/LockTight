@@ -612,6 +612,109 @@ struct PassphraseChecklist: View {
     }
 }
 
+/// An (i) beside a setting. What there is to know is shown while the mouse is over it, and a click
+/// keeps it open until the next click.
+///
+/// This is AppKit, because a popover of SwiftUI takes the first click for its own end: a click on the
+/// icon would close what the mouse has opened a moment before.
+struct InfoButton<Content: View>: NSViewRepresentable {
+    /// What VoiceOver says.
+    let label: String
+    @ViewBuilder let content: Content
+
+    func makeCoordinator() -> NSHostingController<Content> {
+        let c = NSHostingController(rootView: content)
+        c.sizingOptions = .preferredContentSize
+        return c
+    }
+
+    func makeNSView(context: Context) -> InfoIcon { InfoIcon(context.coordinator) }
+
+    func updateNSView(_ icon: InfoIcon, context: Context) {
+        icon.setAccessibilityLabel(label)
+        context.coordinator.rootView = content
+    }
+
+    /// Right beside its neighbor, however much room there is.
+    func sizeThatFits(_ room: ProposedViewSize, nsView icon: InfoIcon, context: Context) -> CGSize? { icon.intrinsicContentSize }
+
+    static func dismantleNSView(_ icon: InfoIcon, coordinator: NSHostingController<Content>) { icon.close() }
+}
+
+final class InfoIcon: NSButton, NSPopoverDelegate {
+    private let popover = NSPopover()
+    /// Somebody has clicked, so it does not go with the mouse.
+    private var isKept = false
+    /// What the mouse is over: the icon, the text, or nothing while it is on its way.
+    private var under: Set<ObjectIdentifier> = []
+    private var timer: Timer?
+
+    init(_ text: NSViewController) {
+        super.init(frame: .zero)
+        image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        imagePosition = .imageOnly
+        isBordered = false
+        contentTintColor = .secondaryLabelColor
+        target = self
+        action = #selector(clicked)
+        popover.contentViewController = text
+        popover.delegate = self
+        // While it fades out it counts as open, and a click at that moment would do nothing.
+        popover.animates = false
+        for v in [self, text.view] {
+            v.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                             owner: self))
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(close), name: NSApplication.didResignActiveNotification,
+                                               object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func mouseEntered(with e: NSEvent) { mouse(e, isThere: true) }
+    override func mouseExited(with e: NSEvent) { mouse(e, isThere: false) }
+
+    private func mouse(_ e: NSEvent, isThere: Bool) {
+        let place = ObjectIdentifier(e.trackingArea ?? self)
+        if isThere { under.insert(place) } else { under.remove(place) }
+        timer?.invalidate()
+        // Not for a mouse that only passes by, and not before it had time to get from the icon to the text.
+        timer = .scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.settle() }
+        }
+    }
+
+    private func settle() {
+        guard !isKept else { return }
+        if under.isEmpty { popover.close() } else { open(.applicationDefined) }
+    }
+
+    @objc private func clicked() {
+        // Only VoiceOver and the keyboard get here while it is kept open: macOS closes it at a click.
+        if isKept { return close() }
+        isKept = true
+        open(.transient)
+    }
+
+    private func open(_ until: NSPopover.Behavior) {
+        popover.behavior = until
+        guard !popover.isShown, window != nil else { return }
+        // VoiceOver and the keyboard get here too when it is scrolled away. macOS would show nothing then.
+        scrollToVisible(bounds)
+        popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
+    }
+
+    @objc func close() {
+        timer?.invalidate()
+        popover.close()
+    }
+
+    func popoverDidClose(_ n: Notification) {
+        isKept = false
+        under = []
+    }
+}
+
 /// Keeps the window as tall as this view, with its top edge in place. The menu bar window grows
 /// with its content but doesn't always shrink back: after a job's progress, a banner or the
 /// unlock form go away it keeps the old height and centers the content, leaving empty space.
